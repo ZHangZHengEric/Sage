@@ -5200,6 +5200,7 @@ async def test_responses_stream_failure_recovers_through_real_adapter_and_loop(
         InMemoryConversationSummaryStore,
         PersistentSummaryContextReducer,
     )
+    from sagents.v2.context.session_history import SessionHistoryLedgerBuilder
     from sagents.v2.model import OpenAIResponsesConfig, OpenAIResponsesModelProvider
 
     monkeypatch.setattr(AgentLoopEngine, "_PROVIDER_RETRY_BASE_SECONDS", 0)
@@ -5304,7 +5305,7 @@ async def test_responses_stream_failure_recovers_through_real_adapter_and_loop(
     runtime, handle, loop, _ = await setup_loop(
         model, tools=(), context_assembler=assembler
     )
-    setattr(assembler, 'history', SimpleNamespace(reader=runtime.session_store))
+    assembler.history = SessionHistoryLedgerBuilder(runtime.session_store)
     result = await loop.execute(handle.run_id, CONTEXT)
     assert result.state == (RunState.COMPLETED if recover else RunState.FAILED)
     context_error = upstream_code == "context_length_exceeded"
