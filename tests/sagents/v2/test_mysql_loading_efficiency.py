@@ -62,7 +62,7 @@ async def test_different_cold_sessions_fetch_concurrently_and_same_session_fetch
     arrivals, release = set(), asyncio.Event()
     counts = {}
 
-    async def fetch(sid):
+    async def fetch(sid, **options):
         counts[sid] = counts.get(sid, 0) + 1
         arrivals.add(sid)
         if len(arrivals) == 2:
@@ -190,8 +190,8 @@ async def test_authorized_history_page_reads_only_the_page_without_installing_se
     cursor, connection = AsyncMock(), AsyncMock()
     connection.cursor = MagicMock()
     connection.cursor.return_value.__aenter__.return_value = cursor
-    cursor.fetchone.return_value = (
-        json.dumps(CONTEXT.actor.model_dump(mode="json")), 3,
+    cursor.fetchone.side_effect = (
+        (json.dumps(CONTEXT.actor.model_dump(mode="json")),), (3,),
     )
     cursor.fetchall.return_value = [(json.dumps(payload["run_events"][handle.run_id][-1]),)]
 
@@ -218,7 +218,7 @@ async def test_idle_session_cache_evicts_only_unpinned_stopped_sessions_and_relo
     b, other = await snapshot("second")
     state = _MysqlSessionState("mysql://unused/test", max_cached_sessions=1)
     state._ensure_ready = AsyncMock()
-    state._fetch_session = AsyncMock(side_effect=lambda sid: {a.session_id: payload, b.session_id: other}[sid])
+    state._fetch_session = AsyncMock(side_effect=lambda sid, **options: {a.session_id: payload, b.session_id: other}[sid])
     # Terminal fixtures retain their canonical log while becoming cache-eligible.
     for value in (payload, other):
         value["runs"][0]["state"] = "completed"
@@ -273,7 +273,7 @@ async def test_active_session_is_not_evicted_to_meet_idle_cache_capacity():
     other["runs"][0]["state"] = "completed"
     state = _MysqlSessionState("mysql://unused/test", max_cached_sessions=1)
     state._ensure_ready = AsyncMock()
-    state._fetch_session = AsyncMock(side_effect=lambda sid: {a.session_id: payload, b.session_id: other}[sid])
+    state._fetch_session = AsyncMock(side_effect=lambda sid, **options: {a.session_id: payload, b.session_id: other}[sid])
     await state.get_session(a.session_id)
     await state.get_session(b.session_id)
     assert a.session_id in state._sessions
@@ -289,7 +289,7 @@ async def test_derived_query_keeps_session_pinned_until_database_work_finishes(o
         value['runs'][0]['state'] = 'completed'
     state = _MysqlSessionState('mysql://unused/test', max_cached_sessions=1)
     state._ensure_ready = AsyncMock()
-    state._fetch_session = AsyncMock(side_effect=lambda sid: {a.session_id: payload, b.session_id: other}[sid])
+    state._fetch_session = AsyncMock(side_effect=lambda sid, **options: {a.session_id: payload, b.session_id: other}[sid])
     cursor, connection = AsyncMock(), AsyncMock()
     cursor.fetchone.return_value = None
     connection.cursor = MagicMock()
@@ -338,7 +338,7 @@ async def test_derived_only_reads_apply_the_session_cache_capacity():
         handle, value = await snapshot(key)
         value['runs'][0]['state'] = 'completed'
         payloads[handle.session_id] = value
-    state._fetch_session = AsyncMock(side_effect=lambda sid: payloads[sid])
+    state._fetch_session = AsyncMock(side_effect=lambda sid, **options: payloads[sid])
     for sid in payloads:
         await state.get_derived_state(sid, 'todo', 'plan')
         assert len(state._sessions) <= 1

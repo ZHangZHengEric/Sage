@@ -22,6 +22,7 @@ from typing import Literal, Any
 from sagents.v2.runtime.session.attachments import SessionAttachmentMixin
 from sagents.v2.runtime.session.run_metadata import RunMetadataQueries
 from sagents.v2.runtime.session.read_views import SessionReadQueries
+from sagents.v2.runtime.session.run_result import RunResultBuilder
 from sagents.v2.runtime.session.child_heads import ManagedSessionHeadQueries
 from sagents.v2.runtime.artifact.contracts import ArtifactRef as StoredAttachmentRef
 
@@ -88,13 +89,11 @@ from sagents.v2.contracts.session_commit import (
     SessionMergeStrategy,
 )
 from sagents.v2.contracts.items import (
-    ArtifactRef,
     ItemSnapshot,
     ItemStatus,
     MessageItemData,
     ReasoningItemData,
     TextBlock,
-    UsageSummary,
 )
 from sagents.v2.runtime.session.contracts import (
     CommitResult,
@@ -107,7 +106,7 @@ from sagents.v2.runtime.execution.resources import (
     ExecutionResourceRecord,
     ExecutionResourceState,
 )
-from sagents.v2.runtime.session.journal import SessionStateDeltaMutation
+from sagents.v2.runtime.session.journal import SessionStateDeltaMutation, expand_command_event_references
 
 
 SESSION_AGGREGATE_FORMAT = "sage.session-aggregate/v2"
@@ -161,6 +160,11 @@ class _Subscriber:
 class _SubscriptionOverflow:
     last_delivered: int
     latest_available: int
+
+
+@dataclass(frozen=True)
+class _ReferencedCommandResult(CommitResult):
+    event_sequences: tuple[int, ...] = ()
 
 
 @dataclass
@@ -303,7 +307,7 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
         )
 
     @asynccontextmanager
-    async def _session_operation(self, *session_ids: str):
+    async def _session_operation(self, *session_ids: str, run_id: str | None = None):
         """Serialize one or more aggregates without blocking unrelated I/O."""
 
         ordered = tuple(sorted(set(session_ids)))
@@ -321,6 +325,8 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                 acquired.append(lock)
             for session_id in ordered:
                 await self._prepare_session_access(session_id)
+            if run_id is not None and getattr(self, "_deferred_run_events", None):
+                await self._prepare_run_event_access_locked(ordered[0], run_id)
             undos = (
                 {
                     session_id: self._capture_session_undo_locked(session_id)
@@ -382,6 +388,9 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
     async def _prepare_session_access(self, session_id: str) -> None:
         """Storage adapters may refresh an aggregate under its local lock."""
 
+    async def _prepare_run_event_access_locked(self, session_id: str, run_id: str) -> None:
+        """Storage adapters may materialize the affected Run's event history."""
+
     @asynccontextmanager
     async def _run_session_read(self, run_id: str):
         async with self._lock:
@@ -402,7 +411,7 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
             if row is None:
                 raise self._not_found("run.not_found", run_id)
             session_id = row.session_id
-        async with self._session_operation(session_id):
+        async with self._session_operation(session_id, run_id=run_id):
             current = self._runs.get(run_id)
             if current is None or current.session_id != session_id:
                 raise self._not_found("run.not_found", run_id)
@@ -870,7 +879,7 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                 "result": {
                     "run": value.run.model_dump(mode="json"),
                     "session": value.session.model_dump(mode="json"),
-                    "events": [event_payload(event) for event in value.events],
+                    **self._receipt_payload(value, event_payload),
                 },
             }
             for key, value in current_commands.items()
@@ -1219,7 +1228,13 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                 combined[key].update(snapshot.get(key, {}))
         subscribers = self._subscribers
         derived = self._derived_state
-        self._load_state_locked(combined)
+        deferred = frozenset(
+            run_id
+            for session_id, run_ids in getattr(self, "_deferred_run_events", {}).items()
+            if session_id not in session_ids
+            for run_id in run_ids
+        )
+        self._load_state_locked(combined, deferred_run_events=deferred)
         self._subscribers.update(subscribers)
         self._derived_state.update(derived)
 
@@ -1871,7 +1886,7 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                 return CommitResult(
                     run=previous.run,
                     session=previous.session,
-                    events=previous.events,
+                    events=self._receipt_events(previous),
                     duplicate=True,
                 )
             row = self._runs.get(run_id)
@@ -2444,68 +2459,10 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
             row = self._runs.get(run_id)
             if row is None:
                 raise self._not_found("run.not_found", run_id)
-            if row.state not in TERMINAL_RUN_STATES:
-                raise self._conflict(
-                    "run.result_not_ready",
-                    f"run result is unavailable while run is {row.state.value}",
-                )
-            items = {}
-            artifacts: dict[str, ArtifactRef] = {}
-            input_tokens = output_tokens = cached_tokens = reasoning_tokens = 0
-            cost_total = 0.0
-            has_cost = False
-            models: list[str] = []
-            usage_events = 0
-            reported_usage_events = 0
-            error = None
+            result = RunResultBuilder(self._run_snapshot(row))
             for event in self._run_events[run_id]:
-                data = event.data
-                if data.kind == "item" and data.item is not None:
-                    items[data.item.item_id] = data.item
-                elif data.kind == "artifact":
-                    if event.type == "artifact.deleted":
-                        artifacts.pop(data.artifact.artifact_id, None)
-                    else:
-                        artifacts[data.artifact.artifact_id] = data.artifact
-                elif data.kind == "usage":
-                    usage_events += 1
-                    if data.usage.reported:
-                        reported_usage_events += 1
-                    input_tokens += data.usage.input_tokens
-                    output_tokens += data.usage.output_tokens
-                    cached_tokens += data.usage.cached_input_tokens
-                    reasoning_tokens += data.usage.reasoning_tokens
-                    if data.usage.cost is not None:
-                        has_cost = True
-                        cost_total += data.usage.cost
-                    for model in data.usage.models:
-                        if model not in models:
-                            models.append(model)
-                elif event.type == "run.failed" and data.kind == "run":
-                    error = data.error
-            return RunResult(
-                session_id=row.session_id,
-                run_id=row.run_id,
-                outcome=row.state,
-                final_items=tuple(items.values()),
-                artifacts=tuple(artifacts.values()),
-                usage=UsageSummary(
-                    reported=(
-                        usage_events > 0 and reported_usage_events == usage_events
-                    ),
-                    input_tokens=input_tokens,
-                    output_tokens=output_tokens,
-                    cached_input_tokens=cached_tokens,
-                    reasoning_tokens=reasoning_tokens,
-                    cost=cost_total if has_cost else None,
-                    models=tuple(models),
-                ),
-                error=error,
-                completed_at=row.updated_at,
-                final_cursor=EventCursor(
-                    run_id=row.run_id, run_sequence=row.last_run_sequence
-                ),
-            )
+                result.add(event)
+            return result.finish()
 
     async def find_start_run(self, session_id: str, idempotency_key: str, context: RequestContext):
         scope = (context.actor.tenant_id, context.actor.principal_type,
@@ -2796,19 +2753,15 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
     ) -> tuple[RuntimeEvent, ...]:
         if after_sequence < 0:
             raise ValueError("after_sequence must be non-negative")
+        if limit is not None and limit < 1:
+            raise ValueError("limit must be positive")
         async with self._session_read(session_id):
             if session_id not in self._sessions:
                 raise self._not_found("session.not_found", session_id)
-            events = [
-                event
-                for event in self._session_events[session_id]
-                if (event.session_sequence or 0) > after_sequence
-            ]
-            if limit is not None:
-                if limit < 1:
-                    raise ValueError("limit must be positive")
-                events = events[:limit]
-            return tuple(events)
+            events = self._session_events[session_id]
+            start = bisect_right(events, after_sequence, key=lambda event: event.session_sequence or 0)
+            end = None if limit is None else start + limit
+            return tuple(events[start:end])
 
     async def read_events(
         self, run_id: str, *, after_sequence: int = 0, limit: int | None = None
@@ -2824,6 +2777,23 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                 raise ValueError("limit must be positive")
             end = start + limit if limit is not None else None
             return tuple(events[start:end])
+
+    async def iter_context_session_event_pages(
+        self, session_id: str, *, through_sequence: int, page_size: int,
+        after_sequence: int = 0,
+    ) -> AsyncGenerator[tuple[RuntimeEvent, ...], None]:
+        if through_sequence < 0 or after_sequence < 0 or page_size < 1:
+            raise ValueError("invalid context history range")
+        async with self._session_read(session_id):
+            if session_id not in self._sessions:
+                raise self._not_found("session.not_found", session_id)
+            events = self._session_events[session_id]
+            start = bisect_right(events, after_sequence, key=lambda event: event.session_sequence or 0)
+            end = bisect_right(events, through_sequence, key=lambda event: event.session_sequence or 0)
+        # A loaded ledger is append-only. Freeze its prefix once so page
+        # boundaries don't take a lock or recheck Redis for every batch.
+        for offset in range(start, end, page_size):
+            yield tuple(events[offset:min(offset + page_size, end)])
 
     async def read_stream_previews(
         self, run_id: str, *, after_preview_sequence: int = 0
@@ -2947,7 +2917,7 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                 return CommitResult(
                     run=previous.run,
                     session=previous.session,
-                    events=previous.events,
+                    events=self._receipt_events(previous),
                     duplicate=True,
                 )
             row = self._runs.get(command.run_id)
@@ -3212,7 +3182,7 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                 return CommitResult(
                     run=previous.run,
                     session=previous.session,
-                    events=previous.events,
+                    events=self._receipt_events(previous),
                     duplicate=True,
                 )
 
@@ -3380,7 +3350,7 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                 return CommitResult(
                     run=previous.run,
                     session=previous.session,
-                    events=previous.events,
+                    events=self._receipt_events(previous),
                     duplicate=True,
                 )
             row = self._runs.get(command.run_id)
@@ -3548,11 +3518,11 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
     async def export_session_state(self, session_id: str) -> dict[str, Any]:
         """Trusted host snapshot of one aggregate; caller must authorize first."""
         async with self._lock:
-            return self._dump_session_state_locked(session_id)
+            return expand_command_event_references(self._dump_session_state_locked(session_id))
 
     async def export_state(self) -> dict[str, Any]:
         async with self._lock:
-            return self._dump_state_locked()
+            return expand_command_event_references(self._dump_state_locked())
 
     async def load_state(self, payload: dict[str, Any]) -> None:
         async with self._lock:
@@ -3560,6 +3530,45 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
             self._stream_previews.clear()
             self._preview_sequences.clear()
             self._preview_epoch = new_id("preview")
+
+    @staticmethod
+    def _receipt_payload(result, serialize=None):
+        if isinstance(result, _ReferencedCommandResult):
+            return {"event_sequences": list(result.event_sequences)}
+        if serialize is None:
+            return {"events": [event.model_dump(mode="json") for event in result.events]}
+        return {"events": [serialize(event) for event in result.events]}
+
+    def _receipt_events(self, result: CommitResult) -> tuple[RuntimeEvent, ...]:
+        if not isinstance(result, _ReferencedCommandResult):
+            return result.events
+        # Run mutations acquire the Run lock and hydrate a deferred ledger
+        # before checking the idempotency receipt.
+        ledger = self._run_events.get(result.run.run_id, ())
+        events = []
+        for sequence in result.event_sequences:
+            if (not 1 <= sequence <= len(ledger)
+                    or ledger[sequence - 1].run_sequence != sequence
+                    or ledger[sequence - 1].run_id != result.run.run_id):
+                raise SageV2Error(RuntimeErrorInfo(
+                    code="session_store.corrupt_receipt", category=ErrorCategory.CORRUPT_STATE,
+                    message="command receipt references a missing Run event", safe_to_resume=False,
+                ))
+            events.append(ledger[sequence - 1])
+        return tuple(events)
+
+    @staticmethod
+    def _decode_command_receipt(result):
+        run = RunSnapshot.model_validate(result["run"])
+        session = SessionSnapshot.model_validate(result["session"])
+        if "event_sequences" in result:
+            return _ReferencedCommandResult(
+                run=run, session=session, events=(), event_sequences=tuple(result["event_sequences"]),
+            )
+        return CommitResult(
+            run=run, session=session,
+            events=tuple(RuntimeEvent.model_validate(event) for event in result.get("events", ())),
+        )
 
     def _dump_state_locked(self) -> dict[str, Any]:
         """Serialize the complete reference Session state while the store lock is held."""
@@ -3648,9 +3657,7 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                     "result": {
                         "run": result.run.model_dump(mode="json"),
                         "session": result.session.model_dump(mode="json"),
-                        "events": [
-                            event.model_dump(mode="json") for event in result.events
-                        ],
+                        **self._receipt_payload(result),
                     },
                 }
                 for key, result in self._command_results.items()
@@ -3827,9 +3834,7 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                     "result": {
                         "run": result.run.model_dump(mode="json"),
                         "session": result.session.model_dump(mode="json"),
-                        "events": [
-                            event.model_dump(mode="json") for event in result.events
-                        ],
+                        **self._receipt_payload(result),
                     },
                 }
                 for key, result in self._command_results.items()
@@ -3890,7 +3895,9 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
             ],
         }
 
-    def _load_state_locked(self, payload: dict[str, Any]) -> None:
+    def _load_state_locked(
+        self, payload: dict[str, Any], *, deferred_run_events: frozenset[str] = frozenset(),
+    ) -> None:
         """Validate and replace reference Session state from a trusted storage snapshot."""
 
         if payload.get("session_format_version") != SESSION_AGGREGATE_FORMAT:
@@ -3982,8 +3989,14 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                     message="fork history references a missing Run",
                 )
             )
+        partial_sessions: set[str] = set()
         for run_id, run_row in runs.items():
             events = run_events.setdefault(run_id, [])
+            if run_id in deferred_run_events:
+                if events or run_row.state not in TERMINAL_RUN_STATES:
+                    raise ValueError("only terminal Run event history can be deferred")
+                partial_sessions.add(run_row.session_id)
+                continue
             expected = list(range(1, len(events) + 1))
             actual = [event.run_sequence for event in events]
             if actual != expected or run_row.last_run_sequence != len(events):
@@ -4003,9 +4016,20 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                     session_events[event.session_id].append(event)
         for session_id, events in session_events.items():
             events.sort(key=lambda event: event.session_sequence or 0)
-            if [event.session_sequence for event in events] != list(
-                range(1, len(events) + 1)
-            ) or sessions[session_id].last_sequence != len(events):
+            if session_id in partial_sessions:
+                sequences = (event.session_sequence for event in events)
+                previous = 0
+                valid = True
+                for sequence in sequences:
+                    if sequence is None or not previous < sequence <= sessions[session_id].last_sequence:
+                        valid = False
+                        break
+                    previous = sequence
+            else:
+                valid = [event.session_sequence for event in events] == list(
+                    range(1, len(events) + 1)
+                ) and sessions[session_id].last_sequence == len(events)
+            if not valid:
                 raise SageV2Error(
                     RuntimeErrorInfo(
                         code="session_store.corrupt_sequence",
@@ -4058,17 +4082,7 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
         self._command_results = {}
         self._command_digests = {}
         for value in payload.get("command_results", ()):
-            result = value["result"]
-            self._command_results[(value["run_id"], value["idempotency_key"])] = (
-                CommitResult(
-                    run=RunSnapshot.model_validate(result["run"]),
-                    session=SessionSnapshot.model_validate(result["session"]),
-                    events=tuple(
-                        RuntimeEvent.model_validate(event)
-                        for event in result.get("events", ())
-                    ),
-                )
-            )
+            self._command_results[(value["run_id"], value["idempotency_key"])] = self._decode_command_receipt(value["result"])
             self._command_digests[(value["run_id"], value["idempotency_key"])] = value[
                 "request_digest"
             ]

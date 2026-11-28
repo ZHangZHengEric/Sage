@@ -158,12 +158,21 @@ class DefaultContextAssembler:
         )
         self._history_window_enabled = history_window is not None
         self.history = (
-            SessionHistoryLedgerBuilder(history_reader, history_window=history_window)
+            SessionHistoryLedgerBuilder(
+                history_reader, history_window=history_window,
+                storage_window=projection_observer is None or callable(
+                    getattr(projection_observer, "observe_deferred_projection", None),
+                ),
+            )
             if history_reader is not None
             else None
         )
         self.projection_observer = projection_observer
         self.artifact_store = artifact_store
+
+    def storage_history_base(self, run_id):
+        read = getattr(self.history, "storage_base", None)
+        return read(run_id) if callable(read) else None
 
     async def initial_ledger(
         self, command: StartRun, *, run_id: str | None = None
@@ -214,6 +223,15 @@ class DefaultContextAssembler:
     ) -> None:
         """Publish the window boundary for recall before the first model call."""
         if self.projection_observer is None:
+            return
+        if self.storage_history_base(run_id) is not None:
+            if self.history is not None:
+                timed_ledger = await self.history.with_message_times(ledger, run_id=run_id)
+                await self._observe_deferred_projection(
+                    run_id, session_id, ContextProjection(
+                        messages=timed_ledger, source_message_count=len(timed_ledger),
+                    ), timed_ledger,
+                )
             return
         start = await self._history_start(command, run_id)
         if not start:
@@ -513,12 +531,26 @@ class DefaultContextAssembler:
 
     async def _observe_projection(self, run_id, run, projection, source_ledger) -> None:
         if self.projection_observer is not None and run_id is not None:
+            session_id = run.session_id if run is not None else None
+            if await self._observe_deferred_projection(run_id, session_id, projection, source_ledger):
+                return
             await self.projection_observer.observe_projection(
                 run_id,
                 projection,
-                session_id=run.session_id if run is not None else None,
+                session_id=session_id,
                 source_messages=source_ledger,
             )
+
+    async def _observe_deferred_projection(self, run_id, session_id, projection, source_ledger):
+        base = self.storage_history_base(run_id)
+        observe = getattr(self.projection_observer, "observe_deferred_projection", None)
+        if base is None or self.history is None or session_id is None or not callable(observe):
+            return False
+        await observe(
+            run_id, projection, session_id=session_id, source_messages=source_ledger,
+            load_omitted=lambda: self.history.omitted_storage_base(run_id, base),
+        )
+        return True
 
     @staticmethod
     def _summary_context_key(session_id: str, *, run_id: str | None = None) -> str:

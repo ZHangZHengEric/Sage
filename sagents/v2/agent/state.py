@@ -33,6 +33,10 @@ class AgentLoopCheckpointState(StrictModel):
     step_number: int = Field(ge=1)
     messages: tuple[ModelMessage, ...] = ()
     ledger_digest: str | None = None
+    # Present only for SQL-selected, size-limited history windows. Legacy
+    # checkpoints still verify the original full ledger against their hash.
+    storage_history_base: tuple[ModelMessage, ...] | None = None
+    recovery_run_prefix: tuple[ModelMessage, ...] | None = None
     pending_tool_call: ToolCall | None = None
     # The following fields form one resumable tool barrier. They identify
     # whether the Run paused before authorization or because the external side
@@ -73,8 +77,8 @@ class AgentLoopCheckpointState(StrictModel):
     expanded_tool_names: tuple[str, ...] = ()
     # Private capability revisions must survive pause/restart alongside this Run.
     self_configuration_revision: int | None = None
-    # Stable response fingerprints allow ContinuationPolicy to detect a loop
-    # without depending on provider-specific text formatting.
+    # Completed text and settled tool results have separate fingerprints.
+    # Keep them across checkpoints so a worker restart does not reset detection.
     response_fingerprints: tuple[str, ...] = ()
     inspection_evidence: tuple[str, ...] = ()
     no_progress_steps: int = Field(default=0, ge=0)
@@ -133,10 +137,28 @@ class AgentLoopCheckpointCodec:
                 "pending_tool_result",
                 "pending_child_interactions",
                 "retry_model_step",
+                "recovery_run_prefix",
             },
         )
         payload["state_version"] = "4"
         payload["ledger_digest"] = ledger_digest
+        if state.storage_history_base is None:
+            payload.pop("storage_history_base", None)
+        elif state.pending_response_step_id is None and state.pending_tool_call is None:
+            # Only simple safe points can resume from a saved current-Run
+            # prefix. Larger current Runs retain event-verifying recovery.
+            base_count = len(state.storage_history_base)
+            if (0 <= len(state.messages) - base_count <= 128
+                    and state.messages[:base_count] == state.storage_history_base):
+                encoded = []
+                size = 0
+                for message in state.messages[base_count:]:
+                    size += len(message.model_dump_json().encode())
+                    if size > 256 * 1024:
+                        break
+                    encoded.append(message.model_dump(mode="json"))
+                if size <= 256 * 1024:
+                    payload["recovery_run_prefix"] = encoded
         if state.pending_tool_call is not None:
             pending: PendingBarrierState = ToolBarrierState(
                 call=state.pending_tool_call,

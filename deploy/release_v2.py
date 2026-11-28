@@ -121,7 +121,9 @@ def prepare(m, directory):
         service['image'] = m[kind + '_image']
         service['container_name'] = f"sage-{kind}-v2-{m['release']}"
         service['ports'] = [{'target': target, 'published': str(port), 'host_ip': '127.0.0.1'}]
-    config['services']['sage-server']['environment']['SAGE_SCHEDULER_RELEASE_ID'] = m['release']
+    server_env = config['services']['sage-server']['environment']
+    server_env['SAGE_SCHEDULER_RELEASE_ID'] = m['release']
+    server_env['SAGE_V2_LEGACY_SESSION_WRITES'] = '1' if m.get('legacy_session_writes') else '0'
     nginx = (ROOT / 'standalone/nginx.conf').read_text().replace(
         'set $sage_backend sage-server:8090;',
         f"set $sage_backend sage-server-v2-{m['release']}:8090;")

@@ -44,6 +44,7 @@ class ServerSettings:
     redis_url: str | None = None
     session_store_plugin: str | None = None
     session_store_key_prefix: str | None = None
+    session_cache_max_bytes: int | None = None
     scheduler_plugin: str = "sage.scheduler.ephemeral"
     release_id: str | None = None
     jaeger_url: str | None = None
@@ -148,6 +149,10 @@ class ServerSettings:
             not self.session_store_key_prefix.strip() or not self.redis_session_store
         ):
             raise ValueError("session_store_key_prefix requires Redis + SQL SessionStore and a nonempty prefix")
+        if self.session_cache_max_bytes is not None and (
+            self.session_cache_max_bytes < 1 or not self.session_database_url
+        ):
+            raise ValueError("session_cache_max_bytes requires SQL storage and a positive byte limit")
         if self.sandbox_network_mode not in {"none", "unrestricted"}:
             raise ValueError("sandbox_network_mode must be none or unrestricted")
         ids = (self.linux_execution_uid, self.linux_execution_gid)
@@ -289,6 +294,9 @@ class ServerSettings:
             redis_url=_env("SAGE_SERVER_REDIS_URL") or None,
             session_store_plugin=_env("SAGE_SERVER_SESSION_STORE_PLUGIN") or None,
             session_store_key_prefix=_env("SAGE_SERVER_SESSION_STORE_KEY_PREFIX") or None,
+            session_cache_max_bytes=(
+                int(value) if (value := _env("SAGE_SERVER_SESSION_CACHE_MAX_BYTES")) else None
+            ),
             scheduler_plugin=_env("SAGE_SERVER_SCHEDULER_PLUGIN", "sage.scheduler.ephemeral"),
             release_id=_env("SAGE_SCHEDULER_RELEASE_ID") or None,
             diagnostics_enabled=_env("SAGE_SERVER_DIAGNOSTICS_ENABLED", "true").lower() == "true",

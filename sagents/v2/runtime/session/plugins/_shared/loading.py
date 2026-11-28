@@ -3,20 +3,34 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import AsyncExitStack, aclosing
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from sagents.v2.contracts.errors import SageV2Error
+from sagents.v2.contracts.run_state import RunResult, SessionConcurrencyMode, TERMINAL_RUN_STATES
+from sagents.v2.runtime.session.contracts import RunRecoveryState
 from .aggregate import DurableAggregateCache
 from .cache import cached_session_operation
 
 
 class DurableSessionLoading(DurableAggregateCache):
+    @asynccontextmanager
+    async def _indexed_reader(self, identity_key, identity):
+        yield None
+
+    def _indexed_context_reader(self, session_id, through_sequence):
+        return self._indexed_reader("session_id", session_id)
+
     @cached_session_operation
     async def create_run(self, command, context):
         await self._ensure_ready()
         if command.parent_run_id:
-            await self._ensure_resource_loaded("runs", "run_id", command.parent_run_id)
+            await self._ensure_resource_loaded("runs", "run_id", command.parent_run_id, require_events=False)
         if command.session_id is not None:
             await self._ensure_session_loaded(command.session_id, missing_ok=True)
+            if (
+                command.session_concurrency_mode == SessionConcurrencyMode.FORK
+                or command.continuation_of_run_id is not None
+            ):
+                await self._ensure_session_history_loaded(command.session_id)
         else:
             lookup = await self._read_start_lookup(command, context)
             if lookup is not None:
@@ -30,6 +44,10 @@ class DurableSessionLoading(DurableAggregateCache):
 
     @cached_session_operation
     async def authorize_session_actor(self, session_id, context):
+        if session_id not in self._loaded_session_ids:
+            async with self._indexed_reader("session_id", session_id) as reader:
+                if reader is not None and await reader._query_authorize_session_actor(session_id, context):
+                    return
         await self._ensure_session_loaded(session_id)
         await super().authorize_session_actor(session_id, context)
 
@@ -50,7 +68,7 @@ class DurableSessionLoading(DurableAggregateCache):
 
     @cached_session_operation
     async def get_execution_resource(self, run_id):
-        await self._ensure_resource_loaded("runs", "run_id", run_id)
+        await self._ensure_resource_loaded("runs", "run_id", run_id, require_events=False)
         return await super().get_execution_resource(run_id)
 
     @cached_session_operation
@@ -60,6 +78,7 @@ class DurableSessionLoading(DurableAggregateCache):
 
     @cached_session_operation
     async def get_run_context(self, run_id):
+        await self._ensure_resource_loaded("runs", "run_id", run_id, require_events=False)
         return await super().get_run_context(run_id)
 
     @cached_session_operation
@@ -99,8 +118,82 @@ class DurableSessionLoading(DurableAggregateCache):
 
     @cached_session_operation
     async def read_session_events(self, session_id, **kwargs):
+        limit = kwargs.get("limit")
+        deferred = session_id in self._deferred_run_events
+        # This port returns a tuple. Keep direct reads bounded by the requested
+        # page size, including when the Session is cold.
+        if (deferred or session_id not in self._loaded_session_ids) and limit is not None and limit <= 2000:
+            async with self._indexed_reader("session_id", session_id) as reader:
+                if reader is not None:
+                    return (await reader._query_session_event_page(
+                        session_id, after_sequence=kwargs.get("after_sequence", 0), limit=limit,
+                    )).events
         await self._ensure_session_loaded(session_id)
+        await self._ensure_session_history_loaded(session_id)
         return await super().read_session_events(session_id, **kwargs)
+
+    @cached_session_operation
+    async def read_indexed_session_page(self, session_id, context, **options):
+        async with self._indexed_reader("session_id", session_id) as reader:
+            if reader is not None:
+                return await reader._query_session_event_page(session_id, context=context, **options)
+        return None
+
+    @cached_session_operation
+    async def read_context_canonical_run_ids(self, session_id, *, through_sequence):
+        if session_id in self._deferred_run_events or session_id not in self._loaded_session_ids:
+            async with self._indexed_context_reader(session_id, through_sequence) as reader:
+                if reader is not None:
+                    return await reader._query_context_canonical_run_ids(session_id, through_sequence)
+        return None
+
+    @cached_session_operation
+    async def read_recent_context_window(self, session_id, *, through_sequence, max_turns, max_bytes):
+        async with self._indexed_context_reader(session_id, through_sequence) as reader:
+            query = getattr(reader, "_query_recent_context_window", None)
+            if callable(query):
+                return await query(session_id, through_sequence, max_turns, max_bytes)
+        return None
+
+    async def iter_context_session_event_pages(
+        self, session_id, *, through_sequence, page_size, after_sequence=0,
+    ):
+        async with self._session_cache.operation():
+            self._session_cache.pin(session_id)
+            if session_id in self._deferred_run_events or session_id not in self._loaded_session_ids:
+                async with AsyncExitStack() as snapshot:
+                    async with self._indexed_context_reader(session_id, through_sequence) as reader:
+                        if reader is not None:
+                            range_options = {"after_sequence": after_sequence} if after_sequence else {}
+                            pages = await snapshot.enter_async_context(aclosing(reader._query_context_event_pages(
+                                session_id, through_sequence, page_size, **range_options,
+                            )))
+                            # Open the repeatable-read SQL snapshot while the
+                            # archive is fenced. The remaining immutable pages
+                            # need no Redis lock.
+                            first = await anext(pages, None)
+                    if reader is not None:
+                        if first is not None:
+                            yield first
+                            async for page in pages:
+                                yield page
+                        return
+                await self._ensure_session_loaded(session_id)
+                await self._ensure_session_history_loaded(session_id)
+            async with aclosing(super().iter_context_session_event_pages(
+                session_id, through_sequence=through_sequence, page_size=page_size,
+                after_sequence=after_sequence,
+            )) as pages:
+                async for page in pages:
+                    yield page
+
+    @cached_session_operation
+    async def read_run_history_anchor(self, run_id):
+        if not self._resource_is_loaded("runs", run_id):
+            async with self._indexed_reader("run_id", run_id) as reader:
+                if reader is not None:
+                    return await reader._query_get_run(run_id)
+        return None
 
     @cached_session_operation
     async def list_session_commit_proposals(self, session_id):
@@ -109,16 +202,53 @@ class DurableSessionLoading(DurableAggregateCache):
 
     @cached_session_operation
     async def get_run(self, run_id):
-        await self._ensure_resource_loaded("runs", "run_id", run_id)
+        if not self._resource_is_loaded("runs", run_id):
+            async with self._indexed_reader("run_id", run_id) as reader:
+                if reader is not None:
+                    run = await reader._query_get_run(run_id)
+                    if run.state in TERMINAL_RUN_STATES:
+                        return run
+        # Execution callers use this operation to establish their local
+        # revision baseline for subsequent CAS mutations.
+        await self._ensure_resource_loaded("runs", "run_id", run_id, require_events=False)
         return await super().get_run(run_id)
 
     @cached_session_operation
+    async def get_authorized_run_view(self, run_id, context):
+        if not self._resource_is_loaded("runs", run_id):
+            async with self._indexed_reader("run_id", run_id) as reader:
+                if reader is not None:
+                    return await reader._query_get_run(run_id, context=context)
+        return None
+
+    @cached_session_operation
     async def get_run_result(self, run_id):
+        if not self._resource_is_loaded("runs", run_id) or self._run_events_are_deferred(run_id):
+            async with self._indexed_reader("run_id", run_id) as reader:
+                if reader is not None:
+                    return await reader._query_get_run_result(run_id)
         await self._ensure_resource_loaded("runs", "run_id", run_id)
         return await super().get_run_result(run_id)
 
     @cached_session_operation
+    async def get_authorized_run_result(self, run_id, context) -> RunResult | None:
+        # A targeted read checks ownership and reads the ledger in one snapshot.
+        # Returning None keeps the normal path for loaded or legacy Sessions.
+        if self._resource_is_loaded("runs", run_id) and not self._run_events_are_deferred(run_id):
+            return None
+        async with self._indexed_reader("run_id", run_id) as reader:
+            if reader is not None:
+                return await reader._query_get_run_result(run_id, context=context)
+        return None
+
+    @cached_session_operation
     async def find_start_run(self, session_id, idempotency_key, context):
+        if session_id not in self._loaded_session_ids:
+            async with self._indexed_reader("session_id", session_id) as reader:
+                if reader is not None:
+                    handled, result = await reader._query_find_start_run(session_id, idempotency_key, context)
+                    if handled:
+                        return result
         try:
             await self._ensure_session_loaded(session_id, missing_ok=True)
             return await super().find_start_run(session_id, idempotency_key, context)
@@ -131,22 +261,42 @@ class DurableSessionLoading(DurableAggregateCache):
 
     @cached_session_operation
     async def get_start_command(self, run_id):
-        await self._ensure_resource_loaded("runs", "run_id", run_id)
+        if not self._resource_is_loaded("runs", run_id):
+            async with self._indexed_reader("run_id", run_id) as reader:
+                if reader is not None:
+                    return await reader._query_get_start_command(run_id)
+        await self._ensure_resource_loaded("runs", "run_id", run_id, require_events=False)
         return await super().get_start_command(run_id)
 
     @cached_session_operation
     async def get_latest_checkpoint(self, run_id):
-        await self._ensure_resource_loaded("runs", "run_id", run_id)
+        if not self._resource_is_loaded("runs", run_id):
+            async with self._indexed_reader("run_id", run_id) as reader:
+                if reader is not None:
+                    return await reader._query_get_latest_checkpoint(run_id)
+        await self._ensure_resource_loaded("runs", "run_id", run_id, require_events=False)
         return await super().get_latest_checkpoint(run_id)
 
     @cached_session_operation
+    async def read_interrupted_run_recovery_state(self, run_id) -> RunRecoveryState | None:
+        if not self._resource_is_loaded("runs", run_id):
+            async with self._indexed_reader("run_id", run_id) as reader:
+                if reader is not None:
+                    return await reader._query_interrupted_run_recovery_state(run_id)
+        return None
+
+    @cached_session_operation
     async def read_events(self, run_id, **kwargs):
+        if not self._resource_is_loaded("runs", run_id) or self._run_events_are_deferred(run_id):
+            async with self._indexed_reader("run_id", run_id) as reader:
+                if reader is not None:
+                    return await reader._query_read_events(run_id, **kwargs)
         await self._ensure_resource_loaded("runs", "run_id", run_id)
         return await super().read_events(run_id, **kwargs)
 
     @cached_session_operation
     async def read_stream_previews(self, run_id, **kwargs):
-        await self._ensure_resource_loaded("runs", "run_id", run_id)
+        await self._ensure_resource_loaded("runs", "run_id", run_id, require_events=False)
         return await super().read_stream_previews(run_id, **kwargs)
 
     @cached_session_operation
@@ -167,7 +317,7 @@ class DurableSessionLoading(DurableAggregateCache):
 
     @cached_session_operation
     async def read_fork_base_events(self, run_id):
-        await self._ensure_resource_loaded("runs", "run_id", run_id)
+        await self._ensure_resource_loaded("runs", "run_id", run_id, require_events=False)
         return await super().read_fork_base_events(run_id)
 
     @cached_session_operation
@@ -178,6 +328,7 @@ class DurableSessionLoading(DurableAggregateCache):
     @cached_session_operation
     async def propose_session_commit(self, command, context):
         await self._ensure_resource_loaded("runs", "run_id", command.run_id)
+        await self._ensure_session_history_loaded(self._runs[command.run_id].session_id)
         return await super().propose_session_commit(command, context)
 
     @cached_session_operation
@@ -185,12 +336,18 @@ class DurableSessionLoading(DurableAggregateCache):
         await self._ensure_resource_loaded(
             "session_commit_proposals", "proposal_id", command.proposal_id
         )
+        await self._ensure_session_history_loaded(
+            self._session_commit_proposals[command.proposal_id].session_id,
+        )
         return await super().publish_session_commit(command, context)
 
     @cached_session_operation
     async def reject_session_commit(self, command, context):
         await self._ensure_resource_loaded(
             "session_commit_proposals", "proposal_id", command.proposal_id
+        )
+        await self._ensure_session_history_loaded(
+            self._session_commit_proposals[command.proposal_id].session_id,
         )
         return await super().reject_session_commit(command, context)
 
@@ -203,29 +360,41 @@ class DurableSessionLoading(DurableAggregateCache):
 
     @cached_session_operation
     async def get_checkpoint(self, checkpoint_id):
+        if not self._resource_is_loaded("checkpoints", checkpoint_id):
+            async with self._indexed_reader("checkpoint_id", checkpoint_id) as reader:
+                if reader is not None:
+                    return await reader._query_get_checkpoint(checkpoint_id)
         await self._ensure_resource_loaded(
-            "checkpoints", "checkpoint_id", checkpoint_id
+            "checkpoints", "checkpoint_id", checkpoint_id, require_events=False,
         )
         return await super().get_checkpoint(checkpoint_id)
 
     @cached_session_operation
     async def get_suspension(self, suspension_id):
+        if not self._resource_is_loaded("suspensions", suspension_id):
+            async with self._indexed_reader("suspension_id", suspension_id) as reader:
+                if reader is not None:
+                    return await reader._query_get_suspension(suspension_id)
         await self._ensure_resource_loaded(
-            "suspensions", "suspension_id", suspension_id
+            "suspensions", "suspension_id", suspension_id, require_events=False,
         )
         return await super().get_suspension(suspension_id)
 
     @cached_session_operation
     async def get_interaction(self, interaction_id):
+        if not self._resource_is_loaded("interactions", interaction_id):
+            async with self._indexed_reader("interaction_id", interaction_id) as reader:
+                if reader is not None:
+                    return await reader._query_get_interaction(interaction_id)
         await self._ensure_resource_loaded(
-            "interactions", "interaction_id", interaction_id
+            "interactions", "interaction_id", interaction_id, require_events=False,
         )
         return await super().get_interaction(interaction_id)
 
     @cached_session_operation
     async def get_interaction_resolution(self, interaction_id):
         await self._ensure_resource_loaded(
-            "interactions", "interaction_id", interaction_id
+            "interactions", "interaction_id", interaction_id, require_events=False,
         )
         return await super().get_interaction_resolution(interaction_id)
 
@@ -236,12 +405,12 @@ class DurableSessionLoading(DurableAggregateCache):
 
     @cached_session_operation
     async def claim_steers(self, *, run_id, **kwargs):
-        await self._ensure_resource_loaded("runs", "run_id", run_id)
+        await self._ensure_resource_loaded("runs", "run_id", run_id, require_events=False)
         return await super().claim_steers(run_id=run_id, **kwargs)
 
     @cached_session_operation
     async def list_steers(self, run_id):
-        await self._ensure_resource_loaded("runs", "run_id", run_id)
+        await self._ensure_resource_loaded("runs", "run_id", run_id, require_events=False)
         return await super().list_steers(run_id)
 
     @cached_session_operation
@@ -283,7 +452,7 @@ class DurableSessionLoading(DurableAggregateCache):
         async with lock:
             if session_id in self._loaded_session_ids:
                 return
-            payload = await self._fetch_session(session_id)
+            payload = await self._fetch_session_for_install(session_id)
             if payload is None:
                 if missing_ok:
                     return
@@ -336,13 +505,23 @@ class DurableSessionLoading(DurableAggregateCache):
     async def _list_descendant_ids(self, session_id: str) -> list[str]:
         return await self.list_workspace_descendant_ids([session_id])
 
+    async def _ensure_session_history_loaded(self, session_id: str) -> None:
+        """Adapters that defer event payloads provide a full-history fallback."""
+
+    def _run_events_are_deferred(self, run_id: str) -> bool:
+        row = self._runs.get(run_id)
+        return row is not None and run_id in self._deferred_run_events.get(row.session_id, ())
+
     async def _ensure_resource_loaded(
-        self, collection: str, identity_key: str, identity: str
+        self, collection: str, identity_key: str, identity: str, *, require_events: bool = True,
     ) -> None:
         if self._resource_is_loaded(collection, identity):
             row = getattr(self, "_" + collection)[identity]
             sid = getattr(row, "session_id", None) or self._runs[row.run_id].session_id
             self._session_cache.pin(sid)
+            target_run_id = getattr(row, "run_id", None)
+            if require_events and target_run_id in self._deferred_run_events.get(sid, ()):
+                await self._ensure_session_history_loaded(sid)
             return
         await self._ensure_ready()
         session_id = await self._locate_session(identity_key, identity)
@@ -351,6 +530,9 @@ class DurableSessionLoading(DurableAggregateCache):
         await self._ensure_session_loaded(session_id)
         if not self._resource_is_loaded(collection, identity):
             raise self._not_found(f"{identity_key}.not_found", identity)
+        row = getattr(self, "_" + collection)[identity]
+        if require_events and getattr(row, "run_id", None) in self._deferred_run_events.get(session_id, ()):
+            await self._ensure_session_history_loaded(session_id)
 
     def _resource_is_loaded(self, collection: str, identity: str) -> bool:
         mappings = {

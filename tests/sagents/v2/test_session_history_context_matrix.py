@@ -17,6 +17,7 @@ from sagents.v2.agent.policy import ApprovalStrategy, DefaultToolPolicy
 from sagents.v2.context import DefaultContextAssembler, InMemoryConversationSummaryStore, RunMetadataContextProvider, SummaryOnlyContextReducer
 from sagents.v2.context.plugins.run_history_window import RecentRunHistoryWindow
 from sagents.v2.context.plugins.summary_session import SessionDerivedConversationSummaryStore
+from sagents.v2.context.session_history import SessionHistoryLedgerBuilder
 from sagents.v2.contracts.commands import CancelRun, InputItem, ReplyInteraction, StartRun
 from sagents.v2.contracts.items import TextBlock
 from sagents.v2.contracts.principals import (
@@ -246,7 +247,8 @@ async def test_serial_run_projects_completed_history_from_previous_runs():
     SessionConcurrencyMode.FORK,
     SessionConcurrencyMode.SNAPSHOT_ISOLATED,
 ])
-async def test_run_history_window_preserves_prefix_search_and_overflow_recovery(tmp_path, limits, mode):
+async def test_run_history_window_preserves_prefix_search_and_overflow_recovery(tmp_path, limits, mode, monkeypatch):
+    monkeypatch.setattr(SessionHistoryLedgerBuilder, "_CONTEXT_PAGE_SIZE", 2)
     now = datetime.now(timezone.utc)
     runtime = ephemeral_runtime(clock=lambda: now)
     old_text = "The original release codename was Saturn."
@@ -708,7 +710,8 @@ async def test_snapshot_reads_its_base_but_is_not_published_into_serial_history(
 
 
 @pytest.mark.asyncio
-async def test_snapshot_publication_is_explicit_and_visible_only_after_publish_boundary():
+async def test_snapshot_publication_is_explicit_and_visible_only_after_publish_boundary(monkeypatch):
+    monkeypatch.setattr(SessionHistoryLedgerBuilder, "_CONTEXT_PAGE_SIZE", 2)
     runtime = ephemeral_runtime()
     seed = await runtime.start_run(command("seed", "publish-seed"), CONTEXT)
     await execute(

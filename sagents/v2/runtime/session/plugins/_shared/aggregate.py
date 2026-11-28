@@ -17,10 +17,14 @@ from sagents.v2.runtime.session.journal import (
     SessionStateDeltaMutation,
 )
 from sagents.v2.runtime.session.state import SessionStoreCoordinator
+from sagents.v2.runtime.session.write_format import LEGACY_SESSION_WRITES
+from sagents.v2.contracts.events import RuntimeEvent
 from .cache import IdleSessionCache
 
 
 DEFAULT_DURABLE_CACHE_BYTES = 1024**3
+_LARGE_AGGREGATE_EVENT_COUNT = 16_384
+_DEFER_TERMINAL_EVENT_COUNT = 512
 
 
 def _principal_lookup_key(principal_type: str, principal_id: str) -> str:
@@ -60,6 +64,55 @@ _LOCATION_KINDS = (
 
 def _json(value: Any) -> str:
     return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _reference_command_events(rows: dict[str, Any]) -> None:
+    """Store receipts alongside the canonical Run event table by sequence."""
+    if LEGACY_SESSION_WRITES or "command_results" not in rows:
+        return
+    receipts = []
+    for row in rows["command_results"]:
+        result = row["result"]
+        if result.get("events"):
+            referenced = {key: value for key, value in result.items() if key != "events"}
+            referenced["event_sequences"] = [event["run_sequence"] for event in result["events"]]
+            row = {**row, "result": referenced}
+        receipts.append(row)
+    rows["command_results"] = receipts
+
+
+def _has_large_event_history(payload: dict[str, Any]) -> bool:
+    return int(payload["sessions"][0]["last_sequence"]) >= _LARGE_AGGREGATE_EVENT_COUNT
+
+
+def _aggregate_json_parts(payload: dict[str, Any]):
+    """Encode an aggregate in wire order without joining its event arrays."""
+    def array(rows):
+        yield "["
+        for position, row in enumerate(rows):
+            if position:
+                yield ","
+            yield _json(row.model_dump(mode="json") if isinstance(row, RuntimeEvent) else row)
+        yield "]"
+
+    yield "{"
+    for position, (key, data) in enumerate(payload.items()):
+        if position:
+            yield ","
+        yield _json(key) + ":"
+        if isinstance(data, (list, tuple)):
+            yield from array(data)
+        elif key in {"run_events", "fork_base_events", "steer_inbox"}:
+            yield "{"
+            for index, (run_id, rows) in enumerate(data.items()):
+                if index:
+                    yield ","
+                yield _json(run_id) + ":"
+                yield from array(rows)
+            yield "}"
+        else:
+            yield _json(data)
+    yield "}"
 
 
 def _decode_json(value: Any) -> Any:
@@ -122,6 +175,9 @@ class DurableAggregateCache:
     ):
         self._load_locks = WeakValueDictionary()
         self._loaded_session_ids = set()
+        self._deferred_run_events: dict[str, frozenset[str]] = {}
+        self._deferred_command_receipts: set[str] = set()
+        self._stale_session_ids: set[str] = set()
         self._persisted_run_sequences = {}
         self._persisted_session_runs = {}
         self._persisted_session_revisions = {}
@@ -136,12 +192,12 @@ class DurableAggregateCache:
             idle_seconds=cache_idle_seconds,
         )
 
-    async def _reload_session_from_storage_locked(self, session_id: str) -> None:
+    async def _reload_session_from_storage_locked(self, session_id: str, *, fetch=None) -> None:
         # Keep the aggregate installed during I/O. Otherwise lazy readers can
         # install it in the eviction gap and recovery installs it a second time.
         # The caller holds the Session operation lock; replacement of the shared
         # state must also be atomic with respect to other Session loaders.
-        payload = await self._fetch_session(session_id)
+        payload = await (fetch or self._fetch_session_for_install)(session_id)
         prepared = (
             await asyncio.to_thread(self._prepare_session, payload)
             if payload is not None
@@ -152,6 +208,9 @@ class DurableAggregateCache:
                 self._evict_session_locked(session_id)
             if payload is not None:
                 self._install_session_locked(payload, prepared=prepared)
+
+    async def _fetch_session_for_install(self, session_id: str) -> dict[str, Any] | None:
+        return await self._fetch_session(session_id)
 
     def _evict_session_locked(self, session_id: str) -> None:
         run_ids = self._session_run_ids_locked(session_id)
@@ -176,6 +235,8 @@ class DurableAggregateCache:
                 self._subscribers.pop(run_id, None)
 
     def _forget_persisted_session(self, session_id: str) -> None:
+        self._deferred_run_events.pop(session_id, None)
+        self._deferred_command_receipts.discard(session_id)
         self._session_cache.forget(session_id)
         self._loaded_session_ids.discard(session_id)
         self._persisted_session_revisions.pop(session_id, None)
@@ -222,9 +283,23 @@ class DurableAggregateCache:
                     safe_to_resume=False,
                 )
             )
+        ledgers = payload.get("run_events", {})
+        has_typed_events = any(events and isinstance(events[0], RuntimeEvent) for events in ledgers.values())
+        if _has_large_event_history(payload) or has_typed_events:
+            cache_bytes = 4 * sum(len(part.encode()) for part in _aggregate_json_parts(payload))
+            # The loader owns this payload. Replace raw event rows one by
+            # one so the coordinator does not retain a JSON object graph
+            # for the entire history alongside the validated event models.
+            for events in ledgers.values():
+                for index, event in enumerate(events):
+                    events[index] = RuntimeEvent.model_validate(event)
+        else:
+            cache_bytes = 4 * len(_json(payload).encode())
         prepared = SessionStoreCoordinator()
-        prepared._load_state_locked(payload)
-        return prepared, 4 * len(_json(payload).encode())
+        prepared._load_state_locked(
+            payload, deferred_run_events=frozenset(payload.get("_deferred_run_events", ())),
+        )
+        return prepared, cache_bytes
 
     def _install_session_locked(
         self, payload: dict[str, Any], *, prepared=None
@@ -234,12 +309,17 @@ class DurableAggregateCache:
         )
         session_id = payload["sessions"][0]["session_id"]
         install_session_objects(self, prepared)
+        deferred = frozenset(payload.get("_deferred_run_events", ()))
+        if deferred:
+            self._deferred_run_events[session_id] = deferred
+        if payload.get("_deferred_command_receipts"):
+            self._deferred_command_receipts.add(session_id)
         self._remember_persisted_session(
             session_id,
             int(payload["sessions"][0]["revision"]),
             {
-                run_id: len(events)
-                for run_id, events in payload.get("run_events", {}).items()
+                row["run_id"]: int(row["last_run_sequence"])
+                for row in payload.get("runs", ())
             },
             self._location_rows(session_id, payload),
             self._start_key_rows(session_id, payload),
@@ -256,6 +336,7 @@ class DurableAggregateCache:
             compact[key] = state.get(key, [])
         for key in _COMPACT_MAPS:
             compact[key] = state.get(key, {})
+        _reference_command_events(compact)
         return compact
 
     @staticmethod

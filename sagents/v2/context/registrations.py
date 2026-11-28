@@ -36,6 +36,7 @@ def register_context_plugins(registry: ExtensionRegistry) -> None:
             "properties": {
                 "max_age_seconds": {"type": "integer", "minimum": 1, "title": "History age limit (seconds)"},
                 "max_turns": {"type": "integer", "minimum": 1, "title": "Maximum historical turns"},
+                "max_bytes": {"type": "integer", "minimum": 1, "title": "Maximum stored history bytes"},
             },
             "additionalProperties": False,
         },

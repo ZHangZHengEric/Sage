@@ -12,6 +12,8 @@ import hashlib
 import json
 import time
 import uuid
+from collections.abc import AsyncIterable
+from contextlib import aclosing
 from typing import Any, TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
@@ -22,7 +24,10 @@ from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2E
 from sagents.v2.contracts.run_state import RunState, TERMINAL_RUN_STATES
 from sagents.v2.runtime.observability.logs import get_logger
 from sagents.v2.runtime.observability.timing import record_framework_phase
-from .aggregate import _json, _principal_lookup_key
+from .aggregate import (
+    _DEFER_TERMINAL_EVENT_COUNT, _LARGE_AGGREGATE_EVENT_COUNT, _aggregate_json_parts, _has_large_event_history, _json,
+    _principal_lookup_key,
+)
 from .redis_heads import RedisManagedSessionHeads
 from .redis_archive import RedisArchiveProtocol
 from .redis_metadata import metadata_index_keys, prepare_run_metadata, publish_run_metadata
@@ -32,6 +37,8 @@ LOGGER = get_logger(__name__)
 _STOPPED = TERMINAL_RUN_STATES | {RunState.SUSPENDED}
 _EVENT_TAIL_ROWS = 256
 _EVENT_TAIL_ROW_BYTES = 16 * 1024
+_MAX_ARCHIVED_LOAD_DELTA_REVISIONS = 128
+_MAX_ARCHIVED_LOAD_DELTA_BYTES = 8 * 1024 * 1024
 
 
 class RedisSessionPersistence(RedisArchiveProtocol, RedisManagedSessionHeads):
@@ -83,6 +90,9 @@ class RedisSessionPersistence(RedisArchiveProtocol, RedisManagedSessionHeads):
 
     def _key(self, name):
         return f"{self.key_prefix}:{name}"
+
+    def _history_event_reader(self):
+        return self._archive
 
     def _session_key(self, sid):
         return self._key(f"session:{sid}")
@@ -166,6 +176,9 @@ class RedisSessionPersistence(RedisArchiveProtocol, RedisManagedSessionHeads):
         )
         head = mutation["upserts"]["sessions"][0]
         revision = int(head["revision"])
+        deferred = self._deferred_run_events.get(sid, ())
+        if any(self._run_events.get(run_id) for run_id in deferred):
+            raise RuntimeError("cannot change a deferred Run event ledger")
         # Full snapshots are compacted by the archive worker, never by a Run commit.
         compact = expected is None
         if compact:
@@ -270,6 +283,7 @@ class RedisSessionPersistence(RedisArchiveProtocol, RedisManagedSessionHeads):
                         "deleted",
                         "delete_id",
                         "archived_revision",
+                        "archived_prefix",
                         "base",
                         "base_snapshot",
                         "base_parts",
@@ -398,7 +412,7 @@ class RedisSessionPersistence(RedisArchiveProtocol, RedisManagedSessionHeads):
             sid,
             revision,
             {
-                rid: len(self._run_events[rid])
+                rid: self._runs[rid].last_run_sequence
                 for rid in self._session_run_ids_locked(sid)
             },
             rows,
@@ -441,8 +455,7 @@ class RedisSessionPersistence(RedisArchiveProtocol, RedisManagedSessionHeads):
                     values.extend(rows)
         return values
 
-    async def _read_hot(self, key):
-        """Read an immutable base plus a bounded range of deltas, retrying compaction races."""
+    async def _read_hot_header(self, key, *, include_archive=False):
         names = (
             "revision",
             "last_sequence",
@@ -451,28 +464,32 @@ class RedisSessionPersistence(RedisArchiveProtocol, RedisManagedSessionHeads):
             "base_snapshot",
             "base_parts",
         )
-        for _ in range(5):
-            values = await self._redis.hmget(key, names)
-            fields = {
-                name: value for name, value in zip(names, values) if value is not None
-            }
+        if include_archive:
+            names += ("archived_revision", "commit_id")
+        values = await self._redis.hmget(key, names)
+        return {name: value for name, value in zip(names, values) if value is not None}
+
+    async def _read_snapshot_base(self, key, fields):
+        if token := fields.get("base_snapshot"):
+            parts = await self._read_hash_fields(
+                self._key(f"snapshot:{token}"),
+                [str(i) for i in range(int(fields["base_parts"]))],
+            )
+            return "".join(parts) if all(part is not None for part in parts) else None
+        return await self._redis.hget(key, "base")
+
+    async def _read_hot(self, key, *, initial_header=None):
+        """Read an immutable base plus a bounded range of deltas, retrying compaction races."""
+        for attempt in range(5):
+            fields = initial_header if attempt == 0 and initial_header is not None else await self._read_hot_header(key)
             if fields.get("deleted") == "1":
                 return fields
-            if values[0] is None:
+            if "revision" not in fields:
                 return {}
-            token = fields.get("base_snapshot")
-            if token:
-                snapshot_key = self._key(f"snapshot:{token}")
-                parts = await self._read_hash_fields(
-                    snapshot_key, [str(i) for i in range(int(fields["base_parts"]))]
-                )
-                if any(part is None for part in parts):
-                    continue
-                fields["base"] = "".join(parts)
-            else:
-                fields["base"] = await self._redis.hget(key, "base")
-                if fields["base"] is None:
-                    continue
+            base = await self._read_snapshot_base(key, fields)
+            if base is None:
+                continue
+            fields["base"] = base
             if "base_revision" in fields:
                 base_revision = int(fields["base_revision"])
             else:
@@ -499,6 +516,27 @@ class RedisSessionPersistence(RedisArchiveProtocol, RedisManagedSessionHeads):
         )
 
     async def _stage_snapshot(self, encoded):
+        return await self._stage_snapshot_chunks(
+            encoded[start : start + self.snapshot_chunk_chars]
+            for start in range(0, len(encoded), self.snapshot_chunk_chars)
+        )
+
+    def _archive_snapshot_chunks(self, payload):
+        pending, size = [], 0
+        for part in _aggregate_json_parts(payload):
+            start = 0
+            while start < len(part):
+                stop = min(len(part), start + self.snapshot_chunk_chars - size)
+                pending.append(part[start:stop])
+                size += stop - start
+                start = stop
+                if size == self.snapshot_chunk_chars:
+                    yield "".join(pending)
+                    pending, size = [], 0
+        if pending:
+            yield "".join(pending)
+
+    async def _stage_snapshot_chunks(self, chunks):
         token = uuid.uuid4().hex
         key = self._key(f"snapshot:{token}")
         count = 0
@@ -511,10 +549,13 @@ class RedisSessionPersistence(RedisArchiveProtocol, RedisManagedSessionHeads):
                 pipe.expire(key, max(60, self.retention_seconds))
                 await pipe.execute()
 
-        for count, start in enumerate(
-            range(0, len(encoded), self.snapshot_chunk_chars), 1
-        ):
-            chunk = encoded[start : start + self.snapshot_chunk_chars]
+        async def as_async():
+            for chunk in chunks:
+                yield chunk
+
+        stream = chunks if isinstance(chunks, AsyncIterable) else as_async()
+        async for chunk in stream:
+            count += 1
             chunk_size = len(chunk.encode("utf-8"))
             if batch and (
                 len(batch) >= 32 or size + chunk_size > self.archive_batch_bytes
@@ -527,8 +568,191 @@ class RedisSessionPersistence(RedisArchiveProtocol, RedisManagedSessionHeads):
             await upload()
         return token, count
 
-    async def _fetch_session(self, sid):
-        fields = await self._read_hot(self._session_key(sid))
+    async def _stream_archived_snapshot(self, sid, payload):
+        """Build the existing full wire format without installing old Run events."""
+        archive = self._archive
+        deferred = set(payload["_deferred_run_events"])
+        compact = {key: value for key, value in payload.items()
+                   if key not in {"_deferred_run_events", "_mutation_count", "run_events"}}
+        async def parts():
+            # The compact encoder's final closing brace is replaced by the
+            # wire-compatible event map streamed from the SQL archive.
+            fragments = iter(_aggregate_json_parts(compact))
+            previous = next(fragments)
+            for part in fragments:
+                yield previous
+                previous = part
+            yield ',"run_events":{'
+            async with archive._reader_connection() as connection:
+                await archive._begin_snapshot(connection)
+                async with connection.cursor() as cursor:
+                    for position, row in enumerate(payload["runs"]):
+                        if position:
+                            yield ","
+                        run_id = row["run_id"]
+                        yield _json(run_id) + ":["
+                        if run_id in deferred:
+                            async with aclosing(archive._run_event_rows(
+                                cursor, sid, run_id, through=row["last_run_sequence"],
+                            )) as events:
+                                async for event in events:
+                                    if event.run_sequence != 1:
+                                        yield ","
+                                    yield event.model_dump_json()
+                        else:
+                            for index, value in enumerate(payload["run_events"].get(run_id, ())):
+                                if index:
+                                    yield ","
+                                yield value.model_dump_json() if isinstance(value, RuntimeEvent) else _json(value)
+                        yield "]"
+            yield "}}"
+
+        pending, size = [], 0
+        async with aclosing(parts()) as values:
+            async for part in values:
+                start = 0
+                while start < len(part):
+                    stop = min(len(part), start + self.snapshot_chunk_chars - size)
+                    pending.append(part[start:stop])
+                    size += stop - start
+                    start = stop
+                    if size == self.snapshot_chunk_chars:
+                        yield "".join(pending)
+                        pending, size = [], 0
+        if pending:
+            yield "".join(pending)
+
+    async def _fetch_session_for_install(self, sid):
+        # Keep the existing Redis snapshot fully compatible with other workers.
+        # This process can install an SQL view with archived terminal Run
+        # events deferred, provided that the current Redis revision is proven.
+        fetch = getattr(self._archive, "_fetch_session_for_install", None)
+        previous_deferred = self._deferred_run_events.get(sid)
+        # A local reader may already have selected a materialized Run ledger
+        # before a revision refresh. Keep those ledgers resident on refresh.
+        if callable(fetch) and (sid not in self._loaded_session_ids or previous_deferred is not None):
+            header = await self._read_hot_header(self._session_key(sid), include_archive=True)
+            try:
+                if (not header and previous_deferred is None
+                        and not await self._redis.sismember(self._key("resident"), sid)):
+                    payload = await fetch(sid)
+                    if payload is not None:
+                        return await self._seed_archived_session(sid, payload)
+                    # A writer can create the Redis head while SQL is queried.
+                    header = await self._read_hot_header(self._session_key(sid), include_archive=True)
+                    if not header:
+                        return None
+                payload = await self._read_archived_session_for_install(sid, fetch, header)
+            except Exception as exc:
+                # Redis remains replayable when the optional archive
+                # projection is missing, stale, or temporarily unavailable.
+                LOGGER.debug(
+                    "session.redis.archived_install_fallback",
+                    "Using the Redis journal after archive projection failed",
+                    session_id=sid, error_type=type(exc).__name__,
+                )
+                payload = None
+            if payload is not None and (
+                previous_deferred is None
+                or previous_deferred.issuperset(payload.get("_deferred_run_events", ()))
+            ):
+                return payload
+            return await self._fetch_session(sid, initial_header=header)
+        return await self._fetch_session(sid)
+
+    async def _read_archived_session_for_install(self, sid, fetch, header):
+        key = self._session_key(sid)
+        fields = ("revision", "archived_revision", "last_sequence", "commit_id", "deleted")
+        before = [header.get(field) for field in fields]
+        revision, archived, last_sequence, commit_id, deleted = before
+        if (
+            revision is None or archived is None or not commit_id or deleted == "1"
+            or last_sequence is None
+            or int(last_sequence) < min(_LARGE_AGGREGATE_EVENT_COUNT, _DEFER_TERMINAL_EVENT_COUNT)
+            or int(revision) - int(archived) > _MAX_ARCHIVED_LOAD_DELTA_REVISIONS
+        ):
+            return None
+        read_execution = getattr(self._archive, "_fetch_execution_session_for_install", fetch)
+        payload = await read_execution(sid)
+        if payload is None:
+            return None
+        base_revision = int(payload["sessions"][0]["revision"])
+        if not int(archived) <= base_revision <= int(revision):
+            return None
+        mutation_count = int(payload.pop("_mutation_count", 0))
+        deferred = payload.pop("_deferred_run_events", ())
+        deferred_receipts = payload.pop("_deferred_command_receipts", False)
+        if base_revision < int(revision):
+            rows = await self._read_archived_delta_rows(key, base_revision, int(revision))
+            if rows is None:
+                return None
+            payload = await asyncio.to_thread(
+                self._replay_archived_install_deltas, payload, deferred, rows,
+                int(revision), int(last_sequence),
+            )
+            if payload is None:
+                return None
+            mutation_count += len(rows)
+        if (
+            payload["sessions"][0]["last_sequence"] != int(last_sequence)
+            or await self._redis.hmget(key, fields) != before
+        ):
+            return None
+        payload["_mutation_count"] = mutation_count
+        if deferred:
+            payload["_deferred_run_events"] = list(deferred)
+        if deferred_receipts:
+            payload["_deferred_command_receipts"] = True
+        return payload
+
+    async def _read_archived_delta_rows(self, key, base_revision, revision):
+        revisions = range(base_revision + 1, revision + 1)
+        if not revisions:
+            return ()
+        names = [f"d:{number}" for number in revisions]
+        async with self._redis.pipeline(transaction=False) as pipe:
+            for name in names:
+                pipe.hstrlen(key, name)
+            sizes = await pipe.execute()
+        if not all(sizes) or sum(sizes) > _MAX_ARCHIVED_LOAD_DELTA_BYTES:
+            return None
+        encoded = await self._read_hash_fields(key, names)
+        if any(value is None for value in encoded):
+            return None
+        return tuple(zip(revisions, encoded, strict=True))
+
+    def _replay_archived_install_deltas(self, payload, deferred, rows, revision, last_sequence):
+        deferred_ids = set(deferred)
+        decoded = []
+        for number, encoded in rows:
+            delta = json.loads(encoded)
+            # These archived ledgers must be present to replay edits to their
+            # events. Retain the full legacy load for unusual history rewrites.
+            if any(
+                deferred_ids.intersection(delta.get(operation, {}).get("run_events", ()))
+                for operation in ("appends", "replacements", "map_deletes")
+            ):
+                return None
+            if any(
+                row[0] in deferred_ids for row in delta.get("deletes", {}).get("runs", ())
+            ):
+                return None
+            if any(
+                row.get("run_id") in deferred_ids
+                and "state" in row and row["state"] not in TERMINAL_RUN_STATES
+                for operation in ("upserts", "patches")
+                for row in delta.get(operation, {}).get("runs", ())
+            ):
+                return None
+            decoded.append((number, delta))
+        return self._replay_mutations(payload, decoded, revision, last_sequence)
+
+    async def _fetch_session(self, sid, *, initial_header=None):
+        key = self._session_key(sid)
+        fields = (
+            await self._read_hot(key)
+            if initial_header is None else await self._read_hot(key, initial_header=initial_header)
+        )
         if fields:
             return (
                 None
@@ -579,8 +803,15 @@ class RedisSessionPersistence(RedisArchiveProtocol, RedisManagedSessionHeads):
     async def _seed_archived_session(self, sid, payload):
         payload.pop("_mutation_count", None)
         key = self._session_key(sid)
-        encoded = await asyncio.to_thread(_json, payload)
-        token, parts = await self._stage_snapshot(encoded)
+        if payload.get("_deferred_run_events"):
+            async with aclosing(self._stream_archived_snapshot(sid, payload)) as chunks:
+                token, parts = await self._stage_snapshot_chunks(chunks)
+        elif _has_large_event_history(payload):
+            token, parts = await self._stage_snapshot_chunks(self._archive_snapshot_chunks(payload))
+        else:
+            encoded = await asyncio.to_thread(_json, payload)
+            token, parts = await self._stage_snapshot(encoded)
+            del encoded
         snapshot_key = self._key(f"snapshot:{token}")
 
         async def seed():
@@ -605,6 +836,7 @@ class RedisSessionPersistence(RedisArchiveProtocol, RedisManagedSessionHeads):
                             "revision": head["revision"],
                             "last_sequence": head["last_sequence"],
                             "archived_revision": head["revision"],
+                            "archived_prefix": f'{head["revision"]}:{head["last_sequence"]}',
                             "activity_revision": head["revision"],
                             "activity_commit": token,
                             "commit_id": token,
@@ -620,8 +852,21 @@ class RedisSessionPersistence(RedisArchiveProtocol, RedisManagedSessionHeads):
                         pipe.sadd(self._key("resident"), sid)
                         pipe.persist(self._key(f"snapshot:{token}"))
                     await pipe.execute()
+                    return True
+                return False
 
-        await self._retry_transaction(seed)
+        if await self._retry_transaction(seed):
+            # SQL already rebuilt and verified this exact revision. A small
+            # head read detects a writer that published after our transaction;
+            # downloading and parsing our own snapshot would retain both copies.
+            head = payload["sessions"][0]
+            revision, commit, deleted = await self._redis.hmget(
+                key, ("revision", "commit_id", "deleted")
+            )
+            if revision == str(head["revision"]) and commit == token and deleted != "1":
+                return payload
+        else:
+            await self._redis.delete(snapshot_key)
         fields = await self._read_hot(key)
         return (
             None
@@ -641,7 +886,7 @@ class RedisSessionPersistence(RedisArchiveProtocol, RedisManagedSessionHeads):
             self._recovery_required.difference_update(uncertain)
         await super()._ensure_sessions_loaded(ids)
 
-    async def _ensure_resource_loaded(self, collection, identity_key, identity):
+    async def _ensure_resource_loaded(self, collection, identity_key, identity, **options):
         await self._ensure_ready()
         if self._recovery_required and self._resource_is_loaded(collection, identity):
             resource = getattr(self, f"_{collection}")[identity]
@@ -650,7 +895,7 @@ class RedisSessionPersistence(RedisArchiveProtocol, RedisManagedSessionHeads):
                 sid = self._runs[resource.run_id].session_id
             if sid in self._recovery_required:
                 await self._ensure_session_loaded(sid)
-        await super()._ensure_resource_loaded(collection, identity_key, identity)
+        await super()._ensure_resource_loaded(collection, identity_key, identity, **options)
 
     async def _locate_session(self, kind, identity):
         await self._ensure_ready()

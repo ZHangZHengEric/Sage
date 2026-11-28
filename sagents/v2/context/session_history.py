@@ -4,10 +4,14 @@ from __future__ import annotations
 
 import json
 from collections import OrderedDict
+from collections.abc import AsyncIterable
+from contextlib import aclosing
+from datetime import datetime
 from dataclasses import dataclass
 from typing import Protocol
 
 from sagents.v2.context.contracts import RunHistoryWindow
+from sagents.v2.context.plugins.run_history_window import RecentRunHistoryWindow
 from sagents.v2.context.message_time import FROZEN_TIME_KEY, frozen_time_context, historical_time_context
 from sagents.v2.contracts.conversation import order_tool_context
 from sagents.v2.contracts.commands import StartRun
@@ -31,6 +35,7 @@ from sagents.v2.contracts.session_commit import (
     SessionCommitProposalStatus,
 )
 from sagents.v2.model import ModelMessage, ModelToolCall
+from sagents.v2.runtime.session.write_format import LEGACY_SESSION_WRITES
 
 
 class SessionHistoryReader(Protocol):
@@ -102,8 +107,35 @@ class SessionEventModelProjector:
 
     def project(self, events: tuple[RuntimeEvent, ...]) -> tuple[ModelMessage, ...]:
         projected: list[_ProjectedMessage] = []
+        cancelled: set[str] = set()
+        self._append(events, projected, set(), cancelled)
+        return self._finish(projected, cancelled)
+
+    async def project_batches(
+        self, batches: AsyncIterable[tuple[RuntimeEvent, ...]], *, item_times: dict[str, datetime] | None,
+    ) -> tuple[ModelMessage, ...]:
+        projected: list[_ProjectedMessage] = []
+        cancelled: set[str] = set()
         seen_items: set[str] = set()
+        continuation_times: dict[str, datetime] = {}
+        async for events in batches:
+            self._append(events, projected, seen_items, cancelled)
+            if item_times is not None:
+                for event in events:
+                    if event.type == "continuation.decided":
+                        continuation_times[event.event_id] = event.occurred_at
+                    data = event.data
+                    if (isinstance(data, ItemEventData) and data.item is not None
+                            and data.operation in {"completed", "snapshot"}):
+                        item_times.setdefault(data.item.item_id, event.occurred_at)
+        if item_times is not None:
+            item_times.update(continuation_times)
+        return self._finish(projected, cancelled)
+
+    def _append(self, events, projected, seen_items, cancelled):
         for event in events:
+            if event.type == "run.cancelled":
+                cancelled.add(event.run_id)
             data = event.data
             if (
                 event.type == "continuation.decided"
@@ -218,10 +250,11 @@ class SessionEventModelProjector:
                         step_key=step_key,
                     )
                 )
+    @staticmethod
+    def _finish(projected, cancelled):
         # Cancellation ends the Run even if a remote tool never replied. Close
         # its model protocol pairs without inventing an execution receipt or
         # resuming the cancelled work. This also repairs older Session history.
-        cancelled = {event.run_id for event in events if event.type == "run.cancelled"}
         results = {
             (value.step_key[0], value.message.tool_call_id)
             for value in projected if value.message.role == "tool"
@@ -301,10 +334,13 @@ class SessionHistoryLedgerBuilder:
         projector: SessionEventModelProjector | None = None,
         *,
         history_window: RunHistoryWindow | None = None,
+        storage_window: bool = False,
     ) -> None:
         self.reader = reader
         self.projector = projector or SessionEventModelProjector()
         self.history_window = history_window
+        self.storage_window = storage_window
+        self._storage_bases: OrderedDict[str, tuple[ModelMessage, ...]] = OrderedDict()
         self._window_starts: OrderedDict[str, int] = OrderedDict()
         self._message_times: OrderedDict[str, str | None] = OrderedDict()
 
@@ -358,7 +394,7 @@ class SessionHistoryLedgerBuilder:
         """Build the initial ledger, including only the current acceptance prefix."""
 
         base_ledger = await self._build_base(
-            run_id, select_window=command.continuation_of_run_id is None,
+            run_id, select_window=command.continuation_of_run_id is None, use_storage_window=True,
         )
         current_prefix = []
         for event in await self.reader.read_events(run_id):
@@ -385,25 +421,114 @@ class SessionHistoryLedgerBuilder:
         self._window_starts.move_to_end(run_id)
         return self._window_starts[run_id]
 
-    async def _build_base(
-        self, run_id: str, *, select_window: bool = True
-    ) -> tuple[ModelMessage, ...]:
-        run = await self.reader.get_run(run_id)
-        events = await self._base_events(run)
+    _CONTEXT_PAGE_SIZE = 512
+
+    def storage_base(self, run_id: str) -> tuple[ModelMessage, ...] | None:
+        return self._storage_bases.get(run_id)
+
+    def restore_storage_base(self, run_id: str, base: tuple[ModelMessage, ...]) -> None:
+        self._storage_bases[run_id] = base
+        self._storage_bases.move_to_end(run_id)
+        self._window_starts[run_id] = 0
+        self._window_starts.move_to_end(run_id)
+        if len(self._storage_bases) > 128:
+            self._storage_bases.popitem(last=False)
+        if len(self._window_starts) > 128:
+            self._window_starts.popitem(last=False)
+
+    async def _read_storage_base(self, run):
+        window = self.history_window
+        read = getattr(self.reader, "read_recent_context_window", None)
+        if (LEGACY_SESSION_WRITES or not self.storage_window
+                or type(window) is not RecentRunHistoryWindow
+                or window.max_turns is None or window.max_bytes is None
+                or window.max_age_seconds is not None
+                or type(self.projector) is not SessionEventModelProjector
+                or run.concurrency_mode != SessionConcurrencyMode.SERIAL
+                or not callable(read)):
+            return None
+        selection = await read(run.session_id, through_sequence=run.base_session_sequence,
+                               max_turns=window.max_turns, max_bytes=window.max_bytes)
+        if selection is None:
+            return None
+        events, selected = selection
         messages = self.projector.project(events)
-        if select_window and self.history_window is not None and run_id not in self._window_starts:
-            # Recovery recomputes from the same accepted base and timestamp.
-            item_times = {
-                event.data.item.item_id: event.occurred_at
-                for event in reversed(events)
-                if isinstance(event.data, ItemEventData)
-                and event.data.item is not None
-                and event.data.operation in {"completed", "snapshot"}
-            }
+        if {message.metadata.get("source_run_id") for message in messages} != selected:
+            # An invisible or malformed item can make the entire Run empty.
+            return None
+        return messages
+
+    async def omitted_storage_base(self, run_id: str, retained: tuple[ModelMessage, ...]):
+        run = await self._history_anchor(run_id)
+        full = await self._project_base(run)
+        start = len(full) - len(retained)
+        if start < 0 or full[start:] != retained:
+            raise ValueError("stored history window no longer matches its canonical prefix")
+        return await self.with_message_times(full[:start], run_id=run_id)
+
+    async def rebuild_from_storage_base(
+        self, command, *, run_id, base, through_run_sequence=None, events=None,
+    ):
+        self.restore_storage_base(run_id, base)
+        return await self._rebuild_current(
+            command, run_id, base, through_run_sequence=through_run_sequence, events=events,
+        )
+
+    async def _history_anchor(self, run_id: str) -> RunSnapshot:
+        read = getattr(self.reader, "read_run_history_anchor", None)
+        if callable(read):
+            anchor = await read(run_id)
+            if anchor is not None:
+                return anchor
+        return await self.reader.get_run(run_id)
+
+    async def _project_base(self, run, *, item_times=None) -> tuple[ModelMessage, ...]:
+        read_pages = getattr(self.reader, "iter_context_session_event_pages", None)
+        if (
+            type(self.projector) is SessionEventModelProjector
+            and run.concurrency_mode != SessionConcurrencyMode.FORK
+            and run.base_session_sequence > self._CONTEXT_PAGE_SIZE
+            and callable(read_pages)
+        ):
+            canonical = await self._canonical_run_ids(run)
+
+            async def pages():
+                async with aclosing(read_pages(
+                    run.session_id, through_sequence=run.base_session_sequence,
+                    page_size=self._CONTEXT_PAGE_SIZE,
+                )) as batches:
+                    async for events in batches:
+                        yield tuple(event for event in events if event.run_id in canonical)
+
+            async with aclosing(pages()) as batches:
+                return await self.projector.project_batches(batches, item_times=item_times)
+        events = await self._base_events(run)
+        if item_times is not None:
+            for event in reversed(events):
+                data = event.data
+                if (isinstance(data, ItemEventData) and data.item is not None
+                        and data.operation in {"completed", "snapshot"}):
+                    item_times[data.item.item_id] = event.occurred_at
             item_times.update(
                 (event.event_id, event.occurred_at)
                 for event in events if event.type == "continuation.decided"
             )
+        return self.projector.project(events)
+
+    async def _build_base(
+        self, run_id: str, *, select_window: bool = True, use_storage_window: bool = False,
+    ) -> tuple[ModelMessage, ...]:
+        run = await self._history_anchor(run_id)
+        if select_window and use_storage_window:
+            base = await self._read_storage_base(run)
+            if base is not None:
+                self.restore_storage_base(run_id, base)
+                return base
+        needs_window = select_window and self.history_window is not None and run_id not in self._window_starts
+        item_times: dict[str, datetime] | None = {} if needs_window else None
+        messages = await self._project_base(run, item_times=item_times)
+        if self.history_window is not None and item_times is not None:
+            # Recovery recomputes from the same accepted base and timestamp.
             start = self.history_window.history_start(
                 messages, accepted_at=run.created_at, item_times=item_times
             )
@@ -423,13 +548,43 @@ class SessionHistoryLedgerBuilder:
     ) -> tuple[ModelMessage, ...]:
         """Rebuild an active Run ledger through an exact checkpoint boundary."""
 
-        base_events = await self._base_events(await self.reader.get_run(run_id))
-        current_events = await self.reader.read_events(run_id)
-        if through_run_sequence is not None:
+        base_ledger = await self._build_base(
+            run_id, select_window=command.continuation_of_run_id is None,
+        )
+        return await self._rebuild_current(
+            command, run_id, base_ledger, through_run_sequence=through_run_sequence,
+        )
+
+    async def prepare_rebuild(self, run_id: str):
+        """Reuse the immutable accepted prefix when recovery checks two cursors."""
+        base_ledger = None
+
+        async def rebuild(command, *, run_id: str, through_run_sequence=None):
+            nonlocal base_ledger
+            if base_ledger is None:
+                base_ledger = await self._build_base(
+                    run_id, select_window=command.continuation_of_run_id is None,
+                )
+            return await self._rebuild_current(
+                command, run_id, base_ledger, through_run_sequence=through_run_sequence,
+            )
+
+        return rebuild
+
+    async def _rebuild_current(self, command, run_id, base_ledger, *, through_run_sequence, events=None):
+        if events is not None:
+            current_events = events if through_run_sequence is None else tuple(
+                event for event in events if event.run_sequence <= through_run_sequence
+            )
+        elif through_run_sequence is None:
+            current_events = await self.reader.read_events(run_id)
+        elif through_run_sequence <= 0:
+            current_events = ()
+        else:
+            current_events = await self.reader.read_events(run_id, limit=through_run_sequence)
+            # Custom readers may return sparse ranges or ignore the limit.
             current_events = tuple(
-                event
-                for event in current_events
-                if event.run_sequence <= through_run_sequence
+                event for event in current_events if event.run_sequence <= through_run_sequence
             )
         current_ledger = self.projector.project(current_events)
         if not current_ledger:
@@ -439,7 +594,7 @@ class SessionHistoryLedgerBuilder:
                 )
                 for item in command.input
             )
-        return (*self.projector.project(base_events), *current_ledger)
+        return (*base_ledger, *current_ledger)
 
     async def _base_events(self, run: RunSnapshot) -> tuple[RuntimeEvent, ...]:
         session = await self.reader.get_session(run.session_id)
@@ -449,25 +604,7 @@ class SessionHistoryLedgerBuilder:
             return await self.reader.read_fork_base_events(run.run_id)
 
         history_session_id = run.session_id
-
-        history_runs = await self.reader.list_session_runs(history_session_id)
-        proposals = await self.reader.list_session_commit_proposals(history_session_id)
-        # Publication becomes effective only at its own durable Session event.
-        # A Run accepted from an earlier boundary must not retroactively see a
-        # proposal that happened to be published before context assembly.
-        published_snapshot_run_ids = {
-            value.source_run_id
-            for value in proposals
-            if value.status == SessionCommitProposalStatus.PUBLISHED
-            and value.published_session_sequence is not None
-            and value.published_session_sequence <= run.base_session_sequence
-        }
-        canonical_run_ids = {
-            value.run_id
-            for value in history_runs
-            if value.concurrency_mode != SessionConcurrencyMode.SNAPSHOT_ISOLATED
-            or value.run_id in published_snapshot_run_ids
-        }
+        canonical_run_ids = await self._canonical_run_ids(run)
         base_events = (
             await self.reader.read_session_events(
                 history_session_id, limit=run.base_session_sequence
@@ -484,3 +621,30 @@ class SessionHistoryLedgerBuilder:
         )
 
         return base_events
+
+    async def _canonical_run_ids(self, run: RunSnapshot) -> set[str]:
+        read = getattr(self.reader, "read_context_canonical_run_ids", None)
+        if callable(read):
+            ids = await read(run.session_id, through_sequence=run.base_session_sequence)
+            if ids is not None:
+                return ids
+        history_session_id = run.session_id
+
+        history_runs = await self.reader.list_session_runs(history_session_id)
+        proposals = await self.reader.list_session_commit_proposals(history_session_id)
+        # Publication becomes effective only at its own durable Session event.
+        # A Run accepted from an earlier boundary must not retroactively see a
+        # proposal that happened to be published before context assembly.
+        published_snapshot_run_ids = {
+            value.source_run_id
+            for value in proposals
+            if value.status == SessionCommitProposalStatus.PUBLISHED
+            and value.published_session_sequence is not None
+            and value.published_session_sequence <= run.base_session_sequence
+        }
+        return {
+            value.run_id
+            for value in history_runs
+            if value.concurrency_mode != SessionConcurrencyMode.SNAPSHOT_ISOLATED
+            or value.run_id in published_snapshot_run_ids
+        }

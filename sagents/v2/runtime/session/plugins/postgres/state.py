@@ -76,7 +76,6 @@ class _PostgresSessionState(
         self._pool = None
         self._init_lock = asyncio.Lock()
         self._closed = False
-        self._stale_session_ids = set()
         super().__init__(**kwargs)
 
     @property
@@ -243,6 +242,4 @@ class _PostgresSessionState(
 
     async def _prepare_session_access(self, session_id):
         await self._ensure_ready()
-        if session_id in self._stale_session_ids:
-            await self._reload_session_from_storage_locked(session_id)
-            self._stale_session_ids.discard(session_id)
+        await super()._prepare_session_access(session_id)

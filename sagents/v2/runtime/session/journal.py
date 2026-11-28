@@ -91,11 +91,40 @@ class CommandResultValue(StrictModel):
     events: tuple[RuntimeEvent, ...]
 
 
+class CommandResultReferenceValue(StrictModel):
+    run: RunSnapshot
+    session: SessionSnapshot
+    event_sequences: tuple[int, ...]
+
+
 class CommandResultSnapshot(StrictModel):
     run_id: str
     idempotency_key: str
     request_digest: str
-    result: CommandResultValue
+    result: CommandResultValue | CommandResultReferenceValue
+
+
+def expand_command_event_references(payload: dict[str, Any]) -> dict[str, Any]:
+    """Keep exported backups self-contained and readable by old plugins."""
+    ledgers = payload.get("run_events", {})
+    for receipt in payload.get("command_results", ()):
+        result = receipt["result"]
+        if "event_sequences" not in result:
+            continue
+        run_id = receipt["run_id"]
+        ledger = ledgers.get(run_id, ())
+        events = []
+        for sequence in result["event_sequences"]:
+            if not 1 <= sequence <= len(ledger):
+                raise ValueError("command receipt references a missing Run event")
+            event = ledger[sequence - 1]
+            row = event.model_dump(mode="json") if isinstance(event, RuntimeEvent) else event
+            if (row["run_id"], row["run_sequence"]) != (run_id, sequence):
+                raise ValueError("command receipt references a mismatched Run event")
+            events.append(row)
+        del result["event_sequences"]
+        result["events"] = events
+    return payload
 
 
 class SessionCommitCommandResultSnapshot(StrictModel):

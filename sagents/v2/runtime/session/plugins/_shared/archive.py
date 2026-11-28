@@ -1,14 +1,33 @@
 """Revision-bounded SQL archival with backend-owned SQL expressions."""
 
 import asyncio
-from .aggregate import _json, _decode_json, _LOCATION_KINDS, _principal_lookup_key
+from sagents.v2.contracts.run_state import TERMINAL_RUN_STATES
+from .aggregate import _json, _decode_json, _LOCATION_KINDS, _principal_lookup_key, _reference_command_events
+from . import archive_history_index
 
 NAMESPACE = "sage.workspace.lifecycle.v1"
+_COMPACT_ARCHIVE_EVERY = 16
+_MAX_ARCHIVE_COMPACTION_REVISIONS = 128
+_MAX_ARCHIVE_METADATA_BYTES = 16 * 1024 * 1024
+_ARCHIVE_DEADLOCK_ATTEMPTS = 4
 
 
 class SqlSessionArchive:
     batch_rows = 128
     batch_bytes = 256 * 1024
+
+    async def _retry_archive_deadlock(self, operation, *args):
+        for attempt in range(_ARCHIVE_DEADLOCK_ATTEMPTS):
+            try:
+                return await operation(*args)
+            except Exception as exc:
+                # MySQL can deadlock two first-time archives on their absent
+                # primary keys. Retry only a transaction known to be aborted.
+                mysql_deadlock = self.json_type != "JSONB" and exc.args and exc.args[0] == 1213
+                postgres_deadlock = getattr(exc, "sqlstate", None) == "40P01"
+                if not (mysql_deadlock or postgres_deadlock) or attempt + 1 == _ARCHIVE_DEADLOCK_ATTEMPTS:
+                    raise
+                await asyncio.sleep(0.02 * 2 ** attempt)
 
     async def revision(self, sid):
         async with self._reader_connection() as connection:
@@ -128,6 +147,9 @@ class SqlSessionArchive:
             await cursor.executemany(statement, batch)
 
     async def archive_batch(self, sid, mutations):
+        return await self._retry_archive_deadlock(self._archive_batch_once, sid, mutations)
+
+    async def _archive_batch_once(self, sid, mutations):
         """Commit contiguous revisions and their events together; retries skip committed prefixes."""
 
         def prepare():
@@ -141,20 +163,17 @@ class SqlSessionArchive:
                 replaced = delta.get("replacements", {}).pop("run_events", {})
                 deleted = set(delta.get("map_deletes", {}).pop("run_events", ()))
                 removed = deleted | replaced.keys()
+                _reference_command_events(delta["upserts"])
                 event_rows = {**appended, **replaced}
-                events = [
-                    (
-                        sid,
-                        run_id,
-                        row["run_sequence"],
-                        row.get("session_sequence"),
-                        _json(row),
-                    )
-                    for run_id, rows in event_rows.items()
-                    if run_id not in deleted
-                    for row in rows
-                ]
-                result.append((revision, head, delta, _json(delta), events, removed))
+                events, facts = [], []
+                for run_id, rows in event_rows.items():
+                    if run_id in deleted:
+                        continue
+                    for row in rows:
+                        encoded_event = _json(row)
+                        events.append((sid, run_id, row["run_sequence"], row.get("session_sequence"), encoded_event))
+                        facts.append((row, len(encoded_event.encode("utf-8"))))
+                result.append((revision, head, delta, _json(delta), events, removed, facts))
             return result
 
         prepared = await asyncio.to_thread(prepare)
@@ -162,13 +181,16 @@ class SqlSessionArchive:
             try:
                 async with connection.cursor() as cursor:
                     await cursor.execute(
-                        f"SELECT revision FROM {self._table('sessions')} WHERE session_id = %s FOR UPDATE",
+                        f"SELECT revision, {self._compact_revision_expression()} "
+                        f"FROM {self._table('sessions')} src WHERE session_id = %s FOR UPDATE",
                         (sid,),
                     )
                     row = await cursor.fetchone()
                     if row is None:
                         raise ValueError("Session archive base is missing")
                     current = int(row[0])
+                    compact_revision = int(row[1])
+                    index = await self._read_archive_history_index(cursor, sid, current)
                     await cursor.execute(
                         f"SELECT value FROM {self._table('derived_state')} WHERE session_id = %s AND namespace = %s AND {self.key_column} = 'runs'",
                         (sid, NAMESPACE),
@@ -184,7 +206,9 @@ class SqlSessionArchive:
                         )
                         else None
                     )
-                    for revision, head, delta, encoded, events, removed in prepared:
+                    initial_revision = current
+                    closed_run = False
+                    for revision, head, delta, encoded, events, removed, facts in prepared:
                         if revision <= current:
                             continue
                         if revision != current + 1:
@@ -242,6 +266,14 @@ class SqlSessionArchive:
                             ),
                         )
                         current = revision
+                        closed_run = closed_run or any(
+                            row.get("state") in TERMINAL_RUN_STATES
+                            for collection in ("upserts", "patches")
+                            for row in delta[collection].get("runs", ())
+                            if "state" in row
+                        )
+                        if index is not None:
+                            archive_history_index.advance(index, current, delta, facts, removed)
                         if states is not None:
                             for run in delta.get("upserts", {}).get("runs", ()):
                                 states[run["run_id"]] = run["state"]
@@ -254,15 +286,87 @@ class SqlSessionArchive:
                         await self._write_workspace_projection(
                             cursor, sid, current, states
                         )
+                    if current > initial_revision:
+                        journal_size = current - compact_revision
+                        if journal_size >= _COMPACT_ARCHIVE_EVERY or closed_run and head["last_sequence"] >= 512:
+                            through_revision = min(current, compact_revision + _MAX_ARCHIVE_COMPACTION_REVISIONS)
+                            await self._compact_archive_metadata(cursor, sid, current, through_revision)
+                        if index is None:
+                            # Backfill once during archival even if a legacy
+                            # metadata journal exceeds the compaction budget.
+                            index = {"revision": current, "serial": await self._archive_history_is_serial(cursor, sid),
+                                     "turns": {}}
+                            if index["serial"]:
+                                index["turns"] = {
+                                    rid: [first, last, int(size), bool(developer)]
+                                    for rid, first, last, size, developer in await self._group_context_events(
+                                        cursor, sid, head["last_sequence"],
+                                    )
+                                }
+                        await self._write_archive_history_index(cursor, sid, index)
                 await connection.commit()
                 return current
             except BaseException:
                 await connection.rollback()
                 raise
 
-    async def _fetch_session(self, session_id):
+    async def _compact_archive_metadata(self, cursor, sid, revision, through_revision):
+        cast_type = "TEXT" if self.json_type == "JSONB" else "CHAR"
+        await cursor.execute(
+            f"SELECT OCTET_LENGTH(CAST(compact_state AS {cast_type})) + ("
+            f"SELECT COALESCE(SUM(OCTET_LENGTH(CAST(mutation AS {cast_type}))), 0) "
+            f"FROM {self._table('session_mutations')} WHERE session_id = %s AND revision <= %s) "
+            f"FROM {self._table('sessions')} WHERE session_id = %s", (sid, through_revision, sid),
+        )
+        if int((await cursor.fetchone())[0]) > _MAX_ARCHIVE_METADATA_BYTES:
+            return None
+        await cursor.execute(
+            f"SELECT compact_state FROM {self._table('sessions')} WHERE session_id = %s", (sid,),
+        )
+        base = _decode_json((await cursor.fetchone())[0])
+        await cursor.execute(
+            f"SELECT revision, mutation FROM {self._table('session_mutations')} "
+            "WHERE session_id = %s AND revision <= %s ORDER BY revision", (sid, through_revision),
+        )
+        mutations = await cursor.fetchall()
+        if not mutations:
+            return None
+        last_sequence = _decode_json(mutations[-1][1])["upserts"]["sessions"][0]["last_sequence"]
+        compact = await asyncio.to_thread(
+            lambda: self._compact_state(self._replay_mutations(base, mutations, through_revision, last_sequence)),
+        )
+        await cursor.execute(
+            f"UPDATE {self._table('sessions')} SET compact_state = CAST(%s AS {self.json_type}) "
+            "WHERE session_id = %s AND revision = %s", (_json(compact), sid, revision),
+        )
+        await cursor.execute(
+            f"DELETE FROM {self._table('session_mutations')} WHERE session_id = %s AND revision <= %s",
+            (sid, through_revision),
+        )
+        terminal = {run["run_id"] for run in compact["runs"] if run["state"] in TERMINAL_RUN_STATES}
+        if terminal and compact["sessions"][0].get("owner") is not None:
+            execution = {
+                **compact,
+                "command_results": [row for row in compact["command_results"] if row["run_id"] not in terminal],
+            }
+            await cursor.execute(self._derived_upsert_sql(), (
+                sid, archive_history_index.EXECUTION_NAMESPACE, archive_history_index.EXECUTION_KEY, _json(execution),
+            ))
+        return compact
+
+    async def _fetch_execution_session_for_install(self, session_id):
+        return await self._fetch_session(
+            session_id, validate_events=True, defer_terminal_events=True, execution_view=True,
+        )
+
+    async def _write_archive_history_index(self, cursor, sid, index):
+        await cursor.execute(
+            self._derived_upsert_sql(), (sid, archive_history_index.NAMESPACE, archive_history_index.KEY, _json(index)),
+        )
+
+    async def _fetch_session(self, session_id, **options):
         await self._ensure_ready()
-        return await super()._fetch_session(session_id)
+        return await super()._fetch_session(session_id, **options)
 
     async def _locate_session(self, kind, identity):
         await self._ensure_ready()
@@ -277,6 +381,9 @@ class SqlSessionArchive:
         return await super()._list_descendant_ids(session_id)
 
     async def archive_session(self, payload, attachments):
+        return await self._retry_archive_deadlock(self._archive_session_once, payload, attachments)
+
+    async def _archive_session_once(self, payload, attachments):
         """Publish a complete aggregate and its events in one SQL transaction.
 
         A locked revision comparison makes retry after an ambiguous commit safe
@@ -396,6 +503,12 @@ class SqlSessionArchive:
                             for run in payload.get("runs", ())
                         },
                     )
+                    index = archive_history_index.from_snapshot(payload)
+                    if index["serial"]:
+                        for events in payload.get("run_events", {}).values():
+                            for event in events:
+                                archive_history_index.add_event(index, event, len(_json(event).encode("utf-8")))
+                    await self._write_archive_history_index(cursor, sid, index)
                     for artifact_id, content in attachments.items():
                         await cursor.execute(
                             self._archive_attachment_sql(),

@@ -24,7 +24,7 @@ from sagents.v2.runtime.execution.ownership import (
 )
 from sagents.v2.runtime.observability.timing import measure_framework_phase
 from sagents.v2.contracts.conversation import order_tool_context
-from sagents.v2.agent.progress import inspection_progress, repeated_cycles
+from sagents.v2.agent.progress import inspection_progress, repeated_cycles, tool_cycle_fingerprint
 from sagents.v2.agent.state import AgentLoopCheckpointCodec, AgentLoopCheckpointState
 from sagents.v2.agent.stream_batcher import StreamEventBatcher
 from sagents.v2.agent.model_recovery import (
@@ -54,6 +54,7 @@ from sagents.v2.context.system_context import with_session_context
 from sagents.v2.context.summary import reuse_summary_validation
 from sagents.v2.context.session_history import (
     RunLedgerRebuilder,
+    SessionEventModelProjector,
     SessionHistoryLedgerBuilder,
 )
 from sagents.v2.memory import (
@@ -386,9 +387,17 @@ class AgentLoopEngine:
                 model=model,
             )
         )
-        self.ledger_rebuilder = ledger_rebuilder or SessionHistoryLedgerBuilder(
-            runtime.session_store
-        )
+        history = self.context_assembler.history if type(self.context_assembler) is DefaultContextAssembler else None
+        if (
+            ledger_rebuilder is None
+            and history is not None
+            and history.reader is runtime.session_store
+            and type(history.projector) is SessionEventModelProjector
+        ):
+            ledger_rebuilder = history
+        self.ledger_rebuilder = ledger_rebuilder or SessionHistoryLedgerBuilder(runtime.session_store)
+        if history is not None and self.ledger_rebuilder is not history:
+            history.storage_window = False
         self.automatic_memory_recall = automatic_memory_recall
         self.memory_recall_limit = max(1, min(int(memory_recall_limit), 100))
         self.memory_recall_query_generator = (
@@ -432,10 +441,12 @@ class AgentLoopEngine:
         messages = await self.context_assembler.initial_ledger(
             command, run_id=run.run_id
         )
+        get_storage_base = getattr(self.context_assembler, "storage_history_base", None)
         state = AgentLoopCheckpointState(
             turn_id=turn_id,
             step_number=1,
             messages=messages,
+            storage_history_base=get_storage_base(run_id) if callable(get_storage_base) else None,
             pending_flow_boundary=command.config.flow_boundary,
         )
         run = await self._commit_running(
@@ -810,18 +821,56 @@ class AgentLoopEngine:
         Legacy Runs without one retain the conservative tool-barrier recovery.
         """
 
-        run = await self.runtime.get_run(run_id)
+        store = self.runtime.session_store
+        read_state = getattr(store, "read_interrupted_run_recovery_state", None)
+        recovered = await read_state(run_id) if callable(read_state) else None
+        run = recovered.run if recovered is not None else await self.runtime.get_run(run_id)
         self._assert_resolved_spec_compatible(run.resolved_spec_hash)
         if run.state not in {RunState.RUNNING, RunState.SUSPEND_REQUESTED}:
             return run
-        command = await self.runtime.session_store.get_start_command(run_id)
+        command = recovered.command if recovered is not None else await store.get_start_command(run_id)
+        if command is None:
+            raise self._conflict("run.header_not_found", "interrupted Run has no Start command")
+        start_command = command
         command = with_session_context(command, run.session_id)
         context = self._context_for_command(context, command)
-        events = await self.runtime.session_store.read_events(run_id)
+        read_indexed_events = getattr(store, "read_indexed_run_events", None)
+        async def read_current_events(after=0):
+            remaining = run.last_run_sequence - after
+            if remaining <= 0:
+                return ()
+            if recovered is not None and callable(read_indexed_events):
+                return await read_indexed_events(
+                    run_id, run.session_id, after_sequence=after, limit=remaining,
+                )
+            return await store.read_events(run_id, after_sequence=after, limit=remaining)
+
+        checkpoint = None
+        saved_state = None
+        delta_only = False
         if run.checkpoint_id is not None:
-            checkpoint = await self.runtime.session_store.get_checkpoint(
-                run.checkpoint_id
-            )
+            checkpoint = recovered.checkpoint if recovered is not None else await store.get_checkpoint(run.checkpoint_id)
+            if checkpoint is None:
+                raise self._conflict("checkpoint.not_found_for_run", "interrupted Run checkpoint is missing")
+            if (checkpoint.checkpoint_codec_version == AgentLoopCheckpointCodec.version
+                    and checkpoint.state.get("execution_checkpoint") is True
+                    and "recovery_run_prefix" in checkpoint.state
+                    and checkpoint.run_sequence <= run.last_run_sequence):
+                saved_state = AgentLoopCheckpointCodec.decode(checkpoint.state)
+                events = await read_current_events(checkpoint.run_sequence)
+                delta_only = (
+                    saved_state.storage_history_base is not None
+                    and saved_state.recovery_run_prefix is not None
+                    and len(events) == run.last_run_sequence - checkpoint.run_sequence
+                    and all(
+                        (event.run_id, event.session_id, event.run_sequence) == (run_id, run.session_id, sequence)
+                        for sequence, event in enumerate(events, checkpoint.run_sequence + 1)
+                    )
+                    and self._can_apply_recovery_delta(events)
+                )
+        if not delta_only:
+            events = await read_current_events()
+        if checkpoint is not None:
             resumed_after_checkpoint = any(
                 event.type == "run.resumed"
                 and event.run_sequence > checkpoint.run_sequence
@@ -847,13 +896,27 @@ class AgentLoopEngine:
                     run.resolved_spec_hash,
                     checkpoint_hash=checkpoint.resolved_spec_hash,
                 )
-                state = AgentLoopCheckpointCodec.decode(checkpoint.state)
-                prefix = await self.ledger_rebuilder.rebuild(
-                    command,
-                    run_id=run_id,
-                    through_run_sequence=checkpoint.run_sequence,
-                )
-                if state.ledger_digest != self._ledger_digest(prefix):
+                state = saved_state or AgentLoopCheckpointCodec.decode(checkpoint.state)
+                if delta_only:
+                    self.ledger_rebuilder.restore_storage_base(run_id, state.storage_history_base)
+                    prefix = (*state.storage_history_base, *state.recovery_run_prefix)
+                elif state.storage_history_base is not None:
+                    async def rebuild(command, *, run_id, through_run_sequence=None):
+                        return await self.ledger_rebuilder.rebuild_from_storage_base(
+                            command, run_id=run_id, base=state.storage_history_base,
+                            through_run_sequence=through_run_sequence, events=events,
+                        )
+                else:
+                    rebuild = self.ledger_rebuilder.rebuild
+                    prepare = getattr(self.ledger_rebuilder, "prepare_rebuild", None)
+                    if callable(prepare):
+                        rebuild = await prepare(run_id)
+                if not delta_only:
+                    prefix = await rebuild(
+                        command, run_id=run_id, through_run_sequence=checkpoint.run_sequence,
+                    )
+                verified_ledger = _LedgerDigest()
+                if state.ledger_digest != verified_ledger.calculate(prefix):
                     raise SageV2Error(
                         RuntimeErrorInfo(
                             code="loop.checkpoint_ledger_mismatch",
@@ -862,7 +925,8 @@ class AgentLoopEngine:
                             safe_to_resume=False,
                         )
                     )
-                messages = await self.ledger_rebuilder.rebuild(command, run_id=run_id)
+                messages = prefix if delta_only else await rebuild(command, run_id=run_id)
+                del prefix
                 await self._restore_skill_state(
                     run_id, checkpoint_state=state.skill_state, legacy=True
                 )
@@ -917,12 +981,12 @@ class AgentLoopEngine:
                         "expanded_tool_names": self.tool_selection_policy.expanded_tools(
                             run_id
                         ),
-                        "total_input_tokens": sum(
+                        "total_input_tokens": (state.total_input_tokens if delta_only else 0) + sum(
                             e.data.usage.input_tokens
                             for e in events
                             if isinstance(e.data, UsageEventData)
                         ),
-                        "total_output_tokens": sum(
+                        "total_output_tokens": (state.total_output_tokens if delta_only else 0) + sum(
                             e.data.usage.output_tokens
                             for e in events
                             if isinstance(e.data, UsageEventData)
@@ -952,7 +1016,9 @@ class AgentLoopEngine:
                         return await self._continue_resolved_checkpoint(
                             run, state, resolution, interaction_id, command, context
                         )
-                return await self._drive(run, state, context)
+                return await self._drive(
+                    run, state, context, ledger_hasher=verified_ledger, start_command=start_command,
+                )
         await self._restore_skill_state(run_id, legacy=True)
         if any(
             event.type in {"tool.call.succeeded", "tool.call.reconciled"}
@@ -1169,6 +1235,15 @@ class AgentLoopEngine:
             ),
         )
 
+    @staticmethod
+    def _can_apply_recovery_delta(events) -> bool:
+        # These events cannot change the model ledger or settle a tool. A
+        # response, interaction, or tool boundary needs canonical replay.
+        return all(
+            event.type in {"run.started", "step.started"} or isinstance(event.data, UsageEventData)
+            for event in events
+        )
+
     def _recovered_questionnaire_completed(self, run, state, events) -> bool:
         items = {
             event.item_id: event.data.item
@@ -1264,11 +1339,18 @@ class AgentLoopEngine:
         command = with_session_context(command, run.session_id)
         context = self._context_for_command(context, command)
         await self._prepare_self_configuration(run_id, context)
-        rebuilt_messages = await self.ledger_rebuilder.rebuild(
-            command,
-            run_id=run_id,
-            through_run_sequence=checkpoint.run_sequence,
-        )
+        if state.storage_history_base is not None and state.recovery_run_prefix is not None:
+            self.ledger_rebuilder.restore_storage_base(run_id, state.storage_history_base)
+            rebuilt_messages = (*state.storage_history_base, *state.recovery_run_prefix)
+        elif state.storage_history_base is None:
+            rebuilt_messages = await self.ledger_rebuilder.rebuild(
+                command, run_id=run_id, through_run_sequence=checkpoint.run_sequence,
+            )
+        else:
+            rebuilt_messages = await self.ledger_rebuilder.rebuild_from_storage_base(
+                command, run_id=run_id, base=state.storage_history_base,
+                through_run_sequence=checkpoint.run_sequence,
+            )
         rebuilt_digest = self._ledger_digest(rebuilt_messages)
         if state.ledger_digest is not None and state.ledger_digest != rebuilt_digest:
             raise SageV2Error(
@@ -1656,6 +1738,9 @@ class AgentLoopEngine:
         run: RunSnapshot,
         state: AgentLoopCheckpointState,
         context: RequestContext,
+        *,
+        ledger_hasher: _LedgerDigest | None = None,
+        start_command: StartRun | None = None,
     ) -> RunSnapshot:
         """Run Steps until completion, failure, or a durable suspension.
 
@@ -1667,7 +1752,8 @@ class AgentLoopEngine:
 
 
         store = self.runtime.session_store
-        start_command = await store.get_start_command(run.run_id)
+        if start_command is None:
+            start_command = await store.get_start_command(run.run_id)
         command = with_session_context(start_command, run.session_id)
         context = self._context_for_command(context, command)
         max_steps = command.config.max_steps or 24
@@ -1677,7 +1763,7 @@ class AgentLoopEngine:
         from sagents.v2.model.recovery_scope import recovery_scope
         from sagents.v2.runtime.artifact.workspace_images import bind_image_workspace
         scope = await self._create_recovery_scope(run, state, command, context)
-        ledger = _LedgerDigest()
+        ledger = ledger_hasher if ledger_hasher is not None else _LedgerDigest()
         token = _ACTIVE_LEDGER_DIGEST.set(ledger)
         reads = _DriveReads(run.run_id, store, start_command)
         reads_token = _ACTIVE_DRIVE_READS.set(reads)
@@ -2228,6 +2314,13 @@ class AgentLoopEngine:
         state = inspection_progress(
             state, response, completed_tool_results, read_tools
         )
+        if response.tool_calls:
+            signature = tool_cycle_fingerprint(response, self._pending_response_results(state))
+            state = state.model_copy(update={
+                "response_fingerprints": (
+                    (*state.response_fingerprints, signature)[-48:] if signature else ()
+                ),
+            })
         repeated = repeated_cycles(state.response_fingerprints)
         budget = await evaluate_run_budget(
             self.runtime.session_store, run, self.clock(),
@@ -2568,9 +2661,11 @@ class AgentLoopEngine:
                 "total_output_tokens": state.total_output_tokens
                 + response.usage.output_tokens,
                 "response_fingerprints": (
-                    *state.response_fingerprints,
-                    self._response_fingerprint(response),
-                )[-48:],
+                    state.response_fingerprints if response.tool_calls else (
+                        *state.response_fingerprints,
+                        self._response_fingerprint(response),
+                    )[-48:]
+                ),
                 "retry_model_step": False,
                 "provider_retry_attempts": 0,
                 "provider_retry_at": None,
@@ -5643,10 +5738,7 @@ class AgentLoopEngine:
     def _response_fingerprint(response) -> str:
         payload = {
             "text": response.text,
-            "tools": [
-                {"name": call.name, "arguments": call.arguments}
-                for call in response.tool_calls
-            ],
+            "tools": [],  # Retain compatibility with persisted text-only fingerprints.
         }
         encoded = json.dumps(
             payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False

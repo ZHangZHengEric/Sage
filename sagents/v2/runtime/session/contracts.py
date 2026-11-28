@@ -56,6 +56,13 @@ from sagents.v2.runtime.session.read_views import SessionReadView
 
 
 @dataclass(frozen=True, slots=True)
+class RunRecoveryState:
+    run: RunSnapshot
+    command: StartRun | None = None
+    checkpoint: Checkpoint | None = None
+
+
+@dataclass(frozen=True, slots=True)
 class SessionEventPage:
     """A bounded canonical page and its consistent Session sequence head."""
 

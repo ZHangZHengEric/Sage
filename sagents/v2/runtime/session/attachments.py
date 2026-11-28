@@ -21,6 +21,7 @@ from copy import deepcopy
 
 from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
 from sagents.v2.contracts.run_state import TERMINAL_RUN_STATES
+from sagents.v2.runtime.session.journal import expand_command_event_references
 from sagents.v2.runtime.artifact.contracts import ArtifactRef
 from sagents.v2.runtime.artifact.video_storage import (
     VIDEO_COPY_RECEIPT_PREFIX,
@@ -209,7 +210,7 @@ class SessionAttachmentMixin:
             for owner in ids:
                 store._authorize_session_actor_locked(owner, context)
                 attachments = []
-                state = store._dump_session_state_locked(owner)
+                state = await self._dump_session_backup_state_locked(owner)
                 for artifact_id, reference in store._sessions[owner].attachments.items():
                     if artifact_id.startswith(VIDEO_COPY_RECEIPT_PREFIX):
                         state["sessions"][0]["attachments"].pop(artifact_id)
@@ -231,6 +232,10 @@ class SessionAttachmentMixin:
                 )
             entries[0]["descendants"] = entries[1:]
             return entries[0]
+
+    async def _dump_session_backup_state_locked(self, session_id):
+        store = cast("SessionStoreCoordinator", self)
+        return expand_command_event_references(store._dump_session_state_locked(session_id))
 
     def _validate_backup_entry(self, backup, context):
         # Validate the complete backup before changing any destination state.
@@ -362,7 +367,7 @@ class SessionAttachmentMixin:
     async def _check_backup_destination(self, session_id, state, probe, payloads):
         store = cast("SessionStoreCoordinator", self)
         if session_id in store._sessions:
-            if store._dump_session_state_locked(session_id) != state:
+            if await self._dump_session_backup_state_locked(session_id) != state:
                 raise store._attachment_error(
                     "session.backup_conflict",
                     "Destination session differs from the backup.",

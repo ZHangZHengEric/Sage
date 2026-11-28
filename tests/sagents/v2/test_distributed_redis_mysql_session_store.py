@@ -245,6 +245,153 @@ async def transition(store, run_id, state, key):
 
 
 @pytest.mark.asyncio
+async def test_live_cold_worker_combines_archived_history_and_redis_delta(stores, monkeypatch):
+    from contextlib import aclosing
+
+    from sagents.v2.runtime.session.access import AuthorizedSessionAccess
+    from sagents.v2.runtime.session.plugins._shared import aggregate, redis_persistence, sql
+
+    writer, worker = stores
+    if not callable(getattr(writer._archive, "_fetch_session_for_install", None)):
+        pytest.skip("covered by fake-coordinator focused tests")
+    old = await writer.create_run(command("old-history"), CONTEXT)
+    sid, old_id = old.handle.session_id, old.handle.run_id
+    await transition(writer, old_id, RunState.CANCELLED, "finish-old")
+    await writer.archive_pending()
+    expected = await writer.read_events(old_id)
+    active = await writer.create_run(command("new-hot-run", session_id=sid), CONTEXT)
+    rid = active.handle.run_id
+    running = await transition(writer, rid, RunState.RUNNING, "start-hot")
+    monkeypatch.setattr(aggregate, "_LARGE_AGGREGATE_EVENT_COUNT", 1)
+    monkeypatch.setattr(redis_persistence, "_LARGE_AGGREGATE_EVENT_COUNT", 1)
+    monkeypatch.setattr(sql, "_LARGE_AGGREGATE_EVENT_COUNT", 1)
+
+    recovery = await worker.read_interrupted_run_recovery_state(rid)
+    assert recovery is not None and recovery.run == running.run
+    assert recovery.command == await writer.get_start_command(rid)
+    worker._read_snapshot_base = AsyncMock(side_effect=AssertionError("read the complete Redis snapshot"))
+    access = AuthorizedSessionAccess(worker)
+    all_events = await writer.read_session_events(sid)
+    for options, rows in (
+        ({"after_sequence": 0, "limit": 1}, all_events[:1]),
+        ({"before_sequence": len(all_events) + 1, "limit": 3}, all_events[-3:]),
+        ({"after_sequence": 0, "limit": len(all_events)}, all_events),
+    ):
+        page = await access.read_session_event_page(sid, CONTEXT, **options)
+        assert page.events == rows
+        assert page.total == len(all_events)
+
+    async def acquire_writer_guard():
+        async with writer._guard("session:" + sid):
+            pass
+
+    async with aclosing(worker.iter_context_session_event_pages(
+        sid, through_sequence=expected[-1].session_sequence, page_size=1,
+    )) as pages:
+        assert await anext(pages)
+        await asyncio.wait_for(acquire_writer_guard(), timeout=2)
+        assert [page async for page in pages]
+    assert await worker.get_run(rid) == running.run
+    assert worker._deferred_run_events[sid] == {old_id}
+    assert not worker._run_events[old_id]
+    await transition(worker, rid, RunState.CANCELLED, "finish-hot")
+    assert await worker.read_events(old_id) == expected
+    worker._read_snapshot_base.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_live_expired_archive_seeds_legacy_snapshot_without_installing_history(stores, monkeypatch):
+    from sagents.v2.runtime.session.plugins._shared import aggregate, redis_persistence, sql
+
+    writer, worker = stores
+    if not callable(getattr(writer._archive, "_fetch_session_for_install", None)):
+        pytest.skip("requires a SQL archive")
+    original = await writer.create_run(command("only-archived"), CONTEXT)
+    sid, rid = original.handle.session_id, original.handle.run_id
+    await transition(writer, rid, RunState.CANCELLED, "finish-old")
+    await writer.archive_pending()
+    expected = await writer.read_events(rid)
+    key = writer._session_key(sid)
+    token = await writer._redis.hget(key, "base_snapshot")
+    await writer._redis.delete(key)
+    if token is not None:
+        await writer._redis.delete(writer._key(f"snapshot:{token}"))
+    monkeypatch.setattr(aggregate, "_LARGE_AGGREGATE_EVENT_COUNT", 1)
+    monkeypatch.setattr(redis_persistence, "_LARGE_AGGREGATE_EVENT_COUNT", 1)
+    monkeypatch.setattr(sql, "_LARGE_AGGREGATE_EVENT_COUNT", 1)
+
+    archive = worker._archive
+    fetch = archive._fetch_session
+
+    async def no_full_load(session_id, **options):
+        assert options.get("defer_terminal_events") is True
+        return await fetch(session_id, **options)
+
+    monkeypatch.setattr(archive, "_fetch_session", no_full_load)
+    assert (await worker.get_session(sid)).session_id == sid
+    assert worker._deferred_run_events[sid] == {rid}
+    assert not worker._run_events[rid]
+    wire = worker._decode_hot(await worker._read_hot(key))
+    assert wire["run_events"][rid] == [event.model_dump(mode="json") for event in expected]
+
+
+@pytest.mark.asyncio
+async def test_archived_window_index_and_metadata_compaction_preserve_history(stores, monkeypatch):
+    from sagents.v2.contracts.events import StepEventData
+    from sagents.v2.runtime.session.plugins._shared import archive_history_index
+
+    writer, reader = stores
+    archive = writer._archive
+    if not callable(getattr(archive, "_read_archive_history_index", None)):
+        pytest.skip("requires a SQL archive")
+    first = await writer.create_run(command("indexed-archive"), CONTEXT)
+    sid, rid = first.handle.session_id, first.handle.run_id
+    started = await transition(writer, rid, RunState.RUNNING, "start")
+    for number in range(17):
+        run = await writer.get_run(rid)
+        await writer.commit_run(
+            run_id=rid, expected_revision=run.revision, expected_states={RunState.RUNNING},
+            new_state=RunState.RUNNING, drafts=(EventDraft(
+                type="step.started", data=StepEventData(state="started", attempt=1),
+            ),) * (512 if number == 0 else 0), context=CONTEXT, idempotency_key=f"advance-{number}",
+        )
+    await writer.archive_pending()
+    async with archive._writer_connection() as connection:
+        async with connection.cursor() as cursor:
+            await cursor.execute(
+                f"DELETE FROM {archive._table('derived_state')} WHERE session_id = %s "
+                f"AND namespace = %s AND {archive.key_column} = %s",
+                (sid, archive_history_index.NAMESPACE, archive_history_index.KEY),
+            )
+        await connection.commit()
+    await transition(writer, rid, RunState.CANCELLED, "finish")
+    full = await writer.export_session_state(sid)
+    await writer.archive_pending()
+    archive = reader._archive
+    assert await archive.export_session_state(sid) == full
+    state = await archive._fetch_session(sid)
+    assert state["_mutation_count"] < 16
+    monkeypatch.setattr(archive, "_group_context_events", AsyncMock(side_effect=AssertionError("scanned history")))
+    head = await writer.get_session(sid)
+    selected = await reader.read_recent_context_window(
+        sid, through_sequence=head.last_sequence, max_turns=1, max_bytes=16384,
+    )
+    assert selected is not None and selected[1] == {rid}
+    assert selected[0] and all(event.run_id == rid for event in selected[0])
+    assert await reader.read_events(rid) == await writer.read_events(rid)
+    await reader.get_session(sid)
+    assert sid in reader._deferred_command_receipts
+    assert (rid, "start") not in reader._command_results
+    duplicate = await reader.commit_run(
+        run_id=rid, expected_revision=first.handle.run_revision, expected_states={RunState.QUEUED},
+        new_state=RunState.RUNNING,
+        drafts=(EventDraft(type="run.started", data=RunEventData(state="running")),),
+        context=CONTEXT, idempotency_key="start",
+    )
+    assert duplicate.duplicate and duplicate.events == started.events
+
+
+@pytest.mark.asyncio
 async def test_two_instances_start_and_write_the_same_namespace(stores):
     first, second = stores
     assert first.key_prefix == second.key_prefix

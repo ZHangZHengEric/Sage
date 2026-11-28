@@ -52,11 +52,21 @@ class AuthorizedSessionAccess:
         )
 
     async def get_run(self, run_id: str, context: RequestContext):
+        query = getattr(self._session_store, "get_authorized_run_view", None)
+        if callable(query):
+            view = await query(run_id, context)
+            if view is not None:
+                return view
         run = await self._session_store.get_run(run_id)
         await self._authorize(run.session_id, context)
         return run
 
     async def get_run_result(self, run_id: str, context: RequestContext):
+        query = getattr(self._session_store, "get_authorized_run_result", None)
+        if callable(query):
+            result = await query(run_id, context)
+            if result is not None:
+                return result
         run = await self._session_store.get_run(run_id)
         await self._authorize(run.session_id, context)
         return await self._session_store.get_run_result(run_id)
@@ -69,8 +79,7 @@ class AuthorizedSessionAccess:
         return await self._session_store.get_session(session_id)
 
     async def get_start_command(self, run_id: str, context: RequestContext):
-        run = await self._session_store.get_run(run_id)
-        await self._authorize(run.session_id, context)
+        await self.get_run(run_id, context)
         return await self._session_store.get_start_command(run_id)
 
     async def find_start_run(self, session_id: str, idempotency_key: str, context: RequestContext):
@@ -121,14 +130,12 @@ class AuthorizedSessionAccess:
 
     async def get_suspension(self, suspension_id: str, context: RequestContext):
         suspension = await self._session_store.get_suspension(suspension_id)
-        run = await self._session_store.get_run(suspension.run_id)
-        await self._authorize(run.session_id, context)
+        await self.get_run(suspension.run_id, context)
         return suspension
 
     async def get_interaction(self, interaction_id: str, context: RequestContext):
         interaction = await self._session_store.get_interaction(interaction_id)
-        run = await self._session_store.get_run(interaction.run_id)
-        await self._authorize(run.session_id, context)
+        await self.get_run(interaction.run_id, context)
         return interaction
 
     async def get_interaction_resolution(
@@ -187,8 +194,7 @@ class AuthorizedSessionAccess:
         after_sequence: int = 0,
         limit: int | None = None,
     ):
-        run = await self._session_store.get_run(run_id)
-        await self._authorize(run.session_id, context)
+        await self.get_run(run_id, context)
         return await self._session_store.read_events(
             run_id, after_sequence=after_sequence, limit=limit
         )
@@ -219,6 +225,14 @@ class AuthorizedSessionAccess:
             or (before_sequence is not None and after_sequence is not None)
         ):
             raise ValueError("invalid Session event page")
+        indexed = getattr(self._session_store, "read_indexed_session_page", None)
+        if callable(indexed):
+            page = await indexed(
+                session_id, context, after_sequence=after_sequence,
+                before_sequence=before_sequence, limit=limit,
+            )
+            if page is not None:
+                return page
         backward = getattr(self._session_store, "read_authorized_session_page_before", None)
         if before_sequence is not None and callable(backward):
             return await backward(session_id, context, before_sequence=before_sequence, limit=limit)
@@ -276,8 +290,7 @@ class AuthorizedSessionAccess:
         return await self.get_start_command(runs[-1].run_id, context) if runs else None
 
     async def read_stream_previews(self, run_id: str, context: RequestContext):
-        run = await self._session_store.get_run(run_id)
-        await self._authorize(run.session_id, context)
+        await self.get_run(run_id, context)
         return await self._session_store.read_stream_previews(run_id)
 
     async def subscribe_events(
@@ -295,8 +308,7 @@ class AuthorizedSessionAccess:
                 await close()
 
     async def durable_event_reader(self, run_id: str, context: RequestContext):
-        run = await self._session_store.get_run(run_id)
-        await self._authorize(run.session_id, context)
+        run = await self.get_run(run_id, context)
         indexed = getattr(self._session_store, "read_indexed_run_events", None)
 
         async def read(*, after_sequence: int, limit: int):
@@ -309,8 +321,7 @@ class AuthorizedSessionAccess:
     async def subscribe_durable_events(self, cursor: EventCursor, context: RequestContext) -> AsyncIterator:
         native = getattr(self._session_store, "subscribe_durable_events", None)
         if callable(native):
-            run = await self._session_store.get_run(cursor.run_id)
-            await self._authorize(run.session_id, context)
+            run = await self.get_run(cursor.run_id, context)
             events = native(cursor, run.session_id)
         else:
             events = self.subscribe_events(cursor, context)

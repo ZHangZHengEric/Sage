@@ -485,6 +485,73 @@ async def test_session_memory_does_not_revisit_an_observed_run_prefix():
 
 
 @pytest.mark.asyncio
+async def test_large_sqlite_index_updates_stream_in_one_write(tmp_path, monkeypatch):
+    provider = SqliteBm25SessionMemoryProvider(tmp_path)
+    service = SessionMemoryService(provider)
+    batch_sizes = []
+    writes = []
+    records = service._records
+    sync = provider._sync
+
+    def track_batch(session_id, messages, *, start_position):
+        batch_sizes.append(len(messages))
+        return records(session_id, messages, start_position=start_position)
+
+    def track_write(pending):
+        writes.append(type(pending))
+        return sync(pending)
+
+    monkeypatch.setattr(service, "_records", track_batch)
+    monkeypatch.setattr(provider, "_sync", track_write)
+    ledger = tuple(
+        ModelMessage(
+            role="user",
+            content=(TextBlock(text="Orion checksum" if index == 129 else f"message {index}"),),
+            metadata={"source_item_id": f"item_{index}"},
+        )
+        for index in range(400)
+    )
+    projection = ContextProjection(
+        messages=ledger[-1:], historical_messages=ledger[:-1], source_message_count=len(ledger),
+    )
+    await service.observe_projection("run", projection, session_id="session", source_messages=ledger)
+    hits = await service.recall(run_id="run", session_id="session", text="Orion", limit=1)
+    assert [hit.record.record_id for hit in hits] == ["item_129"]
+    assert hits[0].record.position == 129
+    assert batch_sizes == [128, 128, 128, 16]
+    assert len(writes) == 1 and writes[0] is not tuple
+    await service.observe_projection("run", projection, session_id="session", source_messages=ledger)
+    assert batch_sizes == [128, 128, 128, 16]
+    assert len(writes) == 1
+
+
+@pytest.mark.parametrize(("text", "expected"), [
+    ("A, ORION! _x 7 42", ["orion", "_x", "42"]),
+    ("Café Æ 42", ["café", "42"]),
+    ("北海hello2中 café 7 42", ["北", "海", "中", "hello", "café", "42"]),
+])
+def test_bm25_fast_tokenization_preserves_mixed_script_terms(text, expected):
+    from sagents.v2.tokenization import tokenize_bm25
+
+    assert tokenize_bm25(text) == expected
+
+
+@pytest.mark.asyncio
+async def test_sqlite_stream_write_rolls_back_if_record_generation_fails(tmp_path):
+    provider = SqliteBm25SessionMemoryProvider(tmp_path)
+
+    def faulty_records():
+        yield SessionMemoryRecord(
+            record_id="old", session_id="session", role="user", content="Orion", position=0,
+        )
+        raise ValueError("historical record could not be read")
+
+    with pytest.raises(ValueError, match="historical record could not be read"):
+        await provider.sync_stream(faulty_records())
+    assert not await provider.recall(SessionMemoryQuery(session_id="session", run_id="run", text="Orion"))
+
+
+@pytest.mark.asyncio
 async def test_session_memory_indexes_through_the_context_assembler(tmp_path):
     """The assembler is the only production indexing trigger; prove it feeds it."""
 

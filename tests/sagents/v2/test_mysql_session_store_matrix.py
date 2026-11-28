@@ -430,7 +430,7 @@ async def test_reload_does_not_expose_an_eviction_gap_to_lazy_readers():
     fetching, release = asyncio.Event(), asyncio.Event()
     calls = 0
 
-    async def fetch(_):
+    async def fetch(_, **options):
         nonlocal calls
         calls += 1
         if calls == 1:
@@ -464,12 +464,12 @@ async def test_attachment_write_failure_rolls_back_and_preserves_original_error(
         original_fetch = state._fetch_session
         fetching, release = asyncio.Event(), asyncio.Event()
 
-        async def fetch(session_id):
+        async def fetch(session_id, **options):
             fetching.set()
             await release.wait()
             if recovery_fails:
                 raise ValueError("recovery fetch failed")
-            return await original_fetch(session_id)
+            return await original_fetch(session_id, **options)
 
         state._fetch_session = fetch
 

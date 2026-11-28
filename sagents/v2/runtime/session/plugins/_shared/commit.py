@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import time
-from .aggregate import _json
+from .aggregate import _json, _reference_command_events
 
 
 class SqlSessionCommit:
@@ -20,8 +20,16 @@ class SqlSessionCommit:
         appended = mutation["appends"].pop("run_events", {})
         replaced = mutation["replacements"].pop("run_events", {})
         mutation["map_deletes"].pop("run_events", None)
+        _reference_command_events(mutation["upserts"])
         run_ids = self._session_run_ids_locked(session_id)
-        event_totals = {run_id: len(self._run_events[run_id]) for run_id in run_ids}
+        deferred = self._deferred_run_events.get(session_id, ())
+        if any(self._run_events.get(run_id) for run_id in deferred):
+            raise RuntimeError("cannot change a deferred Run event ledger")
+        event_totals = {
+            run_id: self._persisted_run_sequences[run_id]
+            if run_id in deferred else len(self._run_events[run_id])
+            for run_id in run_ids
+        }
         events = {
             run_id: list(replaced.get(run_id, appended.get(run_id, ())))
             for run_id in run_ids
@@ -159,8 +167,15 @@ class SqlSessionCommit:
                 revision=new_revision,
                 duration_ms=round((time.perf_counter() - started_at) * 1000, 3),
             )
+            if deferred:
+                # Restore the local undo snapshot before replacing its partial
+                # view with the result of the next durable read.
+                self._stale_session_ids.add(session_id)
+                raise failure
             try:
-                await self._reload_session_from_storage_locked(session_id)
+                await self._reload_session_from_storage_locked(
+                    session_id, fetch=self._fetch_complete_session,
+                )
             except Exception as recovery_error:
                 # Preserve the write failure even when recovery itself fails.
                 raise recovery_error from failure
