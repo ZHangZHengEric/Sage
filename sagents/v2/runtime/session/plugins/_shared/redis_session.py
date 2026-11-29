@@ -30,11 +30,12 @@ from sagents.v2.runtime.distributed.redis_coordination import (
 )
 from sagents.v2.runtime.observability.logs import get_logger
 
-from sagents.v2.contracts.run_state import RunState, TERMINAL_RUN_STATES
+from sagents.v2.contracts.run_state import RunState, SessionConcurrencyMode, TERMINAL_RUN_STATES
 from sagents.v2.runtime.session.contracts import RunRecoveryState, SessionEventPage
 from sagents.v2.runtime.session.journal import RunRowSnapshot
 
 from .aggregate import _json
+from . import archive_history_index
 from .cache import cached_session_operation
 from .loading import DurableSessionLoading
 
@@ -237,6 +238,99 @@ class RedisSessionCoordination:
 
     def _indexed_context_reader(self, session_id, through_sequence):
         return self._indexed_reader("session_id", session_id, through_sequence=through_sequence)
+
+    @cached_session_operation
+    async def read_recent_context_window(self, session_id, *, through_sequence, max_turns, max_bytes):
+        query = getattr(self._archive, "_query_recent_context_window", None)
+        if not callable(query):
+            return None
+        async with self._indexed_context_reader(session_id, through_sequence) as reader:
+            if reader is not None:
+                return await query(session_id, through_sequence, max_turns, max_bytes)
+        key = self._session_key(session_id)
+        async with self._guard("session:" + session_id):
+            revision, archived, deleted, prefix = await self._redis.hmget(
+                key, ("revision", "archived_revision", "deleted", "archived_prefix"),
+            )
+            if deleted == "1" or not revision or not archived:
+                return None
+            prefix_revision, _, prefix_sequence = (prefix or "").partition(":")
+            if prefix_revision != archived or not prefix_sequence.isdecimal():
+                return None
+            archived_end = int(prefix_sequence)
+            if through_sequence <= archived_end:
+                return await query(session_id, through_sequence, max_turns, max_bytes)
+            if int(revision) - int(archived) > _MAX_RECOVERY_DELTA_REVISIONS:
+                return None
+            rows = await self._read_archived_delta_rows(key, int(archived), int(revision))
+            if rows is None:
+                return None
+            suffix = self._recent_context_suffix(rows, archived_end, through_sequence)
+            if suffix is None:
+                return None
+            groups, events, spanning_run = suffix
+            turn_limit = max_turns
+            selected, used = set(), 0
+            for run_id, _, _, size, _ in groups:
+                if (max_turns is not None and len(selected) >= max_turns) or used + size > max_bytes:
+                    # Still verify the archived prefix permits a serial window.
+                    max_turns, max_bytes = 0, 0
+                    break
+                selected.add(run_id)
+                used += size
+            else:
+                max_turns = None if max_turns is None else max_turns - len(selected)
+                max_bytes -= used
+                if max_turns is not None and spanning_run in selected:
+                    max_turns += 1
+            base = await query(session_id, archived_end, max_turns, max_bytes)
+            if base is None:
+                return None
+            archived_events, archived_ids = base
+            retained = archived_ids | selected
+            if turn_limit is not None and len(retained) > turn_limit:
+                # The shared Run had no visible item in the archive. Discard
+                # the extra older Run allowed when budgeting its shared slot.
+                retained -= {archived_events[0].run_id}
+            return (*(
+                event for event in archived_events if event.run_id in retained
+            ), *(
+                RuntimeEvent.model_validate(row) for row in events if row["run_id"] in selected
+            )), retained
+
+    @staticmethod
+    def _recent_context_suffix(rows, archived_end, through_sequence):
+        index = {"serial": True, "turns": {}}
+        suffix, accepted, next_sequence = [], set(), archived_end + 1
+        for _, encoded in rows:
+            delta = json.loads(encoded)
+            if (any(delta.get(op, {}).get("run_events") for op in ("replacements", "map_deletes"))
+                    or any(run["concurrency_mode"] != SessionConcurrencyMode.SERIAL
+                           for run in delta["upserts"].get("runs", ()))):
+                return None
+            for batch in delta.get("appends", {}).get("run_events", {}).values():
+                for event in batch:
+                    sequence = event.get("session_sequence")
+                    if sequence is None or not archived_end < sequence <= through_sequence:
+                        continue
+                    if sequence != next_sequence:
+                        return None
+                    next_sequence += 1
+                    if event["type"] == "run.accepted":
+                        accepted.add(event["run_id"])
+                    data = event["data"]
+                    if (event["type"] in {"run.cancelled", "continuation.decided"}
+                            or data["kind"] == "item" and data["operation"] in {"completed", "snapshot"}):
+                        archive_history_index.add_event(index, event, len(_json(event).encode("utf-8")))
+                        suffix.append(event)
+        groups = archive_history_index.groups_at(index, through_sequence)
+        if (next_sequence != through_sequence + 1 or groups is None
+                or any(developer for _, _, _, _, developer in groups)):
+            return None
+        spanning = [run_id for run_id, *_ in groups if run_id not in accepted]
+        if spanning and spanning != [groups[-1][0]]:
+            return None
+        return groups, suffix, spanning[0] if spanning else None
 
     @cached_session_operation
     async def read_indexed_session_page(

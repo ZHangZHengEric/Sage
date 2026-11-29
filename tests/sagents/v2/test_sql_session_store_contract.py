@@ -333,12 +333,13 @@ async def test_sql_command_retry_reads_legacy_receipt_and_new_event_reference(
     assert all("events" in receipt["result"] for receipt in exported["command_results"])
 
 
-@pytest.mark.parametrize("legacy_writes", [True, False])
+@pytest.mark.parametrize("legacy_writes,explicit_window", [(True, True), (False, True), (False, False)])
 async def test_sql_history_window_preserves_omitted_history_for_on_demand_recall(
-    durable_store_factory, tmp_path, monkeypatch, legacy_writes,
+    durable_store_factory, tmp_path, monkeypatch, legacy_writes, explicit_window,
 ):
     from sagents.v2.context import DefaultContextAssembler
     from sagents.v2.context import session_history
+    from sagents.v2.context.contracts import ContextBudget
     from sagents.v2.context.plugins.run_history_window import RecentRunHistoryWindow
     from sagents.v2.session_memory import SessionMemoryService, SqliteBm25SessionMemoryProvider
 
@@ -346,10 +347,10 @@ async def test_sql_history_window_preserves_omitted_history_for_on_demand_recall
     writer = durable_store_factory()
     sid = None
     for key, text in (("old", "Old archive contains Saturn. " + "past " * 2000), ("recent", "Recent Neptune")):
-        request = command().model_copy(update={
-            "session_id": sid, "idempotency_key": key,
-            "input": (InputItem(role="user", content=(TextBlock(text=text),)),),
-        })
+        inputs = (InputItem(role="user", content=(TextBlock(text=text),)),)
+        if key == "old" and not explicit_window:
+            inputs += (InputItem(role="assistant", content=(TextBlock(text="Tail of oversized Run"),)),)
+        request = command().model_copy(update={"session_id": sid, "idempotency_key": key, "input": inputs})
         accepted = (await writer.create_run(request, CONTEXT)).handle
         sid = accepted.session_id
         await writer.commit_run(
@@ -363,13 +364,18 @@ async def test_sql_history_window_preserves_omitted_history_for_on_demand_recall
     cold = durable_store_factory()
     memory = SessionMemoryService(SqliteBm25SessionMemoryProvider(tmp_path))
     assembler = DefaultContextAssembler(
-        history_reader=cold, history_window=RecentRunHistoryWindow(max_turns=2, max_bytes=4000),
+        history_reader=cold,
+        history_window=RecentRunHistoryWindow(max_turns=2, max_bytes=4000) if explicit_window else None,
+        budget=ContextBudget(max_input_tokens=2100, reserve_output_tokens=100) if not explicit_window else None,
         projection_observer=memory,
     )
     messages = await assembler.initial_ledger(current, run_id=rid)
     assert (assembler.storage_history_base(rid) is None) == legacy_writes
-    assert [message.content[0].text for message in messages[-2:]] == ["Recent Neptune", "hello"]
-    assert len(messages) == (3 if legacy_writes else 2)
+    expected = ["Recent Neptune", "hello"]
+    if not explicit_window:
+        expected.insert(0, "Tail of oversized Run")
+    assert [message.content[0].text for message in messages[-len(expected):]] == expected
+    assert len(messages) == len(expected) + legacy_writes
     projection = await assembler.prepare_projection(current, messages, run_id=rid)
     assert "Saturn" not in str(projection.messages)
     first = await memory.recall(run_id=rid, session_id=sid, text="Saturn", limit=1)

@@ -392,6 +392,35 @@ async def test_archived_window_index_and_metadata_compaction_preserve_history(st
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("partially_archived", [False, True])
+async def test_default_history_budget_reads_archived_prefix_and_pending_redis_turn(
+    stores, monkeypatch, partially_archived,
+):
+    from sagents.v2.context import DefaultContextAssembler
+    from sagents.v2.context.contracts import ContextBudget
+
+    writer, reader = stores
+    if not callable(getattr(reader._archive, "_query_recent_context_window", None)):
+        pytest.skip("requires a SQL archive")
+    old = await writer.create_run(command("old", text="early history " * 4000), CONTEXT)
+    sid = old.handle.session_id
+    await transition(writer, old.handle.run_id, RunState.CANCELLED, "finish-old")
+    await writer.archive_pending()
+    recent = await writer.create_run(command("recent", session_id=sid, text="recent history"), CONTEXT)
+    if partially_archived:
+        await writer.archive_pending()
+    await transition(writer, recent.handle.run_id, RunState.CANCELLED, "finish-recent")
+    current = command("current", session_id=sid, text="current request")
+    run_id = (await writer.create_run(current, CONTEXT)).handle.run_id
+
+    assembler = DefaultContextAssembler(history_reader=reader, budget=ContextBudget(max_input_tokens=2048))
+    monkeypatch.setattr(assembler.history, "_project_base", AsyncMock(side_effect=AssertionError("read old history")))
+    ledger = await assembler.initial_ledger(current, run_id=run_id)
+    assert assembler.storage_history_base(run_id) is not None
+    assert [message.content[0].text for message in ledger] == ["recent history", "current request"]
+
+
+@pytest.mark.asyncio
 async def test_two_instances_start_and_write_the_same_namespace(stores):
     first, second = stores
     assert first.key_prefix == second.key_prefix

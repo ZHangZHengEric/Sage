@@ -403,7 +403,16 @@ class SqlRunReads:
 
                 start, used, selected = through_sequence, 0, []
                 for run_id, first, _, byte_count, _ in groups:
-                    if len(selected) == max_turns or used + byte_count > max_bytes:
+                    if max_turns is not None and len(selected) == max_turns:
+                        break
+                    if used + byte_count > max_bytes:
+                        if max_turns is None and used < max_bytes:
+                            tail = await self._recent_context_run_tail(
+                                cursor, run_id, through_sequence, max_bytes - used, visible,
+                            )
+                            if tail is not None:
+                                selected.append(run_id)
+                                start = tail - 1
                         break
                     selected.append(run_id)
                     used += byte_count
@@ -420,6 +429,32 @@ class SqlRunReads:
                 rows = await cursor.fetchall()
                 events = tuple(RuntimeEvent.model_validate(_decode_json(raw)) for (raw,) in rows)
                 return events, frozenset(selected)
+
+    async def _recent_context_run_tail(self, cursor, run_id, through_sequence, budget, visible):
+        """Bound an oversized Run by complete recent steps using its event index."""
+        cast_type = "TEXT" if self.json_type == "JSONB" else "CHAR"
+        _, _, extract = self._context_event_fields()
+        before = 2**63 - 1
+        selected = []
+        while True:
+            await cursor.execute(
+                f"SELECT run_sequence, session_sequence, {extract('step_id')}, "
+                f"OCTET_LENGTH(CAST(event AS {cast_type})) FROM {self._table('run_events')} "
+                f"WHERE run_id = %s AND run_sequence < %s AND session_sequence <= %s AND {visible} "
+                "ORDER BY run_sequence DESC LIMIT 64",
+                (run_id, before, through_sequence),
+            )
+            rows = await cursor.fetchall()
+            if not rows:
+                break
+            for before, sequence, step_id, size in rows:
+                if size > budget:
+                    while step_id not in (None, "null") and selected and selected[-1][1] == step_id:
+                        selected.pop()
+                    return selected[-1][0] if selected else None
+                selected.append((sequence, step_id))
+                budget -= size
+        return selected[-1][0] if selected else None
 
     async def _read_session_event_page_rows(self, cursor, session_id, start, end, limit, *, context_only):
         visible = f"AND {self._context_event_fields()[0]} " if context_only else ""

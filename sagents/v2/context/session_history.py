@@ -10,7 +10,7 @@ from datetime import datetime
 from dataclasses import dataclass
 from typing import Protocol
 
-from sagents.v2.context.contracts import RunHistoryWindow
+from sagents.v2.context.contracts import ContextBudget, RunHistoryWindow
 from sagents.v2.context.plugins.run_history_window import RecentRunHistoryWindow
 from sagents.v2.context.message_time import FROZEN_TIME_KEY, frozen_time_context, historical_time_context
 from sagents.v2.contracts.conversation import order_tool_context
@@ -35,6 +35,7 @@ from sagents.v2.contracts.session_commit import (
     SessionCommitProposalStatus,
 )
 from sagents.v2.model import ModelMessage, ModelToolCall
+from sagents.v2.runtime.observability.timing import measure_framework_phase
 from sagents.v2.runtime.session.write_format import LEGACY_SESSION_WRITES
 
 
@@ -334,11 +335,13 @@ class SessionHistoryLedgerBuilder:
         projector: SessionEventModelProjector | None = None,
         *,
         history_window: RunHistoryWindow | None = None,
+        context_budget: ContextBudget | None = None,
         storage_window: bool = False,
     ) -> None:
         self.reader = reader
         self.projector = projector or SessionEventModelProjector()
         self.history_window = history_window
+        self.context_budget = context_budget or (ContextBudget(max_input_tokens=32_768) if history_window is None else None)
         self.storage_window = storage_window
         self._storage_bases: OrderedDict[str, tuple[ModelMessage, ...]] = OrderedDict()
         self._window_starts: OrderedDict[str, int] = OrderedDict()
@@ -440,31 +443,59 @@ class SessionHistoryLedgerBuilder:
         window = self.history_window
         read = getattr(self.reader, "read_recent_context_window", None)
         if (LEGACY_SESSION_WRITES or not self.storage_window
-                or type(window) is not RecentRunHistoryWindow
-                or window.max_turns is None or window.max_bytes is None
-                or window.max_age_seconds is not None
                 or type(self.projector) is not SessionEventModelProjector
                 or run.concurrency_mode != SessionConcurrencyMode.SERIAL
                 or not callable(read)):
             return None
+        if window is not None and type(window) is not RecentRunHistoryWindow:
+            return None
+        budget = self.context_budget
+        # This is a storage I/O allowance for serialized events. The model's
+        # existing context accounting still controls the final request.
+        budget_bytes = None if budget is None else 4 * max(
+            0, budget.max_input_tokens - budget.reserve_input_tokens - budget.reserve_output_tokens,
+        )
+        explicit_bytes = window.max_bytes if window is not None else None
+        limits = [value for value in (budget_bytes, explicit_bytes) if value is not None]
+        if not limits:
+            return None
         selection = await read(run.session_id, through_sequence=run.base_session_sequence,
-                               max_turns=window.max_turns, max_bytes=window.max_bytes)
+                               max_turns=window.max_turns if window else None, max_bytes=min(limits))
         if selection is None:
             return None
         events, selected = selection
         messages = self.projector.project(events)
-        if {message.metadata.get("source_run_id") for message in messages} != selected:
-            # An invisible or malformed item can make the entire Run empty.
+        if {message.metadata.get("source_run_id") for message in messages} - selected:
             return None
+        if window is not None and window.max_age_seconds is not None:
+            item_times = {}
+            for event in events:
+                if event.type == "continuation.decided":
+                    item_times[event.event_id] = event.occurred_at
+                data = event.data
+                if isinstance(data, ItemEventData) and data.item is not None:
+                    item_times.setdefault(data.item.item_id, event.occurred_at)
+            start = window.history_start(messages, accepted_at=run.created_at, item_times=item_times)
+            return messages[start:]
         return messages
 
     async def omitted_storage_base(self, run_id: str, retained: tuple[ModelMessage, ...]):
         run = await self._history_anchor(run_id)
         full = await self._project_base(run)
         start = len(full) - len(retained)
-        if start < 0 or full[start:] != retained:
-            raise ValueError("stored history window no longer matches its canonical prefix")
-        return await self.with_message_times(full[:start], run_id=run_id)
+        if start >= 0 and full[start:] == retained:
+            omitted = full[:start]
+        else:
+            # A partial Run can project a repeated snapshot or a repaired tool
+            # group differently from the complete Run. Match canonical Items
+            # by provenance so those differences do not break history recall.
+            def identity(message):
+                return (message.metadata.get("source_run_id"), message.metadata.get("source_item_id"),
+                        message.role, message.tool_call_id)
+
+            retained_ids = {identity(message) for message in retained}
+            omitted = tuple(message for message in full if identity(message) not in retained_ids)
+        return await self.with_message_times(omitted, run_id=run_id)
 
     async def rebuild_from_storage_base(
         self, command, *, run_id, base, through_run_sequence=None, events=None,
@@ -520,13 +551,15 @@ class SessionHistoryLedgerBuilder:
     ) -> tuple[ModelMessage, ...]:
         run = await self._history_anchor(run_id)
         if select_window and use_storage_window:
-            base = await self._read_storage_base(run)
+            with measure_framework_phase("context_storage_window"):
+                base = await self._read_storage_base(run)
             if base is not None:
                 self.restore_storage_base(run_id, base)
                 return base
         needs_window = select_window and self.history_window is not None and run_id not in self._window_starts
         item_times: dict[str, datetime] | None = {} if needs_window else None
-        messages = await self._project_base(run, item_times=item_times)
+        with measure_framework_phase("context_history_replay"):
+            messages = await self._project_base(run, item_times=item_times)
         if self.history_window is not None and item_times is not None:
             # Recovery recomputes from the same accepted base and timestamp.
             start = self.history_window.history_start(

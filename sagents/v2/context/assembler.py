@@ -160,6 +160,7 @@ class DefaultContextAssembler:
         self.history = (
             SessionHistoryLedgerBuilder(
                 history_reader, history_window=history_window,
+                context_budget=budget,
                 storage_window=projection_observer is None or callable(
                     getattr(projection_observer, "observe_deferred_projection", None),
                 ),
@@ -255,7 +256,7 @@ class DefaultContextAssembler:
     ) -> None:
         """Restore omitted history when a saved tool call runs before the next model request."""
         if (
-            not self._history_window_enabled
+            (not self._history_window_enabled and self.storage_history_base(run_id) is None)
             or self.projection_observer is None
             or run_id in self._projection_signatures
         ):
