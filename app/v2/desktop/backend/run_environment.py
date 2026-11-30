@@ -175,8 +175,8 @@ class DesktopRunEnvironmentMixin:
     async def _environment_for_command(self, command, user_id, run_id):
         self = cast("DesktopV2Service", self)
         root_run_id = run_id
-        while command.parent_run_id:
-            root_run_id = command.parent_run_id
+        while command.parent_run_id or command.background_of_run_id:
+            root_run_id = command.parent_run_id or command.background_of_run_id
             command = await self.session_store.get_start_command(root_run_id)
         cached = self._run_environments.get(root_run_id)
         if cached is not None:

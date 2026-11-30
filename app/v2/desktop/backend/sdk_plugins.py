@@ -183,7 +183,7 @@ def desktop_registrations(service):
         from sagents.v2.agent.self_configuration import SelfConfigurationService, SqliteSelfConfigurationStore
         from sagents.v2.tool.plugins.sandbox_mcp import SandboxMcpSessionFactory
         run, environment, agent = await desktop_run_inputs(service, context, deps)
-        if run.command.parent_run_id or run.command.invocation_mode == "plan":
+        if run.command.parent_run_id or run.command.background_of_run_id or run.command.background_delivery_of or run.command.invocation_mode == "plan":
             return None
         async def authorize(request, request_context):
             if (request_context.actor.principal_id != agent.user_id

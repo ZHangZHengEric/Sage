@@ -101,12 +101,12 @@ class HarnessRuntime:
 
         from sagents.v2.memory.identity import bind_memory_identity
 
-        if command.parent_run_id:
-            parent = await self.session_store.get_run(command.parent_run_id)
+        origin = command.parent_run_id or command.background_of_run_id
+        if origin:
+            parent = await self.session_store.get_run(origin)
             await self.session_store.authorize_session_actor(parent.session_id, context)
         parent_command = (
-            await self.session_store.get_start_command(command.parent_run_id)
-            if command.parent_run_id else None
+            await self.session_store.get_start_command(origin) if origin else None
         )
         command = bind_memory_identity(command, context, parent_command=parent_command)
         from sagents.v2.skill.runtime import inherit_runtime_skills
@@ -153,6 +153,7 @@ class HarnessRuntime:
         *,
         cursors: dict[str, int] | None = None,
         include_root: bool = True,
+        include_background_events: bool = True,
     ) -> AsyncIterator[RuntimeSessionTreeEvent]:
         """Replay and follow a root Run plus every descendant Run.
 
@@ -166,6 +167,7 @@ class HarnessRuntime:
         async with retention as pin:
             async with aclosing(self._subscribe_session_tree(
                 session_id, cursors=cursors, include_root=include_root, pin=pin,
+                include_background_events=include_background_events,
             )) as events:
                 async for event in events:
                     yield event
@@ -176,6 +178,7 @@ class HarnessRuntime:
         *,
         cursors: dict[str, int] | None,
         include_root: bool,
+        include_background_events: bool,
         pin: Callable[[str], None] | None,
     ) -> AsyncGenerator[RuntimeSessionTreeEvent, None]:
         if pin is not None:
@@ -219,6 +222,10 @@ class HarnessRuntime:
                         run=run,
                         start_command=command,
                     )
+                if not include_background_events and command.background_of_run_id is not None:
+                    # Task clients use the task record for progress and approvals.
+                    # Keep discovery so they can retire cached copies of the child.
+                    continue
                 events = await self.session_store.read_events(
                     run.run_id, after_sequence=positions.get(run.run_id, 0)
                 )

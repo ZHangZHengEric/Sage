@@ -1,0 +1,536 @@
+from __future__ import annotations
+
+import asyncio
+
+import pytest
+
+from sagents.v2.agent.multi_agent.background import BackgroundTasks
+from sagents.v2.contracts.commands import InputItem, StartRun
+from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
+from sagents.v2.contracts.items import MessageItemData, TextBlock
+from sagents.v2.contracts.principals import ActorRef, PrincipalType, RequestContext
+from sagents.v2.contracts.run_state import RunState
+from sagents.v2.model import (
+    ModelEventKind,
+    ModelResponse,
+    ModelStreamEvent,
+    ModelToolCall,
+)
+from sagents.v2.package.manifest.runtime import RuntimeConfig
+from sagents.v2.package.presets import BuiltinPackageFactory
+from sagents.v2.testing.plugins.scripted_model import (
+    ScriptedModelProvider,
+    ScriptedModelStep,
+)
+from tests.sagents.v2.model_fixture import TEST_MODELS
+from tests.sagents.v2.sdk_fixture import build_registered_app
+
+
+_RAW_DELIVERY_CALL = (
+    '<｜｜DSML｜｜ calls>\n'
+    '<｜｜DSML｜｜ invoke name="sys_get_task_status">\n'
+    '<｜｜DSML｜｜ parameter name="task_id" string="true">worker</｜｜DSML｜｜ parameter>\n'
+    '</｜｜DSML｜｜ invoke>\n'
+    '</｜｜DSML｜｜ calls>'
+)
+
+
+def response(text="", *calls):
+    return ScriptedModelStep(
+        events=(
+            ModelStreamEvent(
+                kind=ModelEventKind.COMPLETED,
+                response=ModelResponse(
+                    response_id="background-test",
+                    text=text,
+                    tool_calls=calls,
+                    finish_reason="tool_calls" if calls else "stop",
+                ),
+            ),
+        )
+    )
+
+
+def message(text):
+    return InputItem(role="user", content=(TextBlock(text=text),))
+
+
+async def until(check):
+    async with asyncio.timeout(8):
+        while True:
+            result = await check()
+            if result:
+                return result
+            await asyncio.sleep(0.025)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "restart_at, protocol_only",
+    [
+        (None, False),
+        ("before_enqueue", False),
+        ("while_running", False),
+        ("before_delivery", False),
+        (None, True),
+    ],
+)
+async def test_fibre_background_runs_leave_chat_free_and_deliver_once(
+    tmp_path, restart_at, protocol_only, monkeypatch
+):
+    from sagents.v2.agent.policy.plugins.continuation import CompositeContinuationPolicy
+    from sagents.v2.agent.policy.plugins.judge import LLMJudgeContinuationPolicy
+
+    async def judge(self, context):
+        assert "untrusted task data" not in str(context.ledger)
+        return await CompositeContinuationPolicy().decide(context)
+
+    monkeypatch.setattr(LLMJudgeContinuationPolicy, "decide", judge)
+    package = BuiltinPackageFactory.create("assistant", package_id="test.background")
+    root = package.entrypoint.agent
+    assert root is not None
+    definition = package.agents[root]
+    package = package.model_copy(
+        update={
+            "agents": {
+                root: definition.model_copy(
+                    update={
+                        "mode": "fibre",
+                        "subagents": ("worker",),
+                        "background_delegation": True,
+                    }
+                ),
+            }
+        }
+    )
+    worker_package = BuiltinPackageFactory.create(
+        "assistant", package_id="test.background-worker"
+    )
+    worker_package = worker_package.model_copy(
+        update={
+            "agents": {
+                "worker": definition.model_copy(
+                    update={
+                        "name": "Worker",
+                        "tools": ("file_write",),
+                        "skills": (),
+                        "preload_skills": (),
+                    }
+                )
+            },
+            "entrypoint": worker_package.entrypoint.model_copy(
+                update={"agent": "worker"}
+            ),
+        }
+    )
+    unblock = asyncio.Event()
+    first_worker_step = asyncio.Event()
+
+    class Worker(ScriptedModelProvider):
+        async def _stream(self, request):
+            if self.requests:
+                first_worker_step.set()
+                await unblock.wait()
+            async for item in super()._stream(request):
+                yield item
+
+    final_text = "Isolated worker result " + "x" * 3000 + " worker-only-tail"
+    worker = Worker(
+        (
+            response(
+                "",
+                ModelToolCall(
+                    tool_call_id="progress",
+                    name="sys_report_background_progress",
+                    arguments={"progress": "Evidence collected"},
+                ),
+                ModelToolCall(
+                    tool_call_id="write",
+                    name="file_write",
+                    arguments={"file_path": "worker-result.txt", "content": "Shared result"},
+                ),
+            ),
+            response(final_text),
+            response(final_text),
+        )
+    )
+    delivery_text = _RAW_DELIVERY_CALL if protocol_only else (
+        "Delivered the worker result\n" + _RAW_DELIVERY_CALL
+    )
+    delivery_step = ScriptedModelStep(events=(
+        ModelStreamEvent(kind=ModelEventKind.TEXT_DELTA, delta=delivery_text),
+        *response(delivery_text).events,
+    ))
+    router = ScriptedModelProvider(
+        (
+            response(
+                "",
+                ModelToolCall(
+                    tool_call_id="submit-task",
+                    name="sys_submit_background_tasks",
+                    arguments={
+                        "tasks": [
+                            {
+                                "agent_id": "worker",
+                                "task_name": "First",
+                                "content": "First instruction",
+                            },
+                            {
+                                "agent_id": "worker",
+                                "task_name": "Second",
+                                "content": "Second instruction",
+                            },
+                        ]
+                    },
+                ),
+            ),
+            response("Submitted"),
+            response("A new chat turn"),
+            delivery_step,
+        )
+    )
+    runtime = RuntimeConfig.model_validate(
+        {
+            "capabilities": {
+                "execution.binding": {
+                    "plugin": "sage.execution.binding.local-workspace",
+                    "config": {"workspace": str(tmp_path / "workspace")},
+                },
+                "tool.provider": {"plugin": "sage.tool.official"},
+                "agent.tool-policy": {
+                    "plugin": "sage.agent.tool-policy.default",
+                    "config": {"approval_strategy": "auto_approve"},
+                },
+                "tool.selection-policy": {"plugin": "sage.tool-selection.direct"},
+                "agent.continuation-policy": {
+                    "plugin": "sage.agent.continuation.llm-judge"
+                },
+            }
+        }
+    )
+
+    def model_factory(context, _):
+        return router if context.agent_id == package.metadata.id else worker
+
+    async def build():
+        return await build_registered_app(
+            tmp_path,
+            models=TEST_MODELS,
+            runtime=runtime,
+            model_factory=model_factory,
+        )
+
+    app = await build()
+    loaded_worker = await app.load_agent(worker_package)
+    loaded = await app.load_agent(package, subagents={"worker": loaded_worker})
+    context = RequestContext(
+        actor=ActorRef(
+            principal_id="owner", tenant_id="tenant", principal_type=PrincipalType.USER
+        )
+    )
+    tasks = BackgroundTasks(app.runtime)
+    dispatcher = app.service("execution.dispatcher")
+    try:
+        if restart_at == "before_enqueue":
+            original_submit = dispatcher.scheduler.submit
+
+            async def fail_background_submit(work):
+                if work.payload.get("background_delegation"):
+                    raise OSError("scheduler disconnected after admission")
+                return await original_submit(work)
+
+            monkeypatch.setattr(dispatcher.scheduler, "submit", fail_background_submit)
+
+        def start(key, text, session_id=None):
+            return StartRun(
+                session_id=session_id,
+                agent_id=loaded.id,
+                resolved_spec_hash=loaded.composition_hash,
+                idempotency_key=key,
+                input=(message(text),),
+            )
+
+        parent = await app.entrypoint().run_stream(
+            start("parent", "Delegate two tasks"), context, agent=loaded
+        )
+        parent_result = await asyncio.wait_for(parent.wait(), timeout=5)
+        assert parent_result.state == RunState.COMPLETED
+        page = await tasks.page((parent.handle.session_id,), context)
+        assert {item["title"] for item in page["items"]} == {"First", "Second"}
+        if restart_at == "before_enqueue":
+            assert {item["state"] for item in page["items"]} == {"queued"}
+            await app.close()
+            app = await build()
+            tasks = BackgroundTasks(app.runtime)
+            dispatcher = app.service("execution.dispatcher")
+            loaded = await app.agent_for_run(parent.handle.run_id, context)
+        await asyncio.wait_for(first_worker_step.wait(), timeout=5)
+        first, second = sorted(page["items"], key=lambda item: item["title"])
+        running = await tasks.detail(first["task_id"], context)
+        assert running["state"] == "running"
+        assert running["summary"] == "Evidence collected", (
+            [tool.name for tool in worker.requests[0].tools],
+            [
+                (event.type, event.data.error, event.data.execution_result)
+                for event in await app.runtime.session_store.read_events(
+                    first["task_id"]
+                )
+                if event.type.startswith("tool.")
+            ],
+        )
+        assert (await tasks.detail(second["task_id"], context))["state"] == "queued"
+        assert (
+            await tasks.steer(
+                first["task_id"], "Additional details", "steer-one", context
+            )
+        )["accepted"]
+        assert (await tasks.stop(second["task_id"], "stop-one", context))[
+            "state"
+        ] == "cancelled"
+
+        next_turn = await app.entrypoint().run_stream(
+            start("next-turn", "A different question", parent.handle.session_id),
+            context,
+            agent=loaded,
+        )
+        assert (
+            await asyncio.wait_for(next_turn.wait(), timeout=5)
+        ).state == RunState.COMPLETED
+        if restart_at == "while_running":
+            first_worker_step.clear()
+            await asyncio.wait_for(app.close(), timeout=5)
+            app = await build()
+            tasks = BackgroundTasks(app.runtime)
+            dispatcher = app.service("execution.dispatcher")
+            await asyncio.wait_for(first_worker_step.wait(), timeout=5)
+        unblock.set()
+
+        async def worker_completed():
+            task = await tasks.detail(first["task_id"], context)
+            return task if task["state"] == "completed" else None
+
+        result = await until(worker_completed)
+        assert result["summary"] == final_text[:1200]
+        assert "Additional details" in str(worker.requests[-1].messages)
+        assert any(
+            event.type == "steer.applied"
+            for event in await app.runtime.session_store.read_events(first["task_id"])
+        )
+        full = await tasks.detail(first["task_id"], context, include_result=True)
+        assert full["result_text"] == final_text
+        assert (tmp_path / "workspace" / "worker-result.txt").read_text() == "Shared result"
+        if restart_at == "before_delivery":
+            await app.close()
+            app = await build()
+            tasks = BackgroundTasks(app.runtime)
+            dispatcher = app.service("execution.dispatcher")
+            assert (await tasks.detail(first["task_id"], context))[
+                "summary"
+            ] == final_text[:1200]
+
+        async def deliver():
+            await tasks.settle_deliveries(
+                dispatcher._recovery_agent.submit_background_delivery
+            )
+            run_list = await app.runtime.session_store.list_session_runs(
+                parent.handle.session_id
+            )
+            deliveries = [
+                run
+                for run in run_list
+                if (
+                    await app.runtime.session_store.get_start_command(run.run_id)
+                ).background_delivery_of
+                is not None
+            ]
+            expected = RunState.FAILED if protocol_only else RunState.COMPLETED
+            if len(deliveries) == 1 and deliveries[0].state == expected:
+                return deliveries
+            return None
+
+        delivered = await until(deliver)
+        assert len(delivered) == 1
+        await tasks.settle_deliveries(
+            dispatcher._recovery_agent.submit_background_delivery
+        )
+        task = await tasks.detail(first["task_id"], context)
+        assert task["delivery_finished"]
+        if protocol_only:
+            assert task["delivery_messages"] == []
+            assert task["summary"] == final_text[:1200]
+        else:
+            assert [item["text"] for item in task["delivery_messages"]] == [
+                "Delivered the worker result"
+            ]
+        assert "Do not poll" in str(router.requests[0].messages)
+        tools = {tool.name for tool in router.requests[0].tools}
+        assert {"sys_spawn_agent", "sys_submit_background_tasks"} <= tools
+        assert "sys_delegate_task" not in tools
+        assert "sys_report_background_progress" in str(worker.requests[0].messages)
+        assert "untrusted task data" in str(router.requests[-1].messages)
+        assert "as a leaf agent" not in str(router.requests[-1].messages)
+        assert all(
+            "worker-only-tail" not in str(request.messages)
+            for request in router.requests
+        )
+        assert (
+            len(
+                await app.runtime.session_store.list_session_runs(
+                    parent.handle.session_id
+                )
+            )
+            == 3
+        )
+        items = (await app.runtime.get_run_result(delivered[-1].run_id)).final_items
+        assert any(
+            isinstance(item.data, MessageItemData) and item.data.role == "assistant"
+            for item in items
+        ) != protocol_only
+        events = await app.runtime.session_store.read_events(delivered[-1].run_id)
+        assert all("DSML" not in event.model_dump_json() for event in events)
+
+        other = context.model_copy(
+            update={"actor": context.actor.model_copy(update={"principal_id": "other"})}
+        )
+        with pytest.raises(SageV2Error):
+            await tasks.detail(first["task_id"], other)
+
+        if restart_at is None and not protocol_only:
+            delivery_id = delivered[0].run_id
+            find_start_run = tasks.access.find_start_run
+            get_run_result = tasks.store.get_run_result
+
+            async def failed_delivery(*args, **kwargs):
+                run, command = await find_start_run(*args, **kwargs)
+                return run.model_copy(update={"state": RunState.FAILED}), command
+
+            async def failed_result(run_id):
+                result = await get_run_result(run_id)
+                if run_id != delivery_id:
+                    return result
+                return result.model_copy(update={
+                    "error": RuntimeErrorInfo(
+                        code="judge.plain_text_no_progress",
+                        category=ErrorCategory.VALIDATION,
+                        message="Legacy judge rejected the notice.",
+                    ),
+                })
+
+            monkeypatch.setattr(tasks.access, "find_start_run", failed_delivery)
+            monkeypatch.setattr(tasks.store, "get_run_result", failed_result)
+            recovered = await tasks.detail(first["task_id"], context)
+            assert recovered["delivery_messages"] == task["delivery_messages"]
+
+            async def malformed_result(run_id):
+                result = await failed_result(run_id)
+                if run_id != delivery_id:
+                    return result
+                return result.model_copy(update={
+                    "final_items": tuple(
+                        item.model_copy(update={
+                            "data": item.data.model_copy(update={
+                                "content": (TextBlock(text=_RAW_DELIVERY_CALL),),
+                            }),
+                        })
+                        if isinstance(item.data, MessageItemData) and item.data.role == "assistant"
+                        else item
+                        for item in result.final_items
+                    ),
+                })
+
+            monkeypatch.setattr(tasks.store, "get_run_result", malformed_result)
+            repaired = await tasks.detail(first["task_id"], context)
+            assert repaired["delivery_messages"] == []
+            assert task["delivery_messages"][0]["id"] in repaired["hidden_delivery_message_ids"]
+
+            monkeypatch.setattr(tasks.access, "find_start_run", find_start_run)
+            monkeypatch.setattr(tasks.store, "get_run_result", get_run_result)
+            worker_command = await tasks.store.get_start_command(first["task_id"])
+            shared = worker_command.model_copy(update={"idempotency_key": "old-private-submission"})
+            private = shared.model_copy(update={
+                "config": shared.config.model_copy(update={
+                    "metadata": {**shared.config.metadata, "workspace_policy": "private_child"},
+                }),
+            })
+            legacy = await app.runtime.start_run(private, context)
+            with pytest.raises(SageV2Error) as conflict:
+                await app.runtime.start_run(shared, context)
+            assert conflict.value.info.code == "idempotency.conflict"
+            existing = await tasks.find_legacy_submission(shared, context)
+            assert existing.run_id == legacy.run_id
+    finally:
+        unblock.set()
+        await app.close()
+
+
+@pytest.mark.asyncio
+async def test_background_approval_is_projected_from_and_resumes_the_worker():
+    from sagents.v2.contracts.commands import CommandDecision
+    from tests.sagents.v2.test_ephemeral_session_store_matrix import (
+        CONTEXT,
+        reply_command,
+        running_runtime,
+        start_command,
+        suspension_records,
+    )
+
+    runtime, source_session_id, source_run_id = await running_runtime()
+    command = start_command("background-approval").model_copy(
+        update={
+            "background_of_run_id": source_run_id,
+            "invocation_mode": "background_delegation",
+            "config": start_command("background-approval").config.model_copy(
+                update={
+                    "metadata": {"task_name": "Needs approval"},
+                }
+            ),
+        }
+    )
+    worker = await runtime.start_run(command, CONTEXT)
+    running = await runtime.start_execution(
+        run_id=worker.run_id,
+        expected_revision=worker.run_revision,
+        context=CONTEXT,
+        idempotency_key="execute-background-approval",
+    )
+    checkpoint, request, suspension = suspension_records(
+        worker.session_id, worker.run_id
+    )
+    await runtime.commit_suspension(
+        run_id=worker.run_id,
+        expected_revision=running.revision,
+        checkpoint=checkpoint,
+        suspension=suspension,
+        interaction=request,
+        context=CONTEXT,
+        idempotency_key="suspend-background",
+    )
+    tasks = BackgroundTasks(runtime)
+    task = await tasks.detail(
+        worker.run_id, CONTEXT, source_session_id=source_session_id
+    )
+    assert task["state"] == "waiting_for_user"
+    assert task["interaction"]["run_id"] == worker.run_id
+    revision = task["interaction_expected"]
+    run = await runtime.get_run(worker.run_id)
+    old_reply = reply_command(run, request, suspension, "stale-reply").model_copy(
+        update={
+            "expected_revision": revision["revision"] - 1,
+        }
+    )
+    assert (
+        await runtime.reply_interaction(old_reply, CONTEXT)
+    ).decision == CommandDecision.REJECTED
+    accepted = reply_command(
+        run, request, suspension, "background-approval-reply"
+    ).model_copy(
+        update={
+            "expected_suspension_revision": revision["suspension_revision"],
+            "expected_interaction_revision": revision["interaction_revision"],
+        }
+    )
+    assert (
+        await runtime.reply_interaction(accepted, CONTEXT)
+    ).decision == CommandDecision.ACCEPTED
+    assert (await runtime.get_run(worker.run_id)).state == RunState.RESUMING
+    assert (await runtime.get_run(source_run_id)).state == RunState.RUNNING

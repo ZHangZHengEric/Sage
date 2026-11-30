@@ -487,6 +487,7 @@ class RedisSessionCoordination:
         async with AsyncExitStack() as stack:
             if (
                 command.parent_run_id
+                or command.background_of_run_id
                 or command.session_concurrency_mode.value == "fork"
             ):
                 await stack.enter_async_context(self._guard("topology"))
@@ -671,6 +672,13 @@ class RedisSessionCoordination:
         await DurableSessionLoading._ensure_session_loaded(
             self, sid, missing_ok=missing_ok
         )
+
+    async def list_background_delivery_sessions(self):
+        await self._ensure_ready()
+        return tuple(sorted(await self._redis.smembers(self._key("background_delivery"))))
+
+    async def mark_background_delivery_settled(self, session_id):
+        await self._redis.srem(self._key("background_delivery"), session_id)
 
     async def list_dispatchable_runs(self):
         from redis.exceptions import ResponseError

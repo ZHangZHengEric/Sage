@@ -150,6 +150,14 @@ class SqlSessionCommit:
                         )
                     await self._sync_locations(cursor, session_id, location_rows)
                     await self._sync_start_idempotency(cursor, session_id, start_rows)
+                    if expected_revision is None and any(
+                        (row.get("start_command") or {}).get("background_of_run_id")
+                        for row in mutation["upserts"].get("runs", ())
+                    ):
+                        await cursor.execute(
+                            f"INSERT INTO {self._table('locations')} (kind, identity, session_id) VALUES (%s, %s, %s)",
+                            ("background_delivery", session_id, session_id),
+                        )
                     await self._write_workspace_projection(
                         cursor,
                         session_id,

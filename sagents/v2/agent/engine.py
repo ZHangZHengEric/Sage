@@ -38,6 +38,7 @@ from sagents.v2.model.contracts import (
     ModelResponse,
     ModelToolCall,
 )
+from sagents.v2.model.delivery_text import clean_delivery_text
 from sagents.v2.contracts.model_recovery import ModelRecoveryAction, ModelRecoveryState, ModelFailure, ModelFailureKind
 from sagents.v2.model.recovery_policy import (
     ModelRecoveryPolicy, checked_response, reserve_recovery, failure_from_error,
@@ -295,9 +296,11 @@ class AgentLoopEngine:
         self_configuration=None,
         skill_loader=None,
         preload_skills: tuple[str, ...] = (),
+        stream_conversation_replies: bool = False,
         clock: Callable = utc_now,
     ) -> None:
         self.self_configuration = self_configuration
+        self.stream_conversation_replies = stream_conversation_replies
         if self_configuration is not None:
             if step_request_builder is not None:
                 raise ValueError(
@@ -2520,8 +2523,20 @@ class AgentLoopEngine:
         )
         if decision.reason_code in {"flow.node_complete", "flow.node_continue"}:
             state = state.model_copy(update={"pending_flow_boundary": None})
-        if decision.action == ContinuationAction.COMPLETE_RUN:
-            return _DriveIteration(await self._complete(run, state, step_id, context), state, empty_response_retries, context_overflow_retries, stop=True)
+        if decision.action in {ContinuationAction.COMPLETE_RUN, ContinuationAction.COMPLETE_TURN, ContinuationAction.HANDOFF}:
+            try:
+                completed = await self._complete(run, state, step_id, context)
+            except SageV2Error as exc:
+                if exc.info.code != "background.instructions_pending":
+                    raise
+                decision = decision.model_copy(update={
+                    "action": ContinuationAction.CONTINUE_STEP,
+                    "reason_code": "background.instructions_pending",
+                    "reason": "The user added instructions while this task was responding.",
+                })
+                decision_drafts = self._continuation_drafts(decision, state.turn_id, step_id)
+            else:
+                return _DriveIteration(completed, state, empty_response_retries, context_overflow_retries, stop=True)
         if decision.action == ContinuationAction.FAIL:
             return _DriveIteration(await self._fail(run, state, step_id, decision.error or RuntimeErrorInfo(code=decision.reason_code, category=ErrorCategory.VALIDATION, message=decision.reason, safe_to_resume=True), context), state, empty_response_retries, context_overflow_retries, stop=True)
         if advance_stage:
@@ -2550,11 +2565,6 @@ class AgentLoopEngine:
             return _DriveIteration(run, state, empty_response_retries, context_overflow_retries)
         if decision.action == ContinuationAction.REQUEST_INTERACTION:
             return _DriveIteration(await self._suspend_for_continuation_interaction(run, state, decision, context, step_id), state, empty_response_retries, context_overflow_retries, stop=True)
-        if decision.action in {
-            ContinuationAction.COMPLETE_TURN,
-            ContinuationAction.HANDOFF,
-        }:
-            return _DriveIteration(await self._complete(run, state, step_id, context), state, empty_response_retries, context_overflow_retries, stop=True)
         continuation_reason = None
         if (
             decision.action == ContinuationAction.CONTINUE_STEP
@@ -2995,6 +3005,12 @@ class AgentLoopEngine:
         stream = normalized_model_stream(self.model, request)
         command = await _driving_command(self.runtime.session_store, run.run_id)
         command = with_session_context(command, run.session_id)
+        show_reply = True if (
+            self.stream_conversation_replies
+            and command.parent_run_id is None
+            and command.background_of_run_id is None
+            and command.background_delivery_of is None
+        ) else None
         controlled_events = self._control_aware_model_events(stream, run, command, state.model_recovery.deadline)
 
         async def commit_delta_batch(batch_run, drafts):
@@ -3065,6 +3081,9 @@ class AgentLoopEngine:
                 if model_event is None:
                     continue
                 if model_event.kind == ModelEventKind.TEXT_DELTA:
+                    text += model_event.delta or ""
+                    if command.background_delivery_of is not None:
+                        continue
                     drafts = []
                     if not text_started:
                         drafts.append(
@@ -3077,7 +3096,6 @@ class AgentLoopEngine:
                             )
                         )
                         text_started = True
-                    text += model_event.delta or ""
                     drafts.append(
                         EventDraft(
                             type="message.delta",
@@ -3085,7 +3103,8 @@ class AgentLoopEngine:
                             step_id=step_id,
                             item_id=text_item_id,
                             data=ItemEventData(
-                                operation="delta", delta=model_event.delta
+                                operation="delta", delta=model_event.delta,
+                                display_in_conversation=show_reply,
                             ),
                         )
                     )
@@ -3134,6 +3153,17 @@ class AgentLoopEngine:
                     )
                 )
             if response is not None:
+                if command.background_delivery_of is not None:
+                    original = response.text or text
+                    text = clean_delivery_text(original)
+                    if response.text:
+                        response = response.model_copy(update={"text": text})
+                    if original.strip() and not text.strip():
+                        raise SageV2Error(RuntimeErrorInfo(
+                            code="model.delivery_protocol_output",
+                            category=ErrorCategory.PROVIDER_PERMANENT,
+                            message="The model returned tool protocol instead of a delivery.",
+                        ))
                 if text and not response.text:
                     response = ModelResponse.model_validate({
                         **response.model_dump(), "text": text, "termination": None,
@@ -3143,7 +3173,10 @@ class AgentLoopEngine:
             # Some protocols send content only in the terminal envelope. Keep
             # that evidence as interrupted output even when validation rejects it.
             if response is not None:
-                text = text or response.text
+                if command.background_delivery_of is None:
+                    text = text or response.text
+                else:
+                    text = ""
                 reasoning = reasoning or response.reasoning
                 text_started = text_started or bool(text)
                 reasoning_started = reasoning_started or bool(reasoning)
@@ -3254,7 +3287,10 @@ class AgentLoopEngine:
                     turn_id=state.turn_id,
                     step_id=step_id,
                     item_id=text_item_id,
-                    data=ItemEventData(operation="completed", item=item),
+                    data=ItemEventData(
+                        operation="completed", item=item,
+                        display_in_conversation=show_reply,
+                    ),
                 )
             )
         for model_call in response.tool_calls:

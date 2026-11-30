@@ -2746,6 +2746,40 @@ async def test_create_agent_uses_independent_runnable_defaults(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("preset", "mode", "background", "instruction"),
+    [
+        ("simple", "simple", False, "处理用户的问题"),
+        ("fibre", "fibre", False, "检查返回的证据"),
+        ("fibre_background", "fibre", True, "回到原会话跟进"),
+        ("team", "team", False, "协调配置好的团队"),
+    ],
+)
+async def test_create_agent_from_preset(
+    tmp_path: Path, preset: str, mode: str, background: bool, instruction: str,
+):
+    service = DesktopV2Service(tmp_path)
+    try:
+        await service.patch_settings({"language": "zh"})
+        created = await service.create_agent(
+            AgentCreate.model_validate({"name": "Preset Agent", "preset": preset}),
+            "user_1",
+        )
+        assert created["agent_mode"] == mode
+        assert created["background_delegation"] is background
+        assert created["llm_provider_id"] == created["fast_llm_provider_id"] == "model_main"
+        assert instruction in created["system_prefix"]
+        assert created["available_tools"]
+        assert created["available_skills"]
+        assert created["available_sub_agent_ids"] == (["sage"] if mode == "team" else [])
+        if mode in {"fibre", "team"}:
+            assert created["sub_agent_selection_mode"] == "manual"
+        assert await service.get_agent_settings(created["id"], "user_1") == created
+    finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
 async def test_agent_settings_patch_persists_frozen_record_and_assignments(
     tmp_path: Path,
 ):
@@ -4706,5 +4740,126 @@ async def test_new_message_replaces_suspended_approval_without_executing_old_too
         assert any(message.role == "user" and any(
             getattr(block, "text", "").find("Do this instead") >= 0 for block in message.content
         ) for message in model.requests[-1].messages)
+    finally:
+        await service.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("preset", "delegate_tool"),
+    [
+        ("fibre", "sys_delegate_task"),
+        ("fibre_background", "sys_submit_background_tasks"),
+    ],
+)
+async def test_desktop_fibre_preset_delegates_to_spawned_worker(tmp_path, preset, delegate_tool):
+    import asyncio
+
+    from sagents.v2.agent.multi_agent.background import BackgroundTasks
+    from sagents.v2.contracts.events import ItemEventData
+    from sagents.v2.contracts.items import JsonBlock, MessageItemData
+    from tests.app.v2.desktop.sdk_fixture import desktop, execute, step
+
+    opening_reply = "我会请执行者先调查，再把调查结果带回这里。"
+
+    class Model(ScriptedModelProvider):
+        async def _claim_step(self, request):
+            command = await service.session_store.get_start_command(request.run_id)
+            if command.parent_run_id is not None or command.background_of_run_id is not None:
+                return step(text="Worker result")
+            if command.background_delivery_of is not None:
+                assert not request.tools
+                return step(text="Delivered from background")
+            results = {
+                message.tool_call_id: message
+                for message in request.messages if message.role == "tool"
+            }
+            if "submit" in results:
+                if preset == "fibre":
+                    assert "Worker result" in str(results["submit"].content)
+                return step(text="Task submitted")
+            if "spawn" not in results:
+                assert all(
+                    member["id"] not in block.text
+                    for message in request.messages for block in message.content
+                    if isinstance(block, TextBlock)
+                )
+                return step(
+                    ModelToolCall(
+                        tool_call_id="spawn", name="sys_spawn_agent",
+                        arguments={
+                            "name": "Researcher", "description": "Research specialist",
+                            "system_prompt": "Investigate questions and report findings.",
+                        },
+                    ),
+                    text=opening_reply,
+                )
+            worker, = (
+                block for block in results["spawn"].content if isinstance(block, JsonBlock)
+            )
+            return step(ModelToolCall(
+                tool_call_id="submit", name=delegate_tool,
+                arguments={"tasks": [{"agent_id": worker.value["agent_id"], "content": "Research"}]},
+            ))
+
+    service, _, _ = desktop(tmp_path, model=Model(()))
+    try:
+        await service.list_agents("user_1")
+        member = await service.create_agent(AgentCreate(name="Worker"), "user_1")
+        agent = await service.create_agent(
+            AgentCreate.model_validate({"name": "Router", "preset": preset}), "user_1",
+        )
+        assert agent["agent_mode"] == "fibre"
+        assert agent["background_delegation"] is (preset == "fibre_background")
+        run, _, _ = await execute(service, request=DesktopRunRequest(
+            agent_id=agent["id"], messages=[RunMessage(role="user", text="Start work")],
+            approval_mode="auto_approve", response_language="zh",
+        ))
+        assert run.state.value == "completed"
+        events = await service.session_store.read_events(run.run_id)
+        first_tool = next(event for event in events if event.type == "tool.call.dispatching")
+        first_reply = next(
+            event for event in events
+            if event.type == "message.completed"
+            and isinstance(event.data, ItemEventData)
+            and event.data.item is not None
+            and isinstance(event.data.item.data, MessageItemData)
+            and event.data.item.data.role == "assistant"
+        )
+        assert isinstance(first_reply.data, ItemEventData) and first_reply.data.item is not None
+        assert isinstance(first_reply.data.item.data, MessageItemData)
+        assert first_reply.data.item.data.content == (TextBlock(text=opening_reply),)
+        assert first_reply.run_sequence < first_tool.run_sequence
+        assert bool(first_reply.data.display_in_conversation) is (preset == "fibre_background")
+        assert {entry["id"] for entry in await service.list_agents("user_1")} == {
+            "sage", member["id"], agent["id"],
+        }
+        async with asyncio.timeout(5):
+            child_frames = [
+                json.loads(frame)
+                async for frame in service.subscribe_session_tree(run.session_id, "user_1")
+            ]
+        assert child_frames[0]["kind"] == "session.discovered"
+        if preset == "fibre_background":
+            assert child_frames[0]["invocation_mode"] == "background_delegation"
+            assert len(child_frames) == 1
+        else:
+            assert any(frame["kind"] == "session.event" for frame in child_frames)
+        if preset == "fibre":
+            return
+        tasks = BackgroundTasks(service.runtime)
+        context = service._context("user_1")
+        async with asyncio.timeout(12):
+            while True:
+                page = await tasks.page((run.session_id,), context)
+                task, = page["items"]
+                if task["delivery_messages"]:
+                    break
+                await asyncio.sleep(.05)
+        assert task["summary"] == "Worker result"
+        assert task["delivery_messages"][0]["text"] == "Delivered from background"
+        detail = await tasks.detail(task["task_id"], context, include_result=True)
+        assert detail["brief"] == "Research"
+        assert "brief" not in task
     finally:
         await service.close()

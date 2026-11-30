@@ -60,8 +60,8 @@ async def run_inputs(host, context, deps):
         raise PermissionError("Server Run resources belong to another owner")
     command = run.command
     store = deps.require("session.store")
-    while command.parent_run_id:
-        command = await store.get_start_command(command.parent_run_id)
+    while command.parent_run_id or command.background_of_run_id:
+        command = await store.get_start_command(command.parent_run_id or command.background_of_run_id)
     frozen = load_composition(command, user_id=user)
     if frozen is None:
         raw = context.config.get("composition")
@@ -107,8 +107,8 @@ def server_registrations(host):
         agent_id = context.agent_id
         files = bundle.files if frozen.member_skills is None else package_files_for_agent(bundle, agent_id)
         command = run.command
-        while files is None and command.parent_run_id:
-            command = await deps.require("session.store").get_start_command(command.parent_run_id)
+        while files is None and (command.parent_run_id or command.background_of_run_id):
+            command = await deps.require("session.store").get_start_command(command.parent_run_id or command.background_of_run_id)
             agent_id = command.agent_id
             files = package_files_for_agent(bundle, agent_id)
         records = frozen.skills
@@ -160,7 +160,7 @@ def server_registrations(host):
                                           command_reader=command_reader) for value in providers)
         providers = list(scoped)
         from app.v2.server.im.contracts import NOTIFY_KEY
-        if NOTIFY_KEY in command.config.metadata and not run.command.parent_run_id and run.command.invocation_mode != "plan":
+        if NOTIFY_KEY in command.config.metadata and not (run.command.parent_run_id or run.command.background_of_run_id or run.command.background_delivery_of) and run.command.invocation_mode != "plan":
             from app.v2.server.im.tools import IMNotificationTools
             from sagents.v2.tool import DecoratedToolProvider
             providers.append(DecoratedToolProvider(IMNotificationTools(host.im.notifications, command, run.run_id)))
@@ -192,8 +192,8 @@ def server_registrations(host):
             selected = run.command
             store = deps.require("session.store")
             # Dynamically spawned Fibre experts inherit their parent's ceiling.
-            while selected.agent_id not in member_grants and selected.parent_run_id:
-                selected = await store.get_start_command(selected.parent_run_id)
+            while selected.agent_id not in member_grants and (selected.parent_run_id or selected.background_of_run_id):
+                selected = await store.get_start_command(selected.parent_run_id or selected.background_of_run_id)
             grant = member_grants.get(selected.agent_id)
             if grant is None:
                 return None
@@ -202,7 +202,7 @@ def server_registrations(host):
 
         return server_tool_policy(host.agent_management, execution_policy=admitted,
                                   current_policy=current, run_policy=member_policy if member_grants else None,
-                                  notification_enabled="server_v2.im_notify" in command.config.metadata and not run.command.parent_run_id,
+                                  notification_enabled="server_v2.im_notify" in command.config.metadata and not (run.command.parent_run_id or run.command.background_of_run_id or run.command.background_delivery_of),
                                   machine_invocation=key_id is not None or "server_v2.im" in command.config.metadata)
 
     async def self_configuration(context, deps):
@@ -218,7 +218,7 @@ def server_registrations(host):
             # self-configuration needs its own storage adapter.
             return None
         key_id, admitted = frozen_execution(command, catalog_agent_id=frozen.agent.id)
-        if (run.command.parent_run_id or command.invocation_mode == "plan" or key_id is not None
+        if (run.command.parent_run_id or run.command.background_of_run_id or run.command.background_delivery_of or command.invocation_mode == "plan" or key_id is not None
                 or "server_v2.im" in command.config.metadata or admitted.shell == "deny"):
             return None
         async def authorize(request, request_context):

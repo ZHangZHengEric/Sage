@@ -249,6 +249,7 @@ class AgentConfiguration {
     this.llmProviderId,
     this.fastLlmProviderId,
     this.agentMode = 'simple',
+    this.backgroundDelegation = false,
     this.subAgentSelectionMode = 'auto_all',
     this.availableSubAgentIds = const [],
     this.maxLoopCount = 100,
@@ -272,6 +273,7 @@ class AgentConfiguration {
   final String? llmProviderId;
   final String? fastLlmProviderId;
   final String agentMode;
+  final bool backgroundDelegation;
   final String subAgentSelectionMode;
   final List<String> availableSubAgentIds;
   final int maxLoopCount;
@@ -299,6 +301,7 @@ class AgentConfiguration {
       llmProviderId: json['llm_provider_id']?.toString(),
       fastLlmProviderId: json['fast_llm_provider_id']?.toString(),
       agentMode: json['agent_mode']?.toString() ?? 'simple',
+      backgroundDelegation: json['background_delegation'] == true,
       subAgentSelectionMode:
           json['sub_agent_selection_mode']?.toString() ?? 'auto_all',
       availableSubAgentIds: _stringList(json['available_sub_agent_ids']),
@@ -360,6 +363,9 @@ class AgentConfiguration {
       agentMode: patch.containsKey('agent_mode')
           ? patch['agent_mode']?.toString() ?? 'simple'
           : agentMode,
+      backgroundDelegation: patch.containsKey('background_delegation')
+          ? patch['background_delegation'] == true
+          : backgroundDelegation,
       subAgentSelectionMode: patch.containsKey('sub_agent_selection_mode')
           ? patch['sub_agent_selection_mode']?.toString() ?? 'auto_all'
           : subAgentSelectionMode,
@@ -1129,6 +1135,7 @@ class Conversation {
     this.parentRunId,
     this.forkBaseSessionRevision,
     this.parentToolCallId,
+    this.backgroundTaskState,
     this.runId = '',
     this.turnId = '',
     this.runSequence = 0,
@@ -1162,6 +1169,8 @@ class Conversation {
   String? parentRunId;
   int? forkBaseSessionRevision;
   String? parentToolCallId;
+  String? backgroundTaskState;
+  int backgroundEventCursor = 0;
   String runId;
   String turnId;
   int runSequence;
@@ -1287,6 +1296,7 @@ class Conversation {
             )
           : null,
       approvalMode: approvalModeFromWire(json['approval_mode']?.toString()),
+      backgroundTaskState: json['background_task_state'] as String?,
       invocationMode: invocationModeFromWire(
         json['invocation_mode']?.toString() ??
             (json['plan_mode'] == true ? 'plan' : null),
@@ -1368,21 +1378,24 @@ class Conversation {
     'parent_tool_call_id': parentToolCallId,
     'run_id': runId,
     'turn_id': turnId,
-    'run_sequence': runSequence,
-    'preview_sequence': previewSequence,
-    'preview_epoch': previewEpoch,
+    'run_sequence': backgroundTaskState == null ? runSequence : 0,
+    'preview_sequence': backgroundTaskState == null ? previewSequence : 0,
+    if (backgroundTaskState == null) 'preview_epoch': previewEpoch,
+    if (backgroundTaskState != null) 'background_task_state': backgroundTaskState,
     'status': status.name,
-    'messages': [for (final value in messages) value.toJson()],
-    'pending_interaction': pendingInteraction?.toJson(),
-    'completed_questionnaire': completedQuestionnaire?.toJson(),
+    if (backgroundTaskState == null) ...{
+      'messages': [for (final value in messages) value.toJson()],
+      'pending_interaction': pendingInteraction?.toJson(),
+      'completed_questionnaire': completedQuestionnaire?.toJson(),
+      'process_panels': [for (final value in processPanels) value.toJson()],
+      if (replayHtml.isNotEmpty)
+        'replay_html': [for (final frame in replayHtml) frame.toJson()],
+    },
     'approval_mode': approvalMode.wireValue,
     'invocation_mode': invocationMode.wireValue,
     'prefer_interactive_ui': preferInteractiveUi,
     'pending_plan_execution': pendingPlanExecution,
     'last_completed_goal_run_id': lastCompletedGoalRunId,
-    'process_panels': [for (final value in processPanels) value.toJson()],
-    if (replayHtml.isNotEmpty)
-      'replay_html': [for (final frame in replayHtml) frame.toJson()],
     'sub_sessions': [for (final value in subSessions) value.toJson()],
     'created_at': createdAt.toIso8601String(),
     'archived': archived,
@@ -1416,4 +1429,78 @@ class WorkspaceGroup {
   final String workspaceId;
   final List<Conversation> conversations;
   final DesktopProject? project;
+}
+
+class BackgroundTask {
+  BackgroundTask.fromJson(Map<String, Object?> json)
+    : id = json['task_id'] as String,
+      sessionId = json['session_id'] as String?,
+      sourceSessionId = json['source_session_id'] as String,
+      sourceRunId = json['source_run_id'] as String?,
+      toolCallId = json['tool_call_id'] as String?,
+      title = json['title'] as String,
+      state = json['state'] as String,
+      summary = json['summary'] as String,
+      brief = json['brief'] as String? ?? '',
+      latestActivity = (json['latest_activity'] as Map?)?.cast<String, Object?>(),
+      updatedAt = DateTime.tryParse(json['updated_at']?.toString() ?? ''),
+      resultText = json['result_text'] as String? ?? '',
+      cursor = json['cursor'] as int,
+      deliveryRunId = json['delivery_run_id'] as String?,
+      deliveryFinished = json['delivery_finished'] == true,
+      hiddenDeliveryMessageIds =
+          (json['hidden_delivery_message_ids'] as List?)?.cast<String>() ??
+          const [],
+      deliveryMessages = [
+        for (final item in (json['delivery_messages'] as List? ?? const []))
+          ChatMessage.fromJson((item as Map).cast<String, Object?>()),
+      ],
+      interactionExpected =
+          (json['interaction_expected'] as Map?)?.cast<String, Object?>() ??
+          const {},
+      interaction = json['interaction'] is Map
+          ? PendingInteraction.fromJson(
+              (json['interaction'] as Map).cast<String, Object?>(),
+            )
+          : null,
+      artifacts = [
+        for (final item in (json['artifacts'] as List? ?? const []))
+          (item as Map).cast<String, Object?>(),
+      ];
+
+  final String id;
+  final String? sessionId;
+  final String sourceSessionId;
+  final String? sourceRunId;
+  final String? toolCallId;
+  final String title;
+  final String state;
+  final String summary;
+  final String brief;
+  final Map<String, Object?>? latestActivity;
+  final DateTime? updatedAt;
+  final String resultText;
+  final int cursor;
+  final String? deliveryRunId;
+  final bool deliveryFinished;
+  final List<String> hiddenDeliveryMessageIds;
+  final List<ChatMessage> deliveryMessages;
+  final PendingInteraction? interaction;
+  final Map<String, Object?> interactionExpected;
+  final List<Map<String, Object?>> artifacts;
+
+  bool get active =>
+      const {'queued', 'running', 'waiting_for_user'}.contains(state);
+}
+
+class BackgroundTaskPage {
+  BackgroundTaskPage.fromJson(Map<String, Object?> json)
+    : items = [
+        for (final item in (json['items'] as List))
+          BackgroundTask.fromJson((item as Map).cast<String, Object?>()),
+      ],
+      nextCursor = json['next_cursor'] as String?;
+
+  final List<BackgroundTask> items;
+  final String? nextCursor;
 }

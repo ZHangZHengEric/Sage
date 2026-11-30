@@ -214,6 +214,7 @@ class AgentCompositionFactory:
         self_configuration=None,
         skill_loader=None,
         preload_skills: tuple[str, ...] = (),
+        stream_conversation_replies: bool = False,
         trace_sink=None,
         log_sink=None,
         performance=None,
@@ -249,6 +250,7 @@ class AgentCompositionFactory:
             self_configuration=self_configuration,
             skill_loader=skill_loader,
             preload_skills=preload_skills,
+            stream_conversation_replies=stream_conversation_replies,
             **observation,
         )
 
@@ -432,6 +434,7 @@ class AgentCompositionFactory:
             self_configuration=self_configuration,
             skill_loader=skill_loader,
             preload_skills=(*agent.preload_skills, *additional_preload_skills),
+            stream_conversation_replies=agent.background_delegation,
             tool_policy=(tool_policy or DefaultToolPolicy()).with_approval_config(
                 agent.tool_approval
             ),

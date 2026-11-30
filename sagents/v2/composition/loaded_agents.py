@@ -695,6 +695,10 @@ class RevisionRecovery:
         handle = await self.catalog.load(resolved, historical=True, expected_hash=run.resolved_spec_hash)
         return handle
 
+    async def submit_background_delivery(self, source_run_id, command, context):
+        async with self.catalog.pin(await self._agent(source_run_id)) as agent:
+            await self.catalog.implementation(agent).submit_background_delivery(source_run_id, command, context)
+
     def ensure_execution(self, run_id, context, *, resume):
         async def execute():
             async with self.catalog.pin(await self._agent(run_id)) as agent:

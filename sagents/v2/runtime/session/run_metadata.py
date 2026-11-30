@@ -83,9 +83,17 @@ def metadata_from_payload(payload):
         owner = next(((row.get('request_context') or {}).get('actor') for row in candidates
                       if (row.get('request_context') or {}).get('actor') is not None), None)
         if owner is None:
-            events = sorted((event for values in payload.get('run_events', {}).values() for event in values
-                             if event.get('session_id') == sid), key=lambda event: event['session_sequence'])
-            owner = next((event.get('actor') for event in events if event['type'] == 'run.accepted'), None)
+            accepted = min(
+                (
+                    event for values in payload.get('run_events', {}).values() for event in values
+                    if event.get('session_id') == sid
+                    and event.get('type') == 'run.accepted'
+                    and isinstance(event.get('session_sequence'), int)
+                ),
+                key=lambda event: event['session_sequence'],
+                default=None,
+            )
+            owner = accepted.get('actor') if accepted is not None else None
         owners[sid] = owner
     return tuple(rows), owners
 

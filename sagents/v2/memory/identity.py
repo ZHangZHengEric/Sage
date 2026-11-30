@@ -17,7 +17,8 @@ def bind_memory_identity(command, context, *, parent_command=None):
         else:
             # Legacy parents have no trustworthy workspace attribution. New
             # child work gets an isolated namespace, never the owner's memory.
-            suffix = hashlib.sha256(command.parent_run_id.encode()).hexdigest()
+            origin = command.parent_run_id or command.background_of_run_id
+            suffix = hashlib.sha256(origin.encode()).hexdigest()
             inherited = MemoryIdentity(user_id=context.actor.principal_id,
                                        workspace_id=f"legacy:{suffix}")
     identity = context.memory_identity or inherited or MemoryIdentity(

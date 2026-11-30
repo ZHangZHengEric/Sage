@@ -80,6 +80,7 @@ class AgentDefinition(StrictModel):
     # Agent body and is deliberately explicit so a non-empty ``subagents`` list
     # never grants delegation by inference.
     mode: Literal["simple", "fibre", "team"] = "simple"
+    background_delegation: bool = False
     models: dict[Identifier, Identifier] = Field(default_factory=dict)
     # Defaults in models do not override a parent's per-Run selection. Use this
     # explicit map when this Agent must select a different route as a child.
@@ -101,6 +102,8 @@ class AgentDefinition(StrictModel):
     @model_serializer(mode="wrap")
     def serialize_agent(self, handler):
         data = handler(self)
+        if not self.background_delegation:
+            data.pop("background_delegation", None)
         if self.default_visible_skills is None:
             data.pop("default_visible_skills", None)
         if self.default_visible_skills_limit == DEFAULT_VISIBLE_SKILLS_LIMIT:

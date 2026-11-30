@@ -8,7 +8,7 @@ import tempfile
 from pathlib import Path
 from typing import Any
 
-from sagents.v2.agent.multi_agent import AgentMode, AgentRegistry
+from sagents.v2.agent.multi_agent.context import AgentRosterContextProvider as AgentRosterContextProvider
 from sagents.v2.context import ContextSegment, ContextStability
 from sagents.v2.contracts.commands import StartRun
 from sagents.v2.runtime.execution.sandbox import (
@@ -187,69 +187,5 @@ class PreferredSkillsContextProvider:
                 ),
                 stability=ContextStability.SEMI_STABLE,
                 priority=-45,
-            ),
-        )
-
-
-class AgentRosterContextProvider:
-    """Expose exact multi-Agent identities and mode semantics to the model."""
-
-    def __init__(
-        self,
-        registry: AgentRegistry,
-        mode: AgentMode,
-        *,
-        allow_delegation: bool = True,
-    ) -> None:
-        self.registry = registry
-        self.mode = mode
-        self.allow_delegation = allow_delegation
-
-    async def segments(
-        self, command: StartRun, *, run_id: str | None = None
-    ) -> tuple[ContextSegment, ...]:
-        del command, run_id
-        if not self.allow_delegation:
-            return (
-                ContextSegment(
-                    segment_id="agent_delegation_boundary",
-                    content=(
-                        "<multi_agent_mode>\n"
-                        "You are executing a delegated task as a leaf agent. "
-                        "Do not create, spawn, or delegate to other agents; "
-                        "complete the assigned task directly with your available "
-                        "non-delegation tools.\n"
-                        "</multi_agent_mode>"
-                    ),
-                    stability=ContextStability.STABLE,
-                    priority=-55,
-                ),
-            )
-        if self.mode == AgentMode.SIMPLE:
-            return ()
-        members = await self.registry.list()
-        roster = "\n".join(
-            f"- {member.agent_id}: {member.name} — "
-            f"{member.description or 'no description'}"
-            for member in members
-        )
-        if not roster:
-            roster = "- No existing agents are registered."
-        behavior = (
-            "Fibre may create a Session-scoped reusable expert with sys_spawn_agent, "
-            "then must delegate concrete work with sys_delegate_task using the exact "
-            "agent_id returned by spawn or listed below. Independent tasks may be "
-            "batched."
-            if self.mode == AgentMode.FIBRE
-            else "Team has a fixed roster and cannot create agents. Delegate concrete "
-            "work with sys_team_delegate_task using exact agent_id values listed below. "
-            "Independent tasks may be batched."
-        )
-        return (
-            ContextSegment(
-                segment_id="agent_roster",
-                content=f"<multi_agent_mode>\n{behavior}\n{roster}\n</multi_agent_mode>",
-                stability=ContextStability.SEMI_STABLE,
-                priority=-55,
             ),
         )

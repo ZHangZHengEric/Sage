@@ -27,6 +27,31 @@ from . import archive_history_index
 class SqlSessionPersistence(SqlSessionCommit, SqlRunReads):
     _decode_derived_value = staticmethod(_decode_json)
 
+    async def list_background_delivery_sessions(self):
+        await self._ensure_ready()
+        async with self._reader_connection() as connection:
+            async with connection.cursor() as cursor:
+                await cursor.execute(
+                    f"SELECT session_id FROM {self._table('locations')} WHERE kind = %s ORDER BY session_id",
+                    ("background_delivery",),
+                )
+                return tuple(row[0] for row in await cursor.fetchall())
+
+    async def mark_background_delivery_settled(self, session_id):
+        async with self._writer_connection() as connection:
+            async with connection.cursor() as cursor:
+                await cursor.execute(
+                    f"DELETE FROM {self._table('locations')} WHERE kind = %s AND identity = %s",
+                    ("background_delivery", session_id),
+                )
+            await connection.commit()
+
+    @cached_session_operation
+    async def list_dispatchable_runs(self):
+        for session_id in await self.list_background_delivery_sessions():
+            await self._ensure_session_loaded(session_id, missing_ok=True)
+        return await super().list_dispatchable_runs()
+
     @asynccontextmanager
     async def _indexed_reader(self, identity_key, identity):
         await self._ensure_ready()

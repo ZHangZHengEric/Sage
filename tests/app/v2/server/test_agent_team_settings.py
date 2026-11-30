@@ -234,3 +234,58 @@ async def test_spawned_external_tools_stay_within_parent_and_child_grants(parent
     tools = ScopedExternalTools(Provider(), {}, command_reader=command_reader,
         dynamic_tools=("mcp_read",))
     assert [tool.name for tool in await tools.list_tools(run_id="child")] == expected
+
+
+def test_background_fibre_submits_and_delivers_through_server_task_api(tmp_path):
+    import time
+
+    from fastapi.testclient import TestClient
+    from app.v2.server.main import create_app
+    from sagents.v2.testing.plugins import ScriptedModelProvider
+    from tests.app.v2.server.conftest import make_test_service
+    from tests.app.v2.server.test_a2a_resume import _step
+    from tests.app.v2.server.test_agui_chat import _run_input
+
+    class Model(ScriptedModelProvider):
+        async def _claim_step(self, request):
+            command = await host.application.runtime.session_store.get_start_command(request.run_id)
+            if command.background_of_run_id is not None:
+                return _step(2, "Worker result")
+            if command.background_delivery_of is not None:
+                assert not request.tools
+                return _step(4, "Delivered from background")
+            if any(message.role == "tool" for message in request.messages):
+                return _step(3, "Task submitted")
+            return _step(1, "", "sys_submit_background_tasks", {
+                "tasks": [{"agent_id": member["id"], "content": "Do the task", "task_name": "Worker task"}],
+            })
+
+    host = make_test_service(tmp_path, model_provider=Model(()))
+    with TestClient(create_app(service=host)) as client:
+        headers = identity(client)
+        member = client.post("/api/agents", headers=headers, json={"name": "Worker", "tools": []}).json()["data"]
+        response = client.post("/api/agents", headers=headers, json={
+            "name": "Director", "agent_mode": "fibre", "background_delegation": True,
+            "available_sub_agent_ids": [member["id"]], "tools": [], "tool_approval": {"default": "auto_approve"},
+        })
+        assert response.status_code == 200, response.text
+        root = response.json()["data"]
+        assert root["background_delegation"] is True
+        body = _run_input()
+        body["forwardedProps"] = {"agentId": root["id"]}
+        response = client.post("/api/agent", headers=headers, json=body)
+        assert response.status_code == 200 and "RUN_ERROR" not in response.text, response.text
+        page = client.get("/api/tasks", headers=headers, params={"source_session_id": "thread-1"})
+        assert page.status_code == 200, page.text
+        task, = page.json()["data"]["items"]
+        url = f'/api/tasks/{task["task_id"]}'
+        deadline = time.monotonic() + 12
+        while not task["delivery_messages"] and time.monotonic() < deadline:
+            time.sleep(0.05)
+            task = client.get(url, headers=headers).json()["data"]
+        assert task["state"] == "completed", task
+        assert task["result_text"] == "Worker result"
+        assert task["delivery_messages"][0]["text"] == "Delivered from background"
+        events = client.get(url + "/events", headers=headers, params={"limit": 2}).json()["data"]
+        assert len(events["items"]) == 2
+        assert client.get(url, headers=identity(client, "bob")).status_code == 403

@@ -1218,3 +1218,32 @@ async def test_activity_projection_survives_old_writer_and_deletion(monkeypatch)
         await redis.hset(key, "deleted", "1")
         assert not await value.has_nonterminal_sessions([sid])
     await value.close()
+
+
+@pytest.mark.asyncio
+async def test_background_session_recovers_and_keeps_undelivered_result_across_instances():
+    server = fakeredis.FakeServer()
+    archive = Archive()
+    first = store(fakeredis.aioredis.FakeRedis(server=server, decode_responses=True), archive)
+    second = store(fakeredis.aioredis.FakeRedis(server=server, decode_responses=True), archive)
+    try:
+        origin = await first.create_run(command("background-source"), CONTEXT)
+        dispatch_start = command("background-worker").model_copy(update={
+            "background_of_run_id": origin.handle.run_id,
+            "invocation_mode": "background_delegation",
+        })
+        worker = await first.create_run(dispatch_start, CONTEXT)
+        duplicate = await second.create_run(dispatch_start, CONTEXT)
+        assert duplicate.handle.run_id == worker.handle.run_id
+        assert duplicate.duplicate
+        assert worker.handle.run_id in {
+            intent.run.run_id for intent in await second.list_dispatchable_runs()
+        }
+        assert (await second.get_session(worker.handle.session_id)).parent_session_id == origin.handle.session_id
+        await transition(second, worker, RunState.CANCELLED, "background-cancel")
+        assert worker.handle.session_id in await first.list_background_delivery_sessions()
+        await second.mark_background_delivery_settled(worker.handle.session_id)
+        assert worker.handle.session_id not in await first.list_background_delivery_sessions()
+    finally:
+        await second.close()
+        await first.close()

@@ -78,6 +78,7 @@ class ItemEventData(StrictModel):
     # Streaming events may precede the complete snapshot. Producers of hidden
     # Items must declare visibility from the first event, including deltas.
     visibility: Visibility | None = None
+    display_in_conversation: bool | None = None
     delta: VerbatimText | dict[str, Any] | tuple[dict[str, Any], ...] | None = None
     content_hash: str | None = None
     error: RuntimeErrorInfo | None = None

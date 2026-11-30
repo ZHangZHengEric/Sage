@@ -178,6 +178,7 @@ class AgentRecord(BaseModel):
             "model_id": self.model_id or None,
             "fast_model_id": self.fast_model_id or None,
             "agent_mode": self.agent_mode,
+            "background_delegation": self.package_bundle.manifest.agents[self.id].background_delegation,
             "available_sub_agent_ids": self.available_sub_agent_ids,
             "tools": list(self.tools),
             "external_tools": self.external_tools,
@@ -468,11 +469,13 @@ def upsert_agent(
         record = record.model_copy(
             update={"package": AgentPackageBundle.model_validate(data)}
         ).with_configuration()
-    if "agent_mode" in payload or "available_sub_agent_ids" in payload:
+    if any(key in payload for key in ("agent_mode", "background_delegation", "available_sub_agent_ids")):
         data = record.package_bundle.model_dump(mode="json")
         definition = data["manifest"]["agents"][record.id]
         if "agent_mode" in payload:
             definition["mode"] = payload["agent_mode"]
+        if "background_delegation" in payload:
+            definition["background_delegation"] = payload["background_delegation"]
         if "available_sub_agent_ids" in payload:
             definition["subagents"] = payload["available_sub_agent_ids"]
         record = record.model_copy(update={"package": AgentPackageBundle.model_validate(data)})

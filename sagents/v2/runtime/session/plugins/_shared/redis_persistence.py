@@ -20,6 +20,7 @@ if TYPE_CHECKING:
     from .redis_session import RedisSessionCoordination
 from sagents.v2.runtime.session.run_metadata import RunMetadata
 
+from sagents.v2.contracts.events import RuntimeEvent
 from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
 from sagents.v2.contracts.run_state import RunState, TERMINAL_RUN_STATES
 from sagents.v2.runtime.observability.logs import get_logger
@@ -357,6 +358,11 @@ class RedisSessionPersistence(RedisArchiveProtocol, RedisManagedSessionHeads):
                 if snapshot_token and not restoring:
                     pipe.persist(self._key(f"snapshot:{snapshot_token}"))
                 pipe.sadd(self._key("resident"), sid)
+                if any(
+                    (row.get("start_command") or {}).get("background_of_run_id")
+                    for row in mutation["upserts"].get("runs", ())
+                ):
+                    pipe.sadd(self._key("background_delivery"), sid)
                 if intents:
                     pipe.sadd(self._key("dispatch_sessions"), sid)
                 else:

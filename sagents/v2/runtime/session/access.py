@@ -375,12 +375,14 @@ class AuthorizedSessionAccess:
         *,
         cursors: dict[str, int] | None = None,
         include_root: bool = True,
+        include_background_events: bool = True,
     ) -> AsyncIterator:
         await self._authorize(session_id, context)
         if self.runtime is None:
             raise TypeError("session-tree subscription requires a RuntimePort")
         events = self.runtime.subscribe_session_tree(
             session_id, cursors=cursors, include_root=include_root,
+            include_background_events=include_background_events,
         )
         try:
             async for event in events:

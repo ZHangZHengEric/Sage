@@ -61,6 +61,8 @@ class ModeAwareAgentLoopFactory:
         fallback_invocation_mode: str | None = None,
         child_loop_factory=None,
         child_run_config_resolver: ChildRunConfigResolver | None = None,
+        background_tasks=None,
+        background_worker=False,
         trace_sink=None,
         log_sink=None,
         performance=None,
@@ -76,6 +78,8 @@ class ModeAwareAgentLoopFactory:
         self.loop_composer = loop_composer
         self.workspace_policy = workspace_policy
         self.fallback_invocation_mode = fallback_invocation_mode
+        self.background_tasks = background_tasks
+        self.background_worker = background_worker
         self.trace_sink = trace_sink
         self.log_sink = log_sink
         self.performance = performance
@@ -116,6 +120,11 @@ class ModeAwareAgentLoopFactory:
             )
         ]
         executors: list[ToolExecutor] = [self.base_executor]
+        if self.background_worker:
+            from sagents.v2.tool.plugins.delegation import background_progress_provider
+            progress = background_progress_provider()
+            catalogs.append(progress)
+            executors.append(progress)
         if descriptor.allow_delegation and descriptor.mode in {
             AgentMode.FIBRE,
             AgentMode.TEAM,
@@ -135,7 +144,7 @@ class ModeAwareAgentLoopFactory:
                     workspace_policy=self.workspace_policy,
                 )
                 self._coordinators[key] = coordinator
-            suite = MultiAgentToolPlugin(coordinator=coordinator, runtime=self.runtime)
+            suite = MultiAgentToolPlugin(coordinator=coordinator, runtime=self.runtime, background_tasks=self.background_tasks)
             catalogs.append(suite.catalog)
             executors.append(suite.executor)
         catalog = CompositeToolCatalog(tuple(catalogs), runtime_grants=getattr(self.base_catalog, "runtime_grants", ()))
@@ -171,6 +180,7 @@ class ModeAwareAgentLoopFactory:
                     descriptor.mode,
                     allow_delegation=descriptor.allow_delegation,
                     session_store=self.runtime.session_store,
+                    background_delegation=self.background_tasks is not None,
                 ),),
             ),
             delegated_run_controller=self.child_executor,
@@ -209,7 +219,7 @@ class ModeAwareAgentLoopFactory:
                     workspace_policy=self.workspace_policy,
                 )
                 self._coordinators[key] = coordinator
-            suite = MultiAgentToolPlugin(coordinator=coordinator, runtime=self.runtime)
+            suite = MultiAgentToolPlugin(coordinator=coordinator, runtime=self.runtime, background_tasks=self.background_tasks)
             catalogs.append(suite.catalog)
             executors.append(suite.executor)
         catalog = CompositeToolCatalog(tuple(catalogs), runtime_grants=getattr(self.base_catalog, "runtime_grants", ()))

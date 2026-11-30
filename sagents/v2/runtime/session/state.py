@@ -32,6 +32,7 @@ from sagents.v2.contracts.checkpoint import (
     SuspensionStatus,
 )
 from sagents.v2.contracts.commands import (
+    BACKGROUND_NEXT_TURN,
     ReplyInteraction,
     ResumeRun,
     StartRun,
@@ -267,6 +268,7 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
         self._runs: dict[str, _RunRow] = {}
         self._run_events: dict[str, list[RuntimeEvent]] = {}
         self._session_events: dict[str, list[RuntimeEvent]] = {}
+        self._settled_background_deliveries: set[str] = set()
         self._preview_epoch = new_id("preview")
         self._preview_sequences: dict[str, int] = {}
         self._stream_previews: dict[str, list[RuntimeEvent]] = {}
@@ -1272,8 +1274,9 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                 else command.session_id
             )
             lock_session_ids = [planned_session_id]
-            if command.session_id is None and command.parent_run_id is not None:
-                parent_run = await self.get_run(command.parent_run_id)
+            origin = command.parent_run_id or command.background_of_run_id
+            if command.session_id is None and origin is not None:
+                parent_run = await self.get_run(origin)
                 lock_session_ids.append(parent_run.session_id)
             if (
                 command.session_concurrency_mode == SessionConcurrencyMode.FORK
@@ -1343,10 +1346,11 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
             fork_base_events: tuple[RuntimeEvent, ...] = ()
             # A parent link establishes ownership/trace topology, not context.
             # New ordinary children start with only their explicit input Items.
-            if command.session_id is None and command.parent_run_id is not None:
-                parent_run = self._runs.get(command.parent_run_id)
+            origin = command.parent_run_id or command.background_of_run_id
+            if command.session_id is None and origin is not None:
+                parent_run = self._runs.get(origin)
                 if parent_run is None:
-                    raise self._not_found("run.not_found", command.parent_run_id)
+                    raise self._not_found("run.not_found", origin)
                 parent_session_id = parent_run.session_id
                 self._authorize_session_actor_locked(parent_session_id, context)
             if command.session_concurrency_mode == SessionConcurrencyMode.FORK:
@@ -1906,6 +1910,15 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                     "run.invalid_transition",
                     f"cannot transition {row.state.value} to {new_state.value}; expected {expected}",
                 )
+            if (new_state == RunState.COMPLETED
+                and row.start_command is not None
+                and row.start_command.background_of_run_id is not None
+                and any(
+                    entry.expected_turn_id == BACKGROUND_NEXT_TURN
+                    and entry.status == SteerInboxStatus.PENDING
+                    for entry in self._steer_inbox.get(run_id, ())
+                )):
+                raise self._conflict("background.instructions_pending", "Apply queued task instructions before completing")
 
             session = self._sessions[row.session_id]
             if suspension is not None and suspension.run_id != run_id:
@@ -2735,6 +2748,18 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                 for row in rows if row.request_context is not None
             )
 
+    async def list_background_delivery_sessions(self):
+        async with self._lock:
+            return tuple(sorted({
+                row.session_id for row in self._runs.values()
+                if row.start_command is not None
+                and row.start_command.background_of_run_id is not None
+                and row.session_id not in self._settled_background_deliveries
+            }))
+
+    async def mark_background_delivery_settled(self, session_id):
+        self._settled_background_deliveries.add(session_id)
+
     async def list_descendant_sessions(
         self, session_id: str
     ) -> tuple[SessionSnapshot, ...]:
@@ -2929,13 +2954,20 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                 raise self._not_found("run.not_found", command.run_id)
             self._authorize_session_actor_locked(row.session_id, context)
             self._validate_external_input_roles(command.input, context)
-            if row.state != RunState.RUNNING:
+            background_input = (
+                command.expected_turn_id == BACKGROUND_NEXT_TURN
+                and row.start_command is not None
+                and row.start_command.background_of_run_id is not None
+            )
+            if row.state != RunState.RUNNING and (
+                not background_input or row.state in TERMINAL_RUN_STATES
+            ):
                 raise self._conflict(
                     "run.invalid_transition",
                     f"steer requires running run, current {row.state.value}",
                 )
             active_turn = self._active_turn_locked(command.run_id)
-            if active_turn != command.expected_turn_id:
+            if not background_input and active_turn != command.expected_turn_id:
                 raise self._conflict(
                     "steer.turn_conflict",
                     f"active turn is {active_turn!r}, not {command.expected_turn_id!r}",
@@ -3009,7 +3041,7 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                     return SteerClaimResult(run=self._run_snapshot(row), entries=(), events=())
                 expected_revision = row.revision
             if not any(
-                entry.status == SteerInboxStatus.PENDING and entry.expected_turn_id == turn_id
+                entry.status == SteerInboxStatus.PENDING and entry.expected_turn_id in {turn_id, BACKGROUND_NEXT_TURN}
                 for entry in self._steer_inbox.get(run_id, ())
             ):
                 return SteerClaimResult(run=self._run_snapshot(row), entries=(), events=())
@@ -3023,7 +3055,7 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                 entry
                 for entry in self._steer_inbox.get(run_id, ())
                 if entry.status == SteerInboxStatus.PENDING
-                and entry.expected_turn_id == turn_id
+                and entry.expected_turn_id in {turn_id, BACKGROUND_NEXT_TURN}
             )
             if not pending:
                 return SteerClaimResult(
@@ -3039,7 +3071,7 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
             now = self._clock()
             applied = tuple(
                 entry.model_copy(
-                    update={"status": SteerInboxStatus.APPLIED, "applied_at": now}
+                    update={"status": SteerInboxStatus.APPLIED, "applied_at": now, "expected_turn_id": turn_id}
                 )
                 for entry in pending
             )
@@ -3151,7 +3183,7 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                 reason = f"run_{new_state.value}"
             elif entry.expected_turn_id in ended_turns:
                 reason = "turn_ended"
-            elif started_turns and started_turns != {entry.expected_turn_id}:
+            elif entry.expected_turn_id != BACKGROUND_NEXT_TURN and started_turns and started_turns != {entry.expected_turn_id}:
                 reason = "turn_replaced"
             else:
                 continue

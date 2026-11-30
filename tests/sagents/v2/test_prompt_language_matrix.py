@@ -236,6 +236,29 @@ def test_builtin_catalog_has_exactly_two_complete_locales():
     assert _TEXT["en"].keys() == _TEXT["zh"].keys()
 
 
+@pytest.mark.parametrize("language,expected", [("en", "en"), ("zh-CN", "zh")])
+async def test_background_fibre_uses_role_specific_prompts(language, expected):
+    from sagents.v2.agent.multi_agent.registry import AgentRegistry
+
+    cmd = command(language)
+    roster = AgentRosterContextProvider(AgentRegistry(), AgentMode.FIBRE, background_delegation=True)
+    main_prompt = (await roster.segments(cmd))[0].content
+    assert _TEXT[expected]["fibre_background"] in main_prompt
+    assert "sys_update_background_task" in main_prompt
+    assert "sys_delegate_task" not in main_prompt
+    team = AgentRosterContextProvider(AgentRegistry(), AgentMode.TEAM, background_delegation=True)
+    assert "sys_submit_background_tasks" not in (await team.segments(cmd))[0].content
+
+    worker = AgentRosterContextProvider(AgentRegistry(), AgentMode.SIMPLE, allow_delegation=False)
+    worker_cmd = cmd.model_copy(update={"background_of_run_id": "origin-run"})
+    worker_segments = await worker.segments(worker_cmd)
+    assert {segment.segment_id for segment in worker_segments} == {"background_worker", "agent_delegation_boundary"}
+    assert _TEXT[expected]["fibre_background_worker"] in worker_segments[0].content
+
+    delivery_cmd = cmd.model_copy(update={"background_delivery_of": "worker-run"})
+    assert not await worker.segments(delivery_cmd)
+
+
 @pytest.mark.parametrize(
     "language,expected", [(None, "en"), ("zh-CN", "zh"), ("pt-BR", "en")]
 )

@@ -22,8 +22,9 @@ class DurableSessionLoading(DurableAggregateCache):
     @cached_session_operation
     async def create_run(self, command, context):
         await self._ensure_ready()
-        if command.parent_run_id:
-            await self._ensure_resource_loaded("runs", "run_id", command.parent_run_id, require_events=False)
+        origin = command.parent_run_id or command.background_of_run_id
+        if origin:
+            await self._ensure_resource_loaded("runs", "run_id", origin, require_events=False)
         if command.session_id is not None:
             await self._ensure_session_loaded(command.session_id, missing_ok=True)
             if (

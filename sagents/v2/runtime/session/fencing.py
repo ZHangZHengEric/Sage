@@ -105,9 +105,10 @@ class LeaseFencedSessionStore:
         )
 
     async def create_run(self, command, context):
-        if command.parent_run_id is not None:
+        origin = command.parent_run_id or command.background_of_run_id
+        if origin is not None:
             return await self._execute_fenced(
-                command.parent_run_id,
+                origin,
                 lambda: self.session_store.create_run(command, context),
             )
         return await self.session_store.create_run(command, context)

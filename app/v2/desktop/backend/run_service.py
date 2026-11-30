@@ -551,6 +551,8 @@ class DesktopRunServiceMixin(DesktopRunCompositionMixin):
         decision: str,
         payload: dict[str, Any],
         user_id: str,
+        *,
+        expected=None,
     ):
         self = cast("DesktopV2Service", self)
         await self.start()
@@ -566,6 +568,16 @@ class DesktopRunServiceMixin(DesktopRunCompositionMixin):
         interaction = await self.session_access.get_interaction(interaction_id, context)
         if interaction.run_id != run_id or suspension.interaction_id != interaction_id:
             raise ValueError("interaction does not belong to the active Run suspension")
+        if expected is not None and expected != {
+            "interaction_id": interaction_id,
+            "revision": run.revision,
+            "suspension_revision": suspension.expected_revision,
+            "interaction_revision": interaction.expected_revision,
+        }:
+            raise SageV2Error(RuntimeErrorInfo(
+                code="background.interaction_changed", category=ErrorCategory.CONFLICT,
+                message="Task interaction changed. Refresh before replying.",
+            ))
         await self.application.agent_for_run(run_id, context)
         receipt = await self.runtime.reply_interaction(
             ReplyInteraction(
@@ -769,11 +781,11 @@ class DesktopRunServiceMixin(DesktopRunCompositionMixin):
                     if "sage-openui" not in definition.skills:
                         raise ValueError("Interactive presentation requires the enabled sage-openui Skill")
                     definition = definition.model_copy(update={"preload_skills": ("sage-openui",)})
-                definition = definition.model_copy(update={"mode": mode, "subagents": members})
-                if source_id != agent.agent_id:
-                    definitions[source_id] = definition
-                else:
-                    definitions[source_id] = definition.model_copy(update={"mode": mode, "subagents": members})
+                definitions[source_id] = definition.model_copy(update={
+                    "mode": mode,
+                    "subagents": members,
+                    "background_delegation": mode == "fibre" and bool(source.config.get("backgroundDelegation")),
+                })
                 pending.extend(members)
                 catalog = self._model_catalog(source, provider)
                 routes.update(catalog.models)

@@ -618,6 +618,12 @@ class ApplicationAssembler:
             max_per_tenant=runtime_config.delegation.max_per_tenant,
         )
         runtime_composition_hash: str | None = None
+        from sagents.v2.agent.multi_agent.background import BACKGROUND_TOOLS, PROGRESS_TOOL, BackgroundTasks
+
+        async def enqueue_background(handle, context):
+            await dispatcher.submit(agent, handle, context, background=True)
+
+        background_tasks = BackgroundTasks(control_runtime, enqueue=enqueue_background)
 
         def register_dynamic_configuration(descriptor):
             if descriptor.agent_id in self._agent_configurations:
@@ -628,6 +634,7 @@ class ApplicationAssembler:
                 "scope_agent_id": f"{resolved.package_id}:{descriptor.agent_id}",
                 "execution_agent_id": descriptor.agent_id,
                 "definition": {**root["definition"],
+                               "source_agent_id": root["definition"].get("source_agent_id") or selected_agent,
                                "name": descriptor.name,
                                "instructions": descriptor.instructions,
                                "tools": list(descriptor.tools),
@@ -703,7 +710,7 @@ class ApplicationAssembler:
                 )
                 active_self_configuration = None
                 selection = _selection(runtime_config, "agent.self-configuration")
-                if selection is not None:
+                if selection is not None and active_command.background_delivery_of is None:
                     active_self_configuration = await open_active_capability(
                         capability="agent.self-configuration", default_plugin=selection.plugin,
                         agent_id=entry_descriptor.agent_id,
@@ -752,7 +759,13 @@ class ApplicationAssembler:
                     active_skills = (skill_catalog, skill_catalog, skill_workspace)
                 active_continuation = active_components.continuation_policy
                 selection = _selection(runtime_config, "agent.output-checker")
-                if selection is not None:
+                if active_command.background_delivery_of is not None:
+                    from sagents.v2.agent.policy.plugins.continuation import CompositeContinuationPolicy
+
+                    # A delivery reports an already settled outcome. Historical
+                    # chat messages cannot make its final text "no progress".
+                    active_continuation = CompositeContinuationPolicy()
+                elif selection is not None:
                     from sagents.v2.agent.policy.output_self_check import OutputSelfCheckPolicy
                     checker = await open_active_capability(
                         capability="agent.output-checker", default_plugin=selection.plugin,
@@ -819,9 +832,15 @@ class ApplicationAssembler:
                         )
                     runtime_tools = ()
                     if descriptor.allow_delegation and descriptor.mode == AgentMode.FIBRE:
-                        runtime_tools = ("sys_spawn_agent", "sys_delegate_task")
+                        runtime_tools = ("sys_spawn_agent",)
+                        if selected_definition.background_delegation and descriptor.agent_id == selected_agent:
+                            runtime_tools += BACKGROUND_TOOLS
+                        else:
+                            runtime_tools += ("sys_delegate_task",)
                     elif descriptor.allow_delegation and descriptor.mode == AgentMode.TEAM:
                         runtime_tools = ("sys_team_delegate_task",)
+                    if active_command.background_of_run_id is not None:
+                        runtime_tools += (PROGRESS_TOOL,)
                     effective_resolved = resolved
                     definition_id = descriptor.agent_id
                     if definition_id not in resolved.agents:
@@ -856,6 +875,13 @@ class ApplicationAssembler:
                             }
                         )
                         run_models.setdefault(definition_id, run_models[selected_agent])
+                    if active_command.background_delivery_of is not None:
+                        delivery_definition = effective_resolved.agents[definition_id].model_copy(update={
+                            "tools": (), "skills": (), "preload_skills": (), "default_visible_skills": (),
+                        })
+                        effective_resolved = effective_resolved.model_copy(update={
+                            "agents": {**effective_resolved.agents, definition_id: delivery_definition},
+                        })
                     definition = effective_resolved.agents[definition_id]
                     member_components = active_components
                     skill_loader = None
@@ -973,9 +999,7 @@ class ApplicationAssembler:
                         goal_state_service=goal_state_service,
                         tool_selection_policy=active_tool_selection,
                         additional_runtime_tools=runtime_tools,
-                        granted_catalogs=(*configured_catalog_grants, *(
-                            pair[0] for pair in ()
-                        )),
+                        granted_catalogs=() if active_command.background_delivery_of is not None else configured_catalog_grants,
                         skill_loader=skill_loader,
                         self_configuration=self_configuration,
                         additional_context_providers=(
@@ -987,6 +1011,8 @@ class ApplicationAssembler:
                                 descriptor.mode,
                                 allow_delegation=descriptor.allow_delegation,
                                 session_store=driver_runtime.session_store,
+                                background_delegation=selected_definition.background_delegation
+                                and descriptor.agent_id == selected_agent,
                             ),
                         ),
                         trace_sink=services["observability.provider"].traces,
@@ -1093,6 +1119,10 @@ class ApplicationAssembler:
                     ),
                     loop_composer=compose,
                     child_loop_factory=child_factory,
+                    background_tasks=background_tasks if (
+                        selected_definition.background_delegation and entry_descriptor.agent_id == selected_agent
+                    ) else None,
+                    background_worker=active_command.background_of_run_id is not None,
                     child_run_config_resolver=lambda descriptor, parent_command: (
                         CompositionResolver().resolve_child_run_config(
                             resolved,
@@ -1147,6 +1177,14 @@ class ApplicationAssembler:
         descriptors_by_id = {value.agent_id: value for value in (root_descriptor, *member_descriptors)}
 
         async def run_descriptor(command):
+            if command.background_of_run_id is not None:
+                worker = AgentDescriptor.model_validate(command.config.metadata["background_worker"])
+                if worker.agent_id != command.agent_id:
+                    raise ValueError("admitted background worker identity does not match its Run")
+                register_dynamic_configuration(worker)
+                return worker
+            if command.background_delivery_of is not None:
+                return root_descriptor.model_copy(update={"allow_delegation": False})
             if command.agent_id in descriptors_by_id:
                 return descriptors_by_id[command.agent_id]
             if command.parent_run_id is None:

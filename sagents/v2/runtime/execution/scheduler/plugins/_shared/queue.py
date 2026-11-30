@@ -522,6 +522,7 @@ class SchedulerQueue:
                 ceiling = min(ceiling, policy.max_active_per_tenant)
             policy = SchedulerClaimPolicy(max_active_per_tenant=ceiling)
         now_timestamp = self._clock().timestamp()
+        background_available = self._background_availability(policy)
         active_by_tenant: dict[str | None, int] = {}
         for lease in (self._quota_group.leases() if self._quota_group is not None else self._leases.values()):
             tenant_id = lease.work.tenant_id
@@ -542,6 +543,9 @@ class SchedulerQueue:
                 skipped.append(entry)
                 continue
             tenant_id = self._items[work_id].tenant_id
+            if self._items[work_id].payload.get("background_delegation") and not background_available(tenant_id):
+                skipped.append(entry)
+                continue
             if (
                 policy is not None
                 and policy.max_active_per_tenant is not None
@@ -573,6 +577,7 @@ class SchedulerQueue:
                 ceiling = min(ceiling, policy.max_active_per_tenant)
             policy = SchedulerClaimPolicy(max_active_per_tenant=ceiling)
         active_by_tenant: dict[str | None, int] = {}
+        background_available = self._background_availability(policy)
         for lease in (self._quota_group.leases() if self._quota_group is not None else self._leases.values()):
             tenant_id = lease.work.tenant_id
             active_by_tenant[tenant_id] = active_by_tenant.get(tenant_id, 0) + 1
@@ -583,6 +588,8 @@ class SchedulerQueue:
             and work_id not in self._work_lease
             and work_id not in self._cancelled
             and self._items[work_id].run_id not in self._run_lease
+            and (not self._items[work_id].payload.get("background_delegation")
+                 or background_available(self._items[work_id].tenant_id))
             and (
                 policy is None
                 or policy.max_active_per_tenant is None
@@ -600,6 +607,22 @@ class SchedulerQueue:
         if not candidates:
             return None
         return max(0.0, min(candidates) - self._clock().timestamp())
+
+    def _background_availability(self, policy):
+        group = self._quota_group
+        leases = group.leases() if group is not None else self._leases.values()
+        background = [lease for lease in leases if lease.work.payload.get("background_delegation")]
+        global_limit = max(1, group.max_active - 1) if group is not None else None
+        ceiling = policy.max_active_per_tenant if policy else None
+        tenant_limit = max(1, ceiling - 1) if ceiling is not None else None
+        counts = {}
+        for lease in background:
+            tenant_id = lease.work.tenant_id
+            counts[tenant_id] = counts.get(tenant_id, 0) + 1
+        return lambda tenant_id: (
+            (global_limit is None or len(background) < global_limit)
+            and (tenant_limit is None or counts.get(tenant_id, 0) < tenant_limit)
+        )
 
     def _reap_expired_locked(self) -> int:
         now = self._clock()

@@ -35,6 +35,7 @@ class ResolvedAgent(StrictModel):
     description: str = ""
     instructions: VerbatimText
     mode: Literal["simple", "fibre", "team"] = "simple"
+    background_delegation: bool = False
     model_bindings: dict[str, str] = Field(default_factory=dict)
     delegation_model_bindings: dict[str, str] = Field(default_factory=dict)
     entrypoint: AgentEntrypoint
@@ -52,6 +53,8 @@ class ResolvedAgent(StrictModel):
     @model_serializer(mode="wrap")
     def serialize_agent(self, handler):
         data = handler(self)
+        if not self.background_delegation:
+            data.pop("background_delegation", None)
         # Keep description-less archived graphs stable for Run recovery.
         if not self.description:
             data.pop("description", None)
@@ -219,6 +222,7 @@ class CompositionResolver:
                 description=agent.description or "",
                 instructions=agent.instructions.inline or "",
                 mode=agent.mode,
+                background_delegation=agent.background_delegation,
                 model_bindings=dict(agent.models),
                 delegation_model_bindings=dict(agent.delegation_model_bindings),
                 entrypoint=agent.entrypoint,

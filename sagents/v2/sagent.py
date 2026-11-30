@@ -167,6 +167,15 @@ class SAgent:
         self._drivers[run_id] = driver
         return await self._drive(driver, run_id, context, resume=resume)
 
+    async def submit_background_delivery(self, source_run_id, command, context):
+        self._ensure_open()
+        handle = await self.runtime.start_run(self._with_memory_scope(command, context), context)
+        if handle.state == RunState.QUEUED:
+            if self._dispatcher is None:
+                self._ensure_execution(handle.run_id, context, resume=False)
+            else:
+                await self._dispatcher.submit(self, handle, context)
+
     async def start_run(self, command: StartRun, context: RequestContext) -> RunHandle:
         """Accept a Run and start its driver without creating an observer."""
 
@@ -312,8 +321,12 @@ class SAgent:
 
         assert self._dispatcher is not None
         try:
+            background = False
+            if resume:
+                command = await self.runtime.session_store.get_start_command(run.run_id)
+                background = command.background_of_run_id is not None
             return await self._dispatcher.submit(
-                self, run, context, resume=resume
+                self, run, context, resume=resume, background=background
             )
         except Exception as exc:
             current = await self.runtime.get_run(run.run_id)
