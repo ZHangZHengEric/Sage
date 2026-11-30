@@ -849,7 +849,19 @@ class StudioContextProvider:
                 message_id=self.binding["turn_id"],
             )
         )["messages"]
-        recipients = current[0].get("recipient_member_ids", []) if current else []
+        current_message = current[0] if current else {}
+        recipients = current_message.get("recipient_member_ids", [])
+        if current_message.get("kind") == "user" and not recipients:
+            recipient_line = (
+                f"Explicit @ member IDs for this message: {json.dumps(recipients)} "
+                "(empty means no explicit @; the group owner handles it by default). "
+                f"You are {self.binding['member_id']}.\n"
+            )
+        else:
+            recipient_line = (
+                f"This message is addressed to member IDs: {json.dumps(recipients)}. "
+                f"You are {self.binding['member_id']}.\n"
+            )
         return (
             ContextSegment(
                 segment_id="desktop.studio",
@@ -858,7 +870,7 @@ class StudioContextProvider:
                     f"You are member {self.binding['member_id']} in Studio {group['name']}.\n"
                     f"Members: {json.dumps(roster, ensure_ascii=False)}\n"
                     f"Group owner (primary responsible member): {group['coordinator_id']}.\n"
-                    f"Explicit @ member IDs for this message: {json.dumps(recipients)} (empty means no explicit @; the group owner handles it by default). You are {self.binding['member_id']}.\n"
+                    f"{recipient_line}"
                     "Mentioned members execute in parallel. Read the full original message, including where each @mention occurs, and handle the parts addressed to you. Other members handle their own addressed work; do not duplicate their tasks. Use shared history for context. "
                     "For an Agent-originated message, publish only when you have something to share: your final completion is internal unless you call studio_send_message. You need not reply to every mention. Public replies do not require an @ back; only explicit mentions/recipient IDs wake another Agent. "
                     "Use studio_read_messages to verify earlier discussions or decisions missing from the provided context. "
@@ -907,7 +919,9 @@ class DesktopStudioMixin(StudioDeliveryMixin):
                     )
                     for run in runs
                 ]
-                if any(catalog_agent_id(command) != member.agent_id for command in commands):
+                if any(
+                    catalog_agent_id(command) != member.agent_id for command in commands
+                ):
                     denied("Session Agent does not match Studio member")
         return await asyncio.to_thread(
             self.studio_store.sync, studio_id, user_id, request
