@@ -9,6 +9,9 @@ from .state import _PostgresSessionState
 
 
 class _RedisPostgresPersistence(RedisSessionPersistence, _PostgresSessionState):
+    # Live state is held in Redis until the SQL archive catches up.
+    suspended_candidate_page = None
+    read_authorized_run_events = None
     redis_plugin_id = "sage.session.redis-postgres"
     format_version = "sage.session.redis-postgres/v2"
     archive_backend = "postgres"

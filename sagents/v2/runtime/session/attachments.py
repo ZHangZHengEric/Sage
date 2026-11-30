@@ -131,14 +131,22 @@ class SessionAttachmentMixin:
         store = cast("SessionStoreCoordinator", self)
         source = store._sessions[source_session_id]
         target = store._sessions[target_session_id]
-        for artifact_id, reference in source.attachments.items():
-            if artifact_id.startswith(VIDEO_COPY_RECEIPT_PREFIX):
-                continue
-            payload = await store._read_attachment_bytes(source_session_id, artifact_id)
+        async for artifact_id, payload in store._iter_attachment_bytes(
+            source_session_id, ((key, ref.size_bytes) for key, ref in source.attachments.items()
+                                if not key.startswith(VIDEO_COPY_RECEIPT_PREFIX)),
+        ):
+            reference = source.attachments[artifact_id]
             store._validate_attachment(reference, payload)
             target.attachments[artifact_id] = reference.model_copy(deep=True)
             store._attachment_payloads[(target_session_id, artifact_id)] = payload
 
+    async def _iter_attachment_bytes(self, session_id, artifacts):
+        for artifact_id, _ in artifacts:
+            yield artifact_id, await self._read_attachment_bytes(session_id, artifact_id)
+
+    async def _iter_backup_attachments(self, artifacts):
+        for owner, artifact_id, _ in artifacts:
+            yield owner, artifact_id, await self._read_attachment_bytes(owner, artifact_id)
     async def _delete_hosted_video_copies_locked(self, session_ids):
         store = cast("SessionStoreCoordinator", self)
         scopes = {}
@@ -207,29 +215,33 @@ class SessionAttachmentMixin:
         ids = (session_id, *(row.session_id for row in descendants))
         async with store._session_operation(*ids):
             entries = []
+            by_owner = {}
             for owner in ids:
                 store._authorize_session_actor_locked(owner, context)
-                attachments = []
+                by_owner[owner] = []
                 state = await self._dump_session_backup_state_locked(owner)
-                for artifact_id, reference in store._sessions[owner].attachments.items():
-                    if artifact_id.startswith(VIDEO_COPY_RECEIPT_PREFIX):
-                        state["sessions"][0]["attachments"].pop(artifact_id)
-                        continue
-                    payload = await store._read_attachment_bytes(owner, artifact_id)
-                    store._validate_attachment(reference, payload)
-                    attachments.append(
-                        {
-                            "reference": reference.model_dump(mode="json"),
-                            "content_base64": base64.b64encode(payload).decode("ascii"),
-                        }
-                    )
+                for key in tuple(state["sessions"][0]["attachments"]):
+                    if key.startswith(VIDEO_COPY_RECEIPT_PREFIX):
+                        state["sessions"][0]["attachments"].pop(key)
                 entries.append(
                     {
                         "format": "sage.session-backup/v1",
                         "state": state,
-                        "attachments": attachments,
+                        "attachments": by_owner[owner],
                     }
                 )
+            artifacts = (
+                (owner, key, ref.size_bytes) for owner in ids
+                for key, ref in store._sessions[owner].attachments.items()
+                if not key.startswith(VIDEO_COPY_RECEIPT_PREFIX)
+            )
+            async for owner, artifact_id, payload in store._iter_backup_attachments(artifacts):
+                reference = store._sessions[owner].attachments[artifact_id]
+                store._validate_attachment(reference, payload)
+                by_owner[owner].append({
+                    "reference": reference.model_dump(mode="json"),
+                    "content_base64": base64.b64encode(payload).decode("ascii"),
+                })
             entries[0]["descendants"] = entries[1:]
             return entries[0]
 
@@ -305,7 +317,6 @@ class SessionAttachmentMixin:
             "_suspensions",
             "_interactions",
             "_session_commit_proposals",
-            "_start_idempotency",
         ):
             seen = set()
             for _, _, probe, _ in entries:
@@ -316,6 +327,12 @@ class SessionAttachmentMixin:
                         "Backup sessions share conflicting identities.",
                     )
                 seen.update(incoming)
+        seen_starts = set()
+        for _, _, probe, _ in entries:
+            starts = probe._start_idempotency.keys()
+            if starts & seen_starts:
+                raise store._attachment_error("session.backup_invalid", "Backup sessions share start identities.")
+            seen_starts.update(starts)
         root = entries[0][0]
         ids = [entry[0] for entry in entries]
         if len(set(ids)) != len(ids):
@@ -342,7 +359,16 @@ class SessionAttachmentMixin:
                 for entry in remaining
                 if entry[0] not in {row[0] for row in ready}
             ]
+        await store._load_backup_destinations(ordered)
+        # Validate all entries before writing any. Each session commits atomically;
+        # exact already-restored sessions make interruption/retry resumable.
+        await store._validate_backup_destinations(ordered)
+        await store._restore_backup_entries(ordered)
+        return await store.get_session(root)
+
+    async def _load_backup_destinations(self, ordered):
         # Cold durable stores must load existing identities before conflict checks.
+        store = cast("SessionStoreCoordinator", self)
         for sid, _, probe, _ in ordered:
             try:
                 await store.get_session(sid)
@@ -351,20 +377,23 @@ class SessionAttachmentMixin:
                     raise
             for run_id in probe._runs:
                 try:
-                    await store.get_run(run_id)
+                    run = await store.get_run(run_id)
+                    await store.get_session(run.session_id)
                 except SageV2Error as exc:
                     if exc.info.code not in {"run.not_found", "run_id.not_found"}:
                         raise
-        # Validate all entries before writing any. Each session commits atomically;
-        # exact already-restored sessions make interruption/retry resumable.
+
+    async def _validate_backup_destinations(self, ordered):
+        store = cast("SessionStoreCoordinator", self)
         for sid, state, probe, payloads in ordered:
             async with store._session_read(sid):
                 await store._check_backup_destination(sid, state, probe, payloads)
-        for entry in ordered:
-            await store._restore_backup_entry(*entry)
-        return await store.get_session(root)
 
-    async def _check_backup_destination(self, session_id, state, probe, payloads):
+    async def _restore_backup_entries(self, ordered):
+        for entry in ordered:
+            await self._restore_backup_entry(*entry)
+
+    async def _check_backup_identity(self, session_id, state, probe):
         store = cast("SessionStoreCoordinator", self)
         if session_id in store._sessions:
             if await self._dump_session_backup_state_locked(session_id) != state:
@@ -372,15 +401,6 @@ class SessionAttachmentMixin:
                     "session.backup_conflict",
                     "Destination session differs from the backup.",
                 )
-            for artifact_id, payload in payloads.items():
-                if (
-                    await store._read_attachment_bytes(session_id, artifact_id)
-                    != payload
-                ):
-                    raise store._attachment_error(
-                        "artifact.integrity_failed",
-                        "Restored attachment differs from backup.",
-                    )
             return True
         for incoming, existing in (
             (probe._runs, store._runs),
@@ -388,14 +408,34 @@ class SessionAttachmentMixin:
             (probe._suspensions, store._suspensions),
             (probe._interactions, store._interactions),
             (probe._session_commit_proposals, store._session_commit_proposals),
-            (probe._start_idempotency, store._start_idempotency),
         ):
             if incoming.keys() & existing.keys():
                 raise store._attachment_error(
                     "session.backup_conflict",
                     "Backup identities conflict with destination state.",
                 )
+        starts = probe._start_idempotency.keys()
+        existing_starts = store._start_idempotency.keys()
+        if starts & existing_starts:
+            raise store._attachment_error("session.backup_conflict", "Backup start identities conflict with destination state.")
         return False
+
+    def _check_backup_attachment(self, current, expected):
+        if current != expected:
+            raise self._attachment_error(
+                "artifact.integrity_failed",
+                "Restored attachment differs from backup.",
+            )
+
+    async def _check_backup_destination(self, session_id, state, probe, payloads):
+        store = cast("SessionStoreCoordinator", self)
+        if not await store._check_backup_identity(session_id, state, probe):
+            return False
+        async for artifact_id, current in store._iter_attachment_bytes(
+            session_id, ((key, len(payload)) for key, payload in payloads.items()),
+        ):
+            store._check_backup_attachment(current, payloads[artifact_id])
+        return True
 
     async def _restore_backup_entry(self, session_id, state, probe, payloads):
         store = cast("SessionStoreCoordinator", self)

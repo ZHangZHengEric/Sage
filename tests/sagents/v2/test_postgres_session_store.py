@@ -136,6 +136,58 @@ async def test_postgres_cas_rejects_stale_writes_and_preserves_committed_head(
     assert (await fresh.get_run(created.handle.run_id)).state == RunState.RUNNING
 
 
+async def test_postgres_dispatch_projection_tracks_and_repairs_session_revisions(postgres_stores, monkeypatch):
+    from sagents.v2.contracts.run_state import RunState
+    from tests.sagents.v2.test_sql_session_store_contract import command, CONTEXT
+
+    store = postgres_stores()
+    run = (await store.create_run(command(), CONTEXT)).handle
+    sessions = store._table("sessions")
+
+    async def read_projection():
+        async with store._reader_connection() as connection:
+            return await (await connection.execute(
+                f"SELECT revision, dispatch_projection_revision, has_dispatchable_run FROM {sessions} WHERE session_id=%s",
+                (run.session_id,),
+            )).fetchone()
+
+    revision, projected, dispatchable = await read_projection()
+    assert (projected, dispatchable) == (revision, True)
+
+    async def fail_after_head_write(*args):
+        raise RuntimeError("forced session write failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store._coordinator, "_insert_attachments", fail_after_head_write)
+        with pytest.raises(RuntimeError, match="forced session write failure"):
+            await store.commit_run(
+                run_id=run.run_id, expected_revision=run.run_revision, expected_states={RunState.QUEUED},
+                new_state=RunState.CANCELLED, drafts=(), context=CONTEXT, idempotency_key="rollback",
+            )
+    assert await read_projection() == (revision, revision, True)
+
+    # A stale negative projection must not hide a queued Run at startup.
+    async with store._writer_connection() as connection:
+        await connection.execute(
+            f"UPDATE {sessions} SET dispatch_projection_revision=NULL, has_dispatchable_run=false WHERE session_id=%s",
+            (run.session_id,),
+        )
+        await connection.commit()
+    fresh = postgres_stores()
+    assert [intent.run.run_id for intent in await fresh.list_dispatchable_runs()] == [run.run_id]
+    assert await read_projection() == (revision, revision, True)
+
+    await store.commit_run(
+        run_id=run.run_id, expected_revision=run.run_revision, expected_states={RunState.QUEUED},
+        new_state=RunState.CANCELLED, drafts=(), context=CONTEXT, idempotency_key="cancel",
+    )
+    revision, projected, dispatchable = await read_projection()
+    assert (projected, dispatchable) == (revision, False)
+    fresh = postgres_stores()
+    monkeypatch.setattr(fresh._coordinator, "_repair_dispatch_projection", fail_after_head_write)
+    assert await fresh.list_dispatchable_runs() == ()
+
+
 async def test_postgres_snapshot_compaction_and_binary_attachments_survive_restart(
     postgres_stores,
 ):
@@ -232,16 +284,28 @@ async def test_postgres_read_views_metadata_history_and_workspace_probes_are_col
     rest = await cold.authorized_run_metadata_page(
         ids, CONTEXT, after=(last.session_id, last.created_at.isoformat(), last.run_id)
     )
-    assert rest
     rows, owners = await cold._run_metadata_batch(ids)
     assert len(rows) == 7 and set(owners) == set(ids)
+    assert page + rest == tuple(sorted(rows, key=lambda row: (
+        ids.index(row.session_id), row.created_at, row.run_id,
+    )))
     heads = await cold.managed_session_heads(parent.run_id)
     assert len(heads) == 3
     assert set(await cold.list_workspace_descendant_ids([parent.session_id])) == set(
         ids[1:]
     )
+    access = AuthorizedSessionAccess(cold)
+    descendants = await access.read_descendant_heads(parent.session_id, CONTEXT)
+    assert {session.session_id for session, _, _ in descendants} == set(ids[1:])
+    assert all(session.session_id == run.session_id and command.agent_id
+               for session, run, command in descendants)
     assert await cold.has_nonterminal_session_trees([parent.session_id])
     assert not await cold.filter_suspended_session_ids(ids)
+    through, candidates = await cold.suspended_candidate_page()
+    assert through == max(ids) and candidates == []
+    journal = await cold.read_authorized_run_events([(parent.session_id, parent.run_id)], CONTEXT)
+    assert journal[parent.session_id, parent.run_id][0].type == "run.accepted"
+    assert not await cold.read_authorized_run_events([(first.session_id, parent.run_id)], CONTEXT)
     history = await cold.read_authorized_session_page(
         parent.session_id, CONTEXT, after_sequence=None, limit=1
     )
@@ -253,6 +317,10 @@ async def test_postgres_read_views_metadata_history_and_workspace_probes_are_col
         update={"actor": CONTEXT.actor.model_copy(update={"tenant_id": "other"})}
     )
     assert not await cold.authorized_run_metadata_page(ids, intruder)
+    with pytest.raises(SageV2Error):
+        await access.read_descendant_heads(parent.session_id, intruder)
+    with pytest.raises(SageV2Error):
+        await cold.read_authorized_run_events([(parent.session_id, parent.run_id)], intruder)
     with pytest.raises(SageV2Error):
         await cold.read_authorized_session_page(
             parent.session_id, intruder, after_sequence=0, limit=1
@@ -348,11 +416,17 @@ async def test_postgres_approval_checkpoint_resumes_after_restart(
     )
     suspended = await loop_for(runtime, model, executor).execute(handle.run_id, CONTEXT)
     assert suspended.state == RunState.SUSPENDED and not executor.calls
+    candidates = getattr(store, "suspended_candidate_page", None)
+    if callable(candidates):
+        through, ids = await candidates()
+        assert handle.session_id in ids
+        assert handle.session_id not in (await candidates(after=handle.session_id, through=through))[1]
     await store.close()
     reopened = business_store_factory()
     if "redis-" in reopened.plugin_id:
         # Force the restored approval/checkpoint through the durable SQL archive
         # rather than retaining this Session's Redis cache across the restart.
+        await reopened.start(None, None)
         await reopened._redis.delete(reopened._session_key(handle.session_id))
     runtime = HarnessRuntime(reopened)
     run = await runtime.get_run(handle.run_id)
@@ -478,3 +552,78 @@ async def test_postgres_workspace_cleanup_fails_closed_when_run_state_is_missing
     with pytest.raises(SageV2Error) as caught:
         await store.has_nonterminal_session_trees([sid])
     assert caught.value.info.code == "session_store.workspace_state_missing"
+
+
+async def test_postgres_run_queries_apply_same_revision_changes_in_replay_order(postgres_stores):
+    from tests.sagents.v2.test_sql_session_store_contract import command, CONTEXT
+    from sagents.v2.contracts.errors import SageV2Error
+    from sagents.v2.contracts.run_state import RunState
+
+    store = postgres_stores()
+    handle = (await store.create_run(command(), CONTEXT)).handle
+    sid, rid = handle.session_id, handle.run_id
+    async with store._writer_connection() as connection:
+        await connection.execute(
+            f"""INSERT INTO {store._table('session_mutations')} (session_id, revision, mutation)
+                SELECT session_id, revision + 1, jsonb_build_object(
+                    'upserts', jsonb_build_object('runs', compact_state->'runs'),
+                    'patches', jsonb_build_object('runs', jsonb_build_array(
+                        jsonb_build_object('run_id', %s::text, 'state', 'suspended')
+                    ))
+                )
+                FROM {store._table('sessions')} WHERE session_id = %s""",
+            (rid, sid),
+        )
+        await connection.commit()
+    row, = await store.authorized_run_metadata_page([sid], CONTEXT, states=(RunState.SUSPENDED,))
+    assert row.run_id == rid
+    assert await store.filter_suspended_session_ids([sid]) == {sid}
+
+    async with store._writer_connection() as connection:
+        await connection.execute(
+            f"""UPDATE {store._table('session_mutations')} SET mutation = mutation ||
+                jsonb_build_object('deletes', jsonb_build_object('runs',
+                    jsonb_build_array(jsonb_build_array(%s::text))))
+                WHERE session_id = %s""",
+            (rid, sid),
+        )
+        await connection.commit()
+    assert not await store.authorized_run_metadata_page([sid], CONTEXT)
+    with pytest.raises(SageV2Error) as caught:
+        await store.has_nonterminal_sessions([sid])
+    assert caught.value.info.code == "session_store.workspace_state_missing"
+
+
+
+async def test_dispatch_candidates_recover_cold_runs_without_loading_completed_sessions(postgres_stores):
+    from sagents.v2.contracts.run_state import RunState
+    from tests.sagents.v2.test_sql_session_store_contract import command, CONTEXT
+
+    store = postgres_stores()
+    queued = await store.create_run(command().model_copy(update={"idempotency_key": "queued"}), CONTEXT)
+    cancelled = await store.create_run(command().model_copy(update={"idempotency_key": "cancelled"}), CONTEXT)
+    bad_snapshot = await store.create_run(command().model_copy(update={"idempotency_key": "bad-snapshot"}), CONTEXT)
+    bad_events = await store.create_run(command().model_copy(update={"idempotency_key": "bad-events"}), CONTEXT)
+    await store.commit_run(
+        run_id=cancelled.handle.run_id, expected_revision=cancelled.handle.run_revision,
+        expected_states={RunState.QUEUED}, new_state=RunState.CANCELLED, drafts=(),
+        context=CONTEXT, idempotency_key="cancel",
+    )
+    async with store._writer_connection() as connection:
+        await connection.execute(
+            f"UPDATE {store._table('sessions')} SET compact_state=%s::jsonb WHERE session_id=%s",
+            ('{"sessions":[{"revision":"invalid"}],"runs":{}}', bad_snapshot.handle.session_id),
+        )
+        await connection.execute(
+            f"UPDATE {store._table('run_events')} SET event='{{}}'::jsonb WHERE run_id=%s",
+            (bad_events.handle.run_id,),
+        )
+        await connection.commit()
+    await store.close()
+
+    cold = postgres_stores()
+    await cold.start(None, {})
+    for _ in range(2):
+        restored = await cold.list_dispatchable_runs()
+        assert [intent.run.run_id for intent in restored] == [queued.handle.run_id]
+    assert cancelled.handle.session_id not in cold._loaded_session_ids

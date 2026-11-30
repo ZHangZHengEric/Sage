@@ -2710,10 +2710,14 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                 row.state not in TERMINAL_RUN_STATES for row in self._runs.values()
             )
 
-    @staticmethod
-    def _is_dispatchable_run(row: _RunRow) -> bool:
+    _dispatchable_run_states = frozenset(
+        {RunState.QUEUED, RunState.RUNNING, RunState.SUSPEND_REQUESTED, RunState.RESUMING}
+    )
+
+    @classmethod
+    def _is_dispatchable_run(cls, row: _RunRow) -> bool:
         return (
-            row.state in {RunState.QUEUED, RunState.RUNNING, RunState.SUSPEND_REQUESTED, RunState.RESUMING}
+            row.state in cls._dispatchable_run_states
             and row.request_context is not None
             and row.start_command is not None
             and row.start_command.parent_run_id is None

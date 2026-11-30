@@ -154,6 +154,32 @@ class AuthorizedSessionAccess:
         await self._authorize(session_id, context)
         return await self._session_store.list_session_runs(session_id)
 
+    async def read_descendant_heads(self, session_id: str, context: RequestContext):
+        from sagents.v2.runtime.session.state import SessionStoreCoordinator
+        from sagents.v2.runtime.session.read_views import MAX_SESSION_VIEW_IDS, _missing_reference
+
+        store = self._session_store
+        reader = getattr(store, "list_workspace_descendant_ids", None)
+        if callable(reader):
+            root = (await store.read_session_views((session_id,), run_ids=())).get(session_id)
+            if root is None:
+                raise _missing_reference("session.not_found", session_id)
+            SessionStoreCoordinator._authorize_session_owner(root.owner, context)
+            ids = await reader((session_id,))
+        else:
+            ids = [row.session_id for row in await self.list_descendant_sessions(session_id, context)]
+        nodes = []
+        for start in range(0, len(ids), MAX_SESSION_VIEW_IDS):
+            views = await store.read_session_views(ids[start : start + MAX_SESSION_VIEW_IDS], latest_only=True)
+            for view in views.values():
+                SessionStoreCoordinator._authorize_session_owner(view.owner, context)
+                if view.session is not None and view.runs:
+                    latest = view.runs[-1]
+                    if latest.command is None:
+                        raise _missing_reference("run.header_not_found", latest.run.run_id)
+                    nodes.append((view.session, latest.run, latest.command))
+        return sorted(nodes, key=lambda item: (item[0].created_at, item[0].session_id))
+
     async def read_session_views(self, session_contexts, *, skip_inaccessible=False, **options):
         """Read bounded list projections and check every durable owner in memory."""
         from sagents.v2.contracts.errors import ErrorCategory, SageV2Error
@@ -169,6 +195,16 @@ class AuthorizedSessionAccess:
                 raise
             result[sid] = view.runs
         return result
+
+    async def read_run_events_batch(self, pairs, context):
+        reader = getattr(self._session_store, "read_authorized_run_events", None)
+        if callable(reader):
+            return await reader(pairs, context)
+        views = await self.read_session_views(
+            {sid: context for sid, _ in pairs}, run_ids=[rid for _, rid in pairs],
+            include_events=True,
+        )
+        return {(sid, view.run.run_id): view.events for sid, runs in views.items() for view in runs}
 
     async def run_metadata_page(self, session_ids, context, **options):
         return await self._session_store.authorized_run_metadata_page(session_ids, context, **options)

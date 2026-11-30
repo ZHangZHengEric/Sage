@@ -10,6 +10,11 @@ from sagents.v2.runtime.session.read_views import (
 )
 
 
+SUSPENDED_SNAPSHOT = """compact_state @> '{"runs":[{"state":"suspended"}]}'::jsonb"""
+SUSPENDED_MUTATION = """(mutation @> '{"upserts":{"runs":[{"state":"suspended"}]}}'::jsonb
+    OR mutation @> '{"patches":{"runs":[{"state":"suspended"}]}}'::jsonb)"""
+
+
 def _projection(source, path=""):
     entries = ",".join(
         f"'{name}',COALESCE({source} #> '{{{path.replace('.', ',')}{name}}}', '[]'::jsonb)"
@@ -40,12 +45,6 @@ class PostgresSessionReadQueries:
             return {}
         marks = ",".join(["%s"] * len(ids))
         async with connection.cursor() as cursor:
-            await cursor.execute(
-                f"SELECT session_id,{_projection('compact_state')},revision,last_sequence "
-                f"FROM {store._table('sessions')} WHERE session_id IN ({marks})",
-                ids,
-            )
-            bases = await cursor.fetchall()
             delta = (
                 "jsonb_build_object("
                 + ",".join(
@@ -55,11 +54,22 @@ class PostgresSessionReadQueries:
                 + ")"
             )
             await cursor.execute(
-                f"SELECT session_id,revision,{delta} FROM {store._table('session_mutations')} "
-                f"WHERE session_id IN ({marks}) ORDER BY session_id,revision",
-                ids,
+                f"""
+                SELECT session_id,{_projection('compact_state')},revision,last_sequence,true AS base
+                FROM {store._table('sessions')} WHERE session_id IN ({marks})
+                UNION ALL
+                SELECT session_id,{delta},revision,NULL,false
+                FROM {store._table('session_mutations')} WHERE session_id IN ({marks})
+                ORDER BY session_id,revision
+                """,
+                ids * 2,
             )
-            mutations = await cursor.fetchall()
+            bases, mutations = [], []
+            for sid, payload, revision, last_sequence, base in await cursor.fetchall():
+                if base:
+                    bases.append((sid, payload, revision, last_sequence))
+                else:
+                    mutations.append((sid, revision, payload))
             states = await asyncio.to_thread(
                 replay_view_rows, bases, mutations, **options
             )

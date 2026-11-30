@@ -1,6 +1,22 @@
 """Transactional PostgreSQL schema bootstrap, serialized across starters."""
 
 
+from .read_views import SUSPENDED_MUTATION, SUSPENDED_SNAPSHOT
+
+
+def dispatch_projection_statements(sessions, index):
+    return (
+        f"""ALTER TABLE {sessions}
+            ADD COLUMN IF NOT EXISTS dispatch_projection_revision BIGINT,
+            ADD COLUMN IF NOT EXISTS has_dispatchable_run BOOLEAN""",
+        f"""COMMENT ON COLUMN {sessions}.dispatch_projection_revision IS
+            '生成可派发 Run 投影的会话修订号，空值表示尚未生成'""",
+        f"""COMMENT ON COLUMN {sessions}.has_dispatchable_run IS
+            '投影修订时是否有可派发的根 Run，空值表示尚未生成'""",
+        f"CREATE INDEX IF NOT EXISTS {index} ON {sessions} (session_id) WHERE has_dispatchable_run IS TRUE",
+    )
+
+
 async def bootstrap(store, connection):
     table = store._table
     # PostgreSQL DDL is transactional. The xact lock covers inspection and DDL.
@@ -57,10 +73,23 @@ async def bootstrap(store, connection):
             ("sessions", "parent_idx", "parent_session_id"),
             ("run_events", "session_seq_idx", "session_id, session_sequence"),
             ("locations", "session_idx", "session_id"),
+            ("start_idempotency", "session_idx", "session_id"),
         ):
             index = store._table(name + "_" + suffix)
             await cursor.execute(
                 f"CREATE INDEX IF NOT EXISTS {index} ON {table(name)} ({columns})"
             )
+        for name, predicate in (
+            ("sessions", SUSPENDED_SNAPSHOT),
+            ("session_mutations", SUSPENDED_MUTATION),
+        ):
+            index = store._table(name + "_suspended_idx")
+            await cursor.execute(
+                f"CREATE INDEX IF NOT EXISTS {index} ON {table(name)} (session_id) WHERE {predicate}"
+            )
+        for statement in dispatch_projection_statements(
+            table("sessions"), table("sessions_dispatch_idx"),
+        ):
+            await cursor.execute(statement)
     await connection.commit()
     return tuple(created)

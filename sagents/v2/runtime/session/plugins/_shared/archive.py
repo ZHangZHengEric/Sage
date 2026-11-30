@@ -208,6 +208,8 @@ class SqlSessionArchive:
                     )
                     initial_revision = current
                     closed_run = False
+                    mutations_to_insert = []
+                    last_head = None
                     for revision, head, delta, encoded, events, removed, facts in prepared:
                         if revision <= current:
                             continue
@@ -223,10 +225,7 @@ class SqlSessionArchive:
                             f"INSERT INTO {self._table('run_events')} (session_id, run_id, run_sequence, session_sequence, event) VALUES (%s, %s, %s, %s, CAST(%s AS {self.json_type}))",
                             events,
                         )
-                        await cursor.execute(
-                            f"INSERT INTO {self._table('session_mutations')} (session_id, revision, mutation) VALUES (%s, %s, CAST(%s AS {self.json_type}))",
-                            (sid, revision, encoded),
-                        )
+                        mutations_to_insert.append((sid, revision, encoded))
                         locations = sorted(self._location_rows(sid, delta["upserts"]))
                         await self._insert_batches(
                             cursor, self._archive_locations_sql(), locations
@@ -255,17 +254,7 @@ class SqlSessionArchive:
                                     sid,
                                 ),
                             )
-                        await cursor.execute(
-                            f"UPDATE {self._table('sessions')} SET parent_session_id = %s, revision = %s, last_sequence = %s, updated_at = %s WHERE session_id = %s",
-                            (
-                                head.get("parent_session_id"),
-                                revision,
-                                head["last_sequence"],
-                                self._storage_datetime(head["updated_at"]),
-                                sid,
-                            ),
-                        )
-                        current = revision
+                        current, last_head = revision, head
                         closed_run = closed_run or any(
                             row.get("state") in TERMINAL_RUN_STATES
                             for collection in ("upserts", "patches")
@@ -282,6 +271,21 @@ class SqlSessionArchive:
                                     states[run["run_id"]] = run["state"]
                             for identity in delta.get("deletes", {}).get("runs", ()):
                                 states.pop(identity[0], None)
+                    if last_head is not None:
+                        for start in range(0, len(mutations_to_insert), 512):
+                            rows = mutations_to_insert[start : start + 512]
+                            values = ",".join([f"(%s,%s,CAST(%s AS {self.json_type}))"] * len(rows))
+                            await cursor.execute(
+                                f"INSERT INTO {self._table('session_mutations')} (session_id,revision,mutation) VALUES {values}",
+                                tuple(value for row in rows for value in row),
+                            )
+                        await cursor.execute(
+                            f"UPDATE {self._table('sessions')} SET parent_session_id=%s, revision=%s, last_sequence=%s, updated_at=%s WHERE session_id=%s",
+                            (
+                                last_head.get("parent_session_id"), current,
+                                last_head["last_sequence"], self._storage_datetime(last_head["updated_at"]), sid,
+                            ),
+                        )
                     if states is not None:
                         await self._write_workspace_projection(
                             cursor, sid, current, states

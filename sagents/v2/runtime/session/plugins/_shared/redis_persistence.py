@@ -1207,6 +1207,39 @@ class RedisSessionPersistence(RedisArchiveProtocol, RedisManagedSessionHeads):
             else await self._archive._read_attachment_bytes(sid, identity)
         )
 
+    async def _read_attachment_batch(self, sid, ids):
+        contents = await self._redis.hmget(self._key(f"attachments:{sid}"), ids)
+        payloads, archived = {}, []
+        for identity, content in zip(ids, contents, strict=True):
+            if content is None:
+                archived.append(identity)
+            else:
+                payloads[identity] = base64.b64decode(content)
+        if archived:
+            loaded = await self._archive._read_attachment_batch(sid, archived)
+            payloads.update((key, loaded[key]) for key in archived if key in loaded)
+        return payloads
+
+    async def _read_backup_attachment_batch(self, keys):
+        by_owner = {}
+        for sid, identity in keys:
+            by_owner.setdefault(sid, []).append(identity)
+        async with self._redis.pipeline(transaction=False) as pipe:
+            for sid, ids in by_owner.items():
+                pipe.hmget(self._key(f"attachments:{sid}"), ids)
+            batches = await pipe.execute()
+        payloads, archived = {}, []
+        for (sid, ids), contents in zip(by_owner.items(), batches, strict=True):
+            for identity, content in zip(ids, contents, strict=True):
+                key = (sid, identity)
+                if content is None:
+                    archived.append(key)
+                else:
+                    payloads[key] = base64.b64decode(content)
+        if archived:
+            payloads.update(await self._archive._read_backup_attachment_batch(archived))
+        return payloads
+
     async def get_derived_state(self, sid, namespace, key):
         await self._ensure_session_loaded(sid)
         value = await self._redis.hget(

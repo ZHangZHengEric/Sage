@@ -351,3 +351,124 @@ async def test_backup_restore_cannot_overwrite_a_reused_start_key(
         await reopened.restore_session_backup(backup, context=CONTEXT)
     duplicate = await create(reopened, "reused-key")
     assert duplicate.duplicate and duplicate.handle.run_id == second.handle.run_id
+
+
+async def test_cold_backup_restore_detects_run_owned_by_another_session(business_store_factory):
+    import json
+
+    from sagents.v2.contracts.errors import SageV2Error
+    from tests.sagents.v2.test_session_attachments_matrix import CONTEXT, cancel, create
+
+    source = business_store_factory()
+    original = await create(source, "original-run")
+    other = await create(source, "other-run")
+    await cancel(source, original)
+    await cancel(source, other)
+    backup = await source.export_session_backup(original.handle.session_id, context=CONTEXT)
+    backup["state"] = json.loads(
+        json.dumps(backup["state"]).replace(original.handle.run_id, other.handle.run_id)
+    )
+    await source.delete_session(original.handle.session_id)
+    await source.close()
+
+    cold = business_store_factory()
+    with pytest.raises(SageV2Error) as caught:
+        await cold.restore_session_backup(backup, context=CONTEXT)
+    assert caught.value.info.code == "session.backup_conflict"
+    assert (await cold.get_run(other.handle.run_id)).session_id == other.handle.session_id
+    with pytest.raises(SageV2Error) as absent:
+        await cold.get_session(original.handle.session_id)
+    assert absent.value.info.code == "session.not_found"
+
+
+@pytest.mark.parametrize("corrupt_during_recheck", [False, True], ids=["preflight", "locked-recheck"])
+@pytest.mark.parametrize("later_conflict", [False, True], ids=["attachment-only", "backup-order"])
+async def test_backup_validates_attachment_integrity_before_writes_and_under_lock(
+    business_store_factory, monkeypatch, corrupt_during_recheck, later_conflict,
+):
+    from sagents.v2.contracts.errors import SageV2Error
+    from sagents.v2.contracts.run_state import SessionConcurrencyMode
+    from tests.sagents.v2.test_session_attachments_matrix import CONTEXT, cancel, content, create
+
+    source = business_store_factory()
+    parent = await create(source, "integrity-parent")
+    sid = parent.handle.session_id
+    await source.put_attachment(
+        sid, artifact_id="file", media_type="application/octet-stream", content=content(), context=CONTEXT,
+    )
+    await cancel(source, parent)
+    child = await create(source, "integrity-child", session_id=sid, mode=SessionConcurrencyMode.FORK)
+    await cancel(source, child)
+    backup = await source.export_session_backup(sid, context=CONTEXT)
+    await source.close()
+
+    cold = business_store_factory()
+    child_id = child.handle.session_id
+    original_preflight = cold._validate_backup_destinations
+    original_restore = cold._restore_backup_entry
+    attempted = []
+
+    async def restore(*entry):
+        attempted.append(entry[0])
+        return await original_restore(*entry)
+
+    def corrupt():
+        if later_conflict:
+            cold._attachment_payloads[sid, "file"] = b"damaged"
+            cold._sessions[child_id].revision += 1
+        else:
+            cold._attachment_payloads[child_id, "file"] = b"damaged"
+
+    async def validate(entries):
+        if not corrupt_during_recheck:
+            corrupt()
+        await original_preflight(entries)
+        if corrupt_during_recheck:
+            corrupt()
+
+    monkeypatch.setattr(cold, "_restore_backup_entry", restore)
+    monkeypatch.setattr(cold, "_validate_backup_destinations", validate)
+    with pytest.raises(SageV2Error) as caught:
+        await cold.restore_session_backup(backup, context=CONTEXT)
+    assert caught.value.info.code == "artifact.integrity_failed"
+    assert attempted == []
+
+
+async def test_backup_retry_keeps_parent_commit_after_child_failure(
+    business_store_factory, monkeypatch,
+):
+    from sagents.v2.contracts.errors import SageV2Error
+    from sagents.v2.contracts.run_state import SessionConcurrencyMode
+    from tests.sagents.v2.test_session_attachments_matrix import CONTEXT, cancel, content, create
+
+    store = business_store_factory()
+    parent = await create(store, "retry-parent")
+    sid = parent.handle.session_id
+    await store.put_attachment(
+        sid, artifact_id="file", media_type="application/octet-stream", content=content(), context=CONTEXT,
+    )
+    await cancel(store, parent)
+    child = await create(store, "retry-child", session_id=sid, mode=SessionConcurrencyMode.FORK)
+    child_id = child.handle.session_id
+    await cancel(store, child)
+    backup = await store.export_session_backup(sid, context=CONTEXT)
+    await store.delete_session(sid)
+    original_restore = store._restore_backup_entry
+
+    async def interrupted(*entry):
+        if entry[0] == child_id:
+            raise OSError("injected child commit failure")
+        await original_restore(*entry)
+
+    monkeypatch.setattr(store, "_restore_backup_entry", interrupted)
+    with pytest.raises(OSError, match="injected child commit failure"):
+        await store.restore_session_backup(backup, context=CONTEXT)
+    assert (await store.get_session(sid)).session_id == sid
+    with pytest.raises(SageV2Error) as absent:
+        await store.get_session(child_id)
+    assert absent.value.info.code == "session.not_found"
+
+    await store.close()
+    cold = business_store_factory()
+    await cold.restore_session_backup(backup, context=CONTEXT)
+    assert await cold.export_session_backup(sid, context=CONTEXT) == backup

@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 import asyncio
-from contextlib import asynccontextmanager
+from contextlib import AsyncExitStack, asynccontextmanager
 from typing import Any
 from .aggregate import (
     _DEFER_TERMINAL_EVENT_COUNT,
@@ -14,7 +14,7 @@ from .aggregate import (
     SessionStoreCorruptionError,
 )
 from .cache import cached_session_operation
-from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo
+from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
 from sagents.v2.contracts.events import RuntimeEvent
 from sagents.v2.contracts.run_state import TERMINAL_RUN_STATES
 from sagents.v2.runtime.session.journal import expand_command_event_references
@@ -31,6 +31,21 @@ class SqlSessionPersistence(SqlSessionCommit, SqlRunReads):
     async def _indexed_reader(self, identity_key, identity):
         await self._ensure_ready()
         yield self if self._pool is not None else None
+
+    def _pending_attachment_batches(self, session_id, *, max_bytes):
+        batch = []
+        size = 0
+        for artifact_id, payload in self._pending_attachments(session_id):
+            # Include identifier and parameter overhead in the batch budget.
+            cost = len(payload) + 1024
+            if batch and (len(batch) == 128 or size + cost > max_bytes):
+                yield batch
+                batch = []
+                size = 0
+            batch.append((artifact_id, payload))
+            size += cost
+        if batch:
+            yield batch
 
     async def _canonical_report_metadata(self, cursor, batch):
         sessions = tuple(dict.fromkeys(sid for sid, _ in batch))
@@ -72,6 +87,187 @@ class SqlSessionPersistence(SqlSessionCommit, SqlRunReads):
                 "artifact.not_found", "Session attachment bytes were not found."
             )
         return bytes(row[0])
+
+    async def _iter_attachment_bytes(self, session_id, artifacts):
+        batch = []
+        size = 0
+        for artifact_id, size_bytes in artifacts:
+            if batch and (len(batch) == 128 or size + size_bytes > 4 << 20):
+                async for item in self._yield_attachment_batch(session_id, batch):
+                    yield item
+                batch = []
+                size = 0
+            batch.append(artifact_id)
+            size += size_bytes
+        if batch:
+            async for item in self._yield_attachment_batch(session_id, batch):
+                yield item
+
+    async def _yield_attachment_batch(self, session_id, ids):
+        payloads = {key: self._attachment_payloads[(session_id, key)]
+                    for key in ids if (session_id, key) in self._attachment_payloads}
+        missing = [key for key in ids if key not in payloads]
+        if missing:
+            loaded = await self._read_attachment_batch(session_id, missing)
+            payloads.update((key, loaded[key]) for key in missing if key in loaded)
+        for key in ids:
+            if key in payloads:
+                yield key, payloads[key]
+            else:
+                # Keep the point read's missing-row error and database collation.
+                yield key, await self._read_attachment_bytes(session_id, key)
+
+    async def _read_attachment_batch(self, session_id, ids):
+        marks = ", ".join(["%s"] * len(ids))
+        await self._ensure_ready()
+        async with self._writer_connection() as connection:
+            async with connection.cursor() as cursor:
+                await cursor.execute(
+                    f"SELECT artifact_id, payload FROM {self._table('attachments')} "
+                    f"WHERE session_id = %s AND artifact_id IN ({marks})",
+                    (session_id, *ids),
+                )
+                return {artifact_id: bytes(payload) for artifact_id, payload in await cursor.fetchall()}
+
+    async def _iter_backup_attachments(self, artifacts):
+        batch = []
+        size = 0
+        for owner, artifact_id, size_bytes in artifacts:
+            if batch and (len(batch) == 128 or size + size_bytes > 4 << 20):
+                async for item in self._yield_backup_batch(batch):
+                    yield item
+                batch = []
+                size = 0
+            batch.append((owner, artifact_id))
+            size += size_bytes
+        if batch:
+            async for item in self._yield_backup_batch(batch):
+                yield item
+
+    async def _yield_backup_batch(self, keys):
+        payloads = {key: self._attachment_payloads[key] for key in keys if key in self._attachment_payloads}
+        missing = [key for key in keys if key not in payloads]
+        if missing:
+            loaded = await self._read_backup_attachment_batch(missing)
+            payloads.update((key, loaded[key]) for key in missing if key in loaded)
+        for owner, artifact_id in keys:
+            payload = payloads.get((owner, artifact_id))
+            if payload is None:
+                payload = await self._read_attachment_bytes(owner, artifact_id)
+            yield owner, artifact_id, payload
+
+    async def _read_backup_attachment_batch(self, keys):
+        marks = ", ".join(["(%s, %s)"] * len(keys))
+        await self._ensure_ready()
+        async with self._writer_connection() as connection:
+            async with connection.cursor() as cursor:
+                await cursor.execute(
+                    f"SELECT session_id, artifact_id, payload FROM {self._table('attachments')} "
+                    f"WHERE (session_id, artifact_id) IN ({marks})",
+                    tuple(value for key in keys for value in key),
+                )
+                return {(owner, key): bytes(payload) for owner, key, payload in await cursor.fetchall()}
+
+    async def _validate_backup_destinations(self, ordered):
+        # Use bounded read-lock groups for preflight. Each later write still
+        # takes its own Session lock and verifies the current destination.
+        for offset in range(0, len(ordered), 32):
+            batch = ordered[offset:offset + 32]
+            async with AsyncExitStack() as locks:
+                for sid in sorted(entry[0] for entry in batch):
+                    await locks.enter_async_context(self._session_read(sid))
+                await self._check_backup_group_locked(batch, stop_at_missing=False)
+
+    async def _check_backup_group_locked(self, batch, *, stop_at_missing):
+        existing = {}
+        conflict = None
+        for sid, state, probe, payloads in batch:
+            try:
+                present = await self._check_backup_identity(sid, state, probe)
+            except SageV2Error as exc:
+                if exc.info.code != "session.backup_conflict":
+                    raise
+                conflict = exc
+                break
+            if present:
+                existing[sid] = payloads
+            elif stop_at_missing:
+                break
+        artifacts = (
+            (sid, key, len(payload)) for sid, payloads in existing.items()
+            for key, payload in payloads.items()
+        )
+        async for sid, key, current in self._iter_backup_attachments(artifacts):
+            self._check_backup_attachment(current, existing[sid][key])
+        # Report the first conflicting Session in backup order, including
+        # attachment errors before a later Session's identity conflict.
+        if conflict is not None:
+            raise conflict
+        return len(existing)
+
+    async def _restore_backup_entries(self, ordered):
+        index = 0
+        while index < len(ordered):
+            # Only group a contiguous run of apparent no-ops. A missing
+            # Session must commit before we inspect any later destination.
+            end = index
+            while end < min(index + 32, len(ordered)) and ordered[end][0] in self._sessions:
+                end += 1
+            if end == index:
+                await self._restore_backup_entry(*ordered[index])
+                index += 1
+                continue
+
+            batch = ordered[index:end]
+            async with AsyncExitStack() as locks:
+                for sid in sorted(entry[0] for entry in batch):
+                    await locks.enter_async_context(self._session_read(sid))
+                # This is a fresh read. Both the check and the decision to
+                # skip each restored Session are made with its lock held.
+                index += await self._check_backup_group_locked(batch, stop_at_missing=True)
+            if index < end:
+                # A Session disappeared before we acquired its lock. Recheck
+                # it through the normal single-Session write transaction.
+                await self._restore_backup_entry(*ordered[index])
+                index += 1
+
+    async def _load_backup_destinations(self, ordered):
+        await self._ensure_sessions_loaded(sid for sid, _, _, _ in ordered)
+        from types import SimpleNamespace
+        from sagents.v2.contracts.principals import RequestContext
+        for sid, _, probe, _ in ordered:
+            context = RequestContext(actor=probe._sessions[sid].owner)
+            for scope in probe._start_idempotency:
+                existing = await self._read_start_lookup(SimpleNamespace(idempotency_key=scope[3]), context)
+                if existing is not None:
+                    await self._ensure_session_loaded(existing)
+        run_ids = [run_id for _, _, probe, _ in ordered for run_id in probe._runs]
+        owners = await self._backup_run_owners([run_id for run_id in run_ids if run_id not in self._runs])
+        await self._ensure_sessions_loaded(owners)
+        # A failed PostgreSQL write can leave an already-loaded owner stale.
+        # Refresh it under its Session lock before testing backup identities.
+        stale = getattr(self, "_stale_session_ids", ())
+        for owner in owners | {self._runs[rid].session_id for rid in run_ids if rid in self._runs}:
+            if owner in stale:
+                async with self._session_read(owner):
+                    pass
+
+    async def _backup_run_owners(self, ids):
+        owners = set()
+        if not ids:
+            return owners
+        async with self._reader_connection() as connection:
+            async with connection.cursor() as cursor:
+                for offset in range(0, len(ids), 128):
+                    batch = ids[offset:offset + 128]
+                    marks = ", ".join(["%s"] * len(batch))
+                    await cursor.execute(
+                        f"SELECT DISTINCT session_id FROM {self._table('locations')} "
+                        f"WHERE kind = 'run_id' AND identity IN ({marks})",
+                        tuple(batch),
+                    )
+                    owners.update(owner for owner, in await cursor.fetchall())
+        return owners
 
     @cached_session_operation
     async def get_derived_state(

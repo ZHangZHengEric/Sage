@@ -627,7 +627,10 @@ async def test_mysql_export_reads_cold_durable_aggregate_without_loading_other_s
     assert exported["run_events"] == payload["run_events"]
     assert "_mutation_count" not in exported
     assert not store._sessions
-    assert all(call.args[1] == (session_id,) for call in cursor.execute.await_args_list)
+    isolation, *queries = cursor.execute.await_args_list
+    assert isolation.args == ("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ",)
+    assert all(call.args[1] == (session_id,) for call in queries)
+    connection.begin.assert_awaited_once()
     connection.rollback.assert_awaited_once()
     cursor.fetchone.return_value = None
     with pytest.raises(SageV2Error):

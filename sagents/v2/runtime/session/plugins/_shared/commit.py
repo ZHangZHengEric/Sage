@@ -7,6 +7,9 @@ from .aggregate import _json, _reference_command_events
 
 
 class SqlSessionCommit:
+    def _session_head_projection(self, revision, run_ids):
+        return {}
+
     async def _commit_storage_locked(self, session_id: str) -> None:
         started_at = time.perf_counter()
         await self._ensure_ready()
@@ -49,6 +52,10 @@ class SqlSessionCommit:
         )
         session_row = mutation["upserts"]["sessions"][0]
         new_revision = int(session_row["revision"])
+        projection = self._session_head_projection(new_revision, run_ids)
+        extra_columns = "".join(f", {name}" for name in projection)
+        extra_values = ", %s" * len(projection)
+        extra_updates = "".join(f", {name} = %s" for name in projection)
         encoded_compact = _json(compact) if should_snapshot else None
         encoded_mutation = _json(mutation) if not should_snapshot else None
         next_run_sequences: dict[str, int] = {}
@@ -64,9 +71,9 @@ class SqlSessionCommit:
                             f"""
                         INSERT INTO {self._table("sessions")} (
                             session_id, parent_session_id, revision,
-                            last_sequence, created_at, updated_at, compact_state
+                            last_sequence, created_at, updated_at, compact_state{extra_columns}
                         )
-                        VALUES (%s, %s, %s, %s, %s, %s, CAST(%s AS {self.json_type}))
+                        VALUES (%s, %s, %s, %s, %s, %s, CAST(%s AS {self.json_type}){extra_values})
                         """,
                             (
                                 session_id,
@@ -76,6 +83,7 @@ class SqlSessionCommit:
                                 self._storage_datetime(session_row["created_at"]),
                                 self._storage_datetime(session_row["updated_at"]),
                                 encoded_compact,
+                                *projection.values(),
                             ),
                         )
                     else:
@@ -85,7 +93,7 @@ class SqlSessionCommit:
                             UPDATE {self._table("sessions")} SET
                                 parent_session_id = %s, revision = %s,
                                 last_sequence = %s, updated_at = %s,
-                                compact_state = CAST(%s AS {self.json_type})
+                                compact_state = CAST(%s AS {self.json_type}){extra_updates}
                             WHERE session_id = %s AND revision = %s
                             """,
                                 (
@@ -94,6 +102,7 @@ class SqlSessionCommit:
                                     int(session_row["last_sequence"]),
                                     self._storage_datetime(session_row["updated_at"]),
                                     encoded_compact,
+                                    *projection.values(),
                                     session_id,
                                     expected_revision,
                                 ),
@@ -103,7 +112,7 @@ class SqlSessionCommit:
                                 f"""
                                 UPDATE {self._table("sessions")} SET
                                     parent_session_id = %s, revision = %s,
-                                    last_sequence = %s, updated_at = %s
+                                    last_sequence = %s, updated_at = %s{extra_updates}
                                 WHERE session_id = %s AND revision = %s
                                 """,
                                 (
@@ -111,6 +120,7 @@ class SqlSessionCommit:
                                     new_revision,
                                     int(session_row["last_sequence"]),
                                     self._storage_datetime(session_row["updated_at"]),
+                                    *projection.values(),
                                     session_id,
                                     expected_revision,
                                 ),
@@ -318,6 +328,18 @@ class SqlSessionCommit:
                 async with connection.cursor() as cursor:
                     if ordered:
                         placeholders = ", ".join(["%s"] * len(ordered))
+                        await cursor.execute(
+                            f"""SELECT session_id FROM {self._table("sessions")}
+                            WHERE session_id IN ({placeholders}) ORDER BY session_id FOR UPDATE""",
+                            ordered,
+                        )
+                        await cursor.fetchall()
+                        for table in ("attachments", "derived_state", "locations", "run_events",
+                                      "session_mutations", "start_idempotency"):
+                            await cursor.execute(
+                                f"DELETE FROM {self._table(table)} WHERE session_id IN ({placeholders})",
+                                ordered,
+                            )
                         await cursor.execute(
                             f"""
                             DELETE FROM {self._table("sessions")}

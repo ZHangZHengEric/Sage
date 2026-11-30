@@ -659,6 +659,12 @@ class RedisSessionCoordination:
             finally:
                 self._backup_restores.reset(token)
 
+    async def _load_backup_destinations(self, ordered):
+        # Recovery and tombstone handling run through the guarded point reads.
+        from sagents.v2.runtime.session.attachments import SessionAttachmentMixin
+
+        await SessionAttachmentMixin._load_backup_destinations(self, ordered)
+
     async def _ensure_session_loaded(self, sid, *, missing_ok=False):
         # Refresh only under the local Session lock, never evict a mutation
         # which another task on this instance is still publishing.
