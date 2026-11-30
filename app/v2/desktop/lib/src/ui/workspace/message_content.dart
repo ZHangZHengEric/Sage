@@ -1425,10 +1425,14 @@ class _InteractionCard extends StatefulWidget {
     required this.interaction,
     required this.onReply,
     required this.onOpenPlan,
+    this.backgroundTaskTitle,
+    this.onOpenBackgroundTask,
     super.key,
   });
 
   final ValueChanged<String> onOpenPlan;
+  final String? backgroundTaskTitle;
+  final VoidCallback? onOpenBackgroundTask;
 
   final PendingInteraction interaction;
   final Future<void> Function(
@@ -1603,6 +1607,121 @@ class _InteractionCardState extends State<_InteractionCard> {
     );
   }
 
+  Widget _buildBackgroundApproval(
+    BuildContext context, {
+    required String taskTitle,
+    required String risk,
+    required String? badge,
+    required bool elevatedRisk,
+    required String? toolName,
+    required String? preview,
+    required List<String> decisions,
+  }) {
+    final theme = Theme.of(context);
+    final colors = theme.colorScheme;
+    final riskColor = elevatedRisk ? colors.error : colors.onSurfaceVariant;
+    return GlassCard(
+      width: double.infinity,
+      padding: const EdgeInsets.fromLTRB(12, 10, 12, 9),
+      shape: const LiquidRoundedRectangle(borderRadius: 12),
+      child: Column(
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(
+            children: [
+              Icon(
+                _interactionIcon(toolName, true, false),
+                size: 16,
+                color: riskColor,
+              ),
+              const SizedBox(width: 8),
+              Expanded(
+                child: Text(
+                  taskTitle,
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: theme.textTheme.titleSmall,
+                ),
+              ),
+              if (badge != null)
+                Text(
+                  badge,
+                  style: theme.textTheme.labelSmall?.copyWith(color: riskColor),
+                ),
+              IconButton(
+                key: const ValueKey('inline-background-task-details'),
+                tooltip: MaterialLocalizations.of(context).moreButtonTooltip,
+                icon: const Icon(CupertinoIcons.ellipsis, size: 16),
+                visualDensity: VisualDensity.compact,
+                onPressed: widget.onOpenBackgroundTask,
+              ),
+            ],
+          ),
+          Text(
+            risk,
+            style: theme.textTheme.bodySmall?.copyWith(color: riskColor),
+          ),
+          if (_previewExpanded && preview != null) ...[
+            const SizedBox(height: 8),
+            ConstrainedBox(
+              constraints: const BoxConstraints(maxHeight: 160),
+              child: SingleChildScrollView(
+                child: SelectableText(
+                  preview,
+                  key: const ValueKey('inline-background-approval-preview'),
+                  style: theme.textTheme.bodySmall?.copyWith(
+                    fontFamily: 'monospace',
+                  ),
+                ),
+              ),
+            ),
+          ],
+          const SizedBox(height: 6),
+          Wrap(
+            alignment: WrapAlignment.end,
+            crossAxisAlignment: WrapCrossAlignment.center,
+            spacing: 6,
+            runSpacing: 4,
+            children: [
+              if (preview != null)
+                TextButton.icon(
+                  key: const ValueKey('inline-background-approval-preview-toggle'),
+                  onPressed: () => setState(
+                    () => _previewExpanded = !_previewExpanded,
+                  ),
+                  icon: Icon(
+                    _previewExpanded
+                        ? CupertinoIcons.chevron_up
+                        : CupertinoIcons.chevron_down,
+                    size: 12,
+                  ),
+                  label: Text(context.l10n.text('workspace.preview')),
+                ),
+              for (final decision in decisions.where(
+                (value) => value != 'approve_and_remember',
+              ))
+                _TaskButton(
+                  key: ValueKey('interaction-submit-$decision'),
+                  compact: true,
+                  quiet: decision == 'deny' || decision == 'cancel',
+                  label: _interactionDecisionLabel(
+                    decision,
+                    toolName,
+                    context.l10n,
+                  ),
+                  onTap: _submitting
+                      ? null
+                      : decision == 'deny'
+                      ? _requestRejection
+                      : () => _reply(decision),
+                ),
+            ],
+          ),
+        ],
+      ),
+    );
+  }
+
   @override
   Widget build(BuildContext context) {
     final payload = widget.interaction.payload;
@@ -1675,6 +1794,21 @@ class _InteractionCardState extends State<_InteractionCard> {
             context.l10n,
           )
         : null;
+    final backgroundTaskTitle = widget.backgroundTaskTitle;
+    if (approval && backgroundTaskTitle != null) {
+      final command =
+          arguments['command']?.toString() ?? arguments['cmd']?.toString();
+      return _buildBackgroundApproval(
+        context,
+        taskTitle: backgroundTaskTitle,
+        risk: subtitle.isNotEmpty ? subtitle : title,
+        badge: badge,
+        elevatedRisk: elevatedRisk,
+        toolName: toolName,
+        preview: command ?? presentation?.preview ?? presentation?.summary,
+        decisions: decisions,
+      );
+    }
     final compactPlan =
         approval &&
         toolName == 'goal_submit' &&

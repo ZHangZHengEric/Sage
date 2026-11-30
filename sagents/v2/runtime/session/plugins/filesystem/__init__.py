@@ -523,8 +523,9 @@ class _FilesystemSessionState(FilesystemManagedSessionHeads, SessionStoreCoordin
     async def create_run(self, command, context):
         """Load only the explicitly addressed parent/Session before mutation."""
 
-        if command.parent_run_id is not None:
-            await self._ensure_resource_loaded("runs", "run_id", command.parent_run_id)
+        origin = command.parent_run_id or command.background_of_run_id
+        if origin is not None:
+            await self._ensure_resource_loaded("runs", "run_id", origin)
         if command.session_id is not None:
             await self._ensure_session_loaded(command.session_id, missing_ok=True)
         else:
@@ -721,6 +722,15 @@ class _FilesystemSessionState(FilesystemManagedSessionHeads, SessionStoreCoordin
         for session_id in session_ids:
             await self._ensure_session_loaded(session_id, missing_ok=True)
         return await super().list_dispatchable_runs()
+
+    @cached_session_operation
+    async def list_background_delivery_sessions(self):
+        with self._index_lock:
+            session_ids = tuple(
+                sid for sid, summary in self._session_index.items()
+                if summary.get("background_task") and sid not in self._settled_background_deliveries
+            )
+        return tuple(sorted(set(session_ids) | set(await super().list_background_delivery_sessions())))
 
     @cached_session_operation
     async def commit_model_stream_batch(self, *, run, drafts, context, idempotency_key):
@@ -1193,6 +1203,9 @@ class _FilesystemSessionState(FilesystemManagedSessionHeads, SessionStoreCoordin
             "session_id": str(rows[0]["session_id"]),
             "parent_session_id": str(parent_id) if parent_id is not None else None,
             "run_ids": [str(run["run_id"]) for run in runs],
+            "background_task": any(
+                (run.get("start_command") or {}).get("background_of_run_id") for run in runs
+            ),
             "nonterminal_runs": nonterminal,
         }
 

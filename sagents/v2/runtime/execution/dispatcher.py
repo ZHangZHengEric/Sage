@@ -207,6 +207,11 @@ class LocalWorkerDispatcher:
             await asyncio.sleep(delay)
             try:
                 await self._restore_dispatchable_work(queued_only=not self.distributed_claims, reconcile=True)
+                agent = self._recovery_agent
+                submit_delivery = getattr(agent, "submit_background_delivery", None)
+                if agent is not None and callable(submit_delivery) and hasattr(agent.runtime.session_store, "list_background_delivery_sessions"):
+                    from sagents.v2.agent.multi_agent.background import BackgroundTasks
+                    await BackgroundTasks(agent.runtime).settle_deliveries(submit_delivery)
             except Exception as exc:
                 self._recovery_retrying = True
                 delay = min(retry, self._recovery_interval_seconds)
@@ -279,7 +284,8 @@ class LocalWorkerDispatcher:
                         "Isolated unreadable Run during recovery", run_id=run.run_id, error_code=exc.info.code)
                     continue
                 try:
-                    work = self._work_item(current, context, resume=current.state == RunState.RESUMING)
+                    work = self._work_item(current, context, resume=current.state == RunState.RESUMING,
+                                           background=command.background_of_run_id is not None)
                     if run.state == RunState.QUEUED:
                         if await restore_queued(work):
                             _LOGGER.info(
@@ -306,9 +312,10 @@ class LocalWorkerDispatcher:
         context: RequestContext,
         *,
         resume: bool = False,
+        background: bool = False,
     ) -> asyncio.Future[RunSnapshot]:
         while True:
-            work = self._work_item(handle, context, resume=resume)
+            work = self._work_item(handle, context, resume=resume, background=background)
             predecessor = None
             async with self._lifecycle:
                 await self._start_locked(recover=False)
@@ -407,7 +414,7 @@ class LocalWorkerDispatcher:
         return result
 
     @staticmethod
-    def _work_item(handle: RunHandle | RunSnapshot, context: RequestContext, *, resume: bool, revision: int | None = None) -> WorkItem:
+    def _work_item(handle: RunHandle | RunSnapshot, context: RequestContext, *, resume: bool, revision: int | None = None, background: bool = False) -> WorkItem:
         if revision is None:
             revision = getattr(handle, "revision", None)
         if revision is None:
@@ -416,7 +423,7 @@ class LocalWorkerDispatcher:
             work_id=f"work-{handle.run_id}",
             run_id=handle.run_id,
             tenant_id=context.actor.tenant_id,
-            priority=0,
+            priority=-1 if background else 0,
             available_at=utc_now(),
             idempotency_key=(
                 f"run:{handle.run_id}:{'resume' if resume else 'start'}:{revision}"
@@ -424,6 +431,7 @@ class LocalWorkerDispatcher:
             payload={
                 "resume": resume,
                 "request_context": context.model_dump(mode="json"),
+                **({"background_delegation": True} if background else {}),
             },
         )
 

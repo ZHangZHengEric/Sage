@@ -95,12 +95,20 @@ class StartRun(StrictModel):
     resolved_spec_hash: str
     idempotency_key: Identifier
     parent_run_id: Identifier | None = None
+    background_of_run_id: Identifier | None = None
+    background_delivery_of: Identifier | None = None
     continuation_of_run_id: Identifier | None = None
     continuation_instruction: str | None = Field(default=None, max_length=16_000)
     invocation_mode: str | None = None
 
     @model_validator(mode="after")
     def validate_fork(self) -> "StartRun":
+        if self.background_of_run_id is not None and (
+            self.parent_run_id is not None
+            or self.session_id is not None
+            or self.session_concurrency_mode != SessionConcurrencyMode.SERIAL
+        ):
+            raise ValueError("background delegation requires a new independent serial session")
         if (
             self.session_concurrency_mode == SessionConcurrencyMode.FORK
             and self.session_id is None
@@ -122,6 +130,10 @@ class StartRun(StrictModel):
     @model_serializer(mode="wrap")
     def serialize_start_run(self, handler):
         value = handler(self)
+        if self.background_of_run_id is None:
+            value.pop("background_of_run_id", None)
+        if self.background_delivery_of is None:
+            value.pop("background_delivery_of", None)
         if self.continuation_of_run_id is None:
             value.pop("continuation_of_run_id", None)
             value.pop("continuation_instruction", None)
@@ -159,6 +171,9 @@ class SteerRun(StrictModel):
     mode: str = "queue_next_step"
     # Accepted for older callers; inbox appends do not use execution CAS.
     expected_revision: int | None = Field(default=None, ge=0)
+
+
+BACKGROUND_NEXT_TURN = "background-next-turn"
 
 
 class SteerInboxStatus(str, Enum):

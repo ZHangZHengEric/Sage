@@ -31,6 +31,7 @@ from sagents.v2.context.plugins.summary_ephemeral import (
     InMemoryConversationSummaryStore,
 )
 from sagents.v2.model import ModelCapabilities, ModelMessage
+from sagents.v2.model.inline_images import image_uri_digest, is_large_inline_image
 from sagents.v2.runtime.artifact.contracts import ArtifactStore
 from sagents.v2.runtime.artifact.images import hydrate_image_blocks, hydrate_wishseen_history
 from sagents.v2.runtime.artifact.media import hydrate_media_blocks
@@ -49,6 +50,23 @@ from sagents.v2.runtime.observability.logs import get_logger
 
 
 LOGGER = get_logger(__name__)
+
+
+def _projection_digest(messages: tuple[ModelMessage, ...]) -> str:
+    signature = hashlib.sha256()
+    for message in messages:
+        exclude = {}
+        for index, block in enumerate(message.content):
+            if isinstance(block, ImageBlock) and is_large_inline_image(block):
+                signature.update(f"image:{index}:".encode())
+                signature.update(image_uri_digest(block))
+                exclude[index] = {"uri"}
+        serialized = (
+            message.model_dump_json(exclude={"content": exclude})
+            if exclude else message.model_dump_json()
+        )
+        signature.update(serialized.encode())
+    return signature.hexdigest()
 
 
 class ContextAssembler(Protocol):
@@ -140,12 +158,22 @@ class DefaultContextAssembler:
         )
         self._history_window_enabled = history_window is not None
         self.history = (
-            SessionHistoryLedgerBuilder(history_reader, history_window=history_window)
+            SessionHistoryLedgerBuilder(
+                history_reader, history_window=history_window,
+                context_budget=budget,
+                storage_window=projection_observer is None or callable(
+                    getattr(projection_observer, "observe_deferred_projection", None),
+                ),
+            )
             if history_reader is not None
             else None
         )
         self.projection_observer = projection_observer
         self.artifact_store = artifact_store
+
+    def storage_history_base(self, run_id):
+        read = getattr(self.history, "storage_base", None)
+        return read(run_id) if callable(read) else None
 
     async def initial_ledger(
         self, command: StartRun, *, run_id: str | None = None
@@ -197,6 +225,15 @@ class DefaultContextAssembler:
         """Publish the window boundary for recall before the first model call."""
         if self.projection_observer is None:
             return
+        if self.storage_history_base(run_id) is not None:
+            if self.history is not None:
+                timed_ledger = await self.history.with_message_times(ledger, run_id=run_id)
+                await self._observe_deferred_projection(
+                    run_id, session_id, ContextProjection(
+                        messages=timed_ledger, source_message_count=len(timed_ledger),
+                    ), timed_ledger,
+                )
+            return
         start = await self._history_start(command, run_id)
         if not start:
             return
@@ -219,7 +256,7 @@ class DefaultContextAssembler:
     ) -> None:
         """Restore omitted history when a saved tool call runs before the next model request."""
         if (
-            not self._history_window_enabled
+            (not self._history_window_enabled and self.storage_history_base(run_id) is None)
             or self.projection_observer is None
             or run_id in self._projection_signatures
         ):
@@ -477,10 +514,7 @@ class DefaultContextAssembler:
                 }
             )
         if run_id is not None:
-            signature = hashlib.sha256()
-            for message in projection.messages:
-                signature.update(message.model_dump_json().encode())
-            digest = signature.hexdigest()
+            digest = _projection_digest(projection.messages)
             if (
                 required
                 and digest == self._projection_signatures.get(run_id, (None, None))[0]
@@ -498,12 +532,26 @@ class DefaultContextAssembler:
 
     async def _observe_projection(self, run_id, run, projection, source_ledger) -> None:
         if self.projection_observer is not None and run_id is not None:
+            session_id = run.session_id if run is not None else None
+            if await self._observe_deferred_projection(run_id, session_id, projection, source_ledger):
+                return
             await self.projection_observer.observe_projection(
                 run_id,
                 projection,
-                session_id=run.session_id if run is not None else None,
+                session_id=session_id,
                 source_messages=source_ledger,
             )
+
+    async def _observe_deferred_projection(self, run_id, session_id, projection, source_ledger):
+        base = self.storage_history_base(run_id)
+        observe = getattr(self.projection_observer, "observe_deferred_projection", None)
+        if base is None or self.history is None or session_id is None or not callable(observe):
+            return False
+        await observe(
+            run_id, projection, session_id=session_id, source_messages=source_ledger,
+            load_omitted=lambda: self.history.omitted_storage_base(run_id, base),
+        )
+        return True
 
     @staticmethod
     def _summary_context_key(session_id: str, *, run_id: str | None = None) -> str:
@@ -568,7 +616,11 @@ class DefaultContextAssembler:
             if isinstance(submission_id, str) and submission_id:
                 digest = hashlib.sha256()
                 for block in message.content:
-                    digest.update(block.model_dump_json().encode())
+                    if isinstance(block, ImageBlock) and is_large_inline_image(block):
+                        digest.update(image_uri_digest(block))
+                        digest.update(block.model_dump_json(exclude={"uri"}).encode())
+                    else:
+                        digest.update(block.model_dump_json().encode())
                     digest.update(b"\0")
                 key = (submission_id, digest.hexdigest())
                 duplicate = key in seen_submissions

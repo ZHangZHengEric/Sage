@@ -37,6 +37,7 @@ from sagents.v2.tool.plugins.official import (
     official_tool_definitions,
 )
 from sagents.v2.contracts.common import new_id, utc_now
+
 from sagents.v2.contracts.errors import SageV2Error
 from sagents.v2.package.manifest.agents import DEFAULT_VISIBLE_SKILLS_LIMIT, validate_default_visible_skills
 from sagents.v2.package.manifest.models import (
@@ -132,6 +133,26 @@ def _normalized_assignment_names(values: list[str] | None, *, label: str) -> lis
     return sorted(set(normalized))
 
 
+_AGENT_PRESET_INSTRUCTIONS = {
+    "simple": (
+        "Help the user with questions and individual tasks. Clarify important unknowns, verify the outcome, and explain it concisely.",
+        "处理用户的问题和独立任务。澄清关键的不确定事项，核实结果，并简要说明结论。",
+    ),
+    "fibre": (
+        "Handle the user's request and delegate independent parts when helpful. Review the returned evidence before presenting a single answer.",
+        "负责处理用户请求，按需把独立的子任务交给其他智能体。检查返回的证据，再向用户交付统一的结论。",
+    ),
+    "fibre_background": (
+        "Stay available for conversation and decisions. Give workers clear goals, constraints, and deliverables. Follow up with the user when a result is ready or a decision is needed.",
+        "负责与用户沟通和确认决策。给执行智能体明确的目标、约束和交付要求，在有结果或需要决策时回到原会话跟进。",
+    ),
+    "team": (
+        "Coordinate the configured team. Assign each part to a suitable member, resolve conflicting findings, and present the verified result to the user.",
+        "协调配置好的团队。按成员的能力分配工作，核对不一致的发现，并向用户交付经过验证的结果。",
+    ),
+}
+
+
 class DesktopCatalogServiceMixin:
     """Agent, Skill, Tool, model, MCP, and component administration."""
 
@@ -167,16 +188,41 @@ class DesktopCatalogServiceMixin:
             model_provider_id=provider.id if provider is not None else "model_main"
         )
         config["name"] = name
-        created = DesktopAgentRecord(
-            agent_id=new_id("agent"),
-            user_id=user_id,
-            name=name,
-            config=config,
-        )
         async with self._agent_update_lock:
             if request.source_agent_id is not None:
                 source = await self._agent(request.source_agent_id, user_id)
-                created = created.model_copy(update={"config": {**source.config, "name": name}})
+                config = {**source.config, "name": name}
+            elif request.preset is not None:
+                preset = request.preset
+                settings = await self.get_settings()
+                english, chinese = _AGENT_PRESET_INSTRUCTIONS[preset]
+                config.update(
+                    agentMode="fibre" if preset == "fibre_background" else preset,
+                    backgroundDelegation=preset == "fibre_background",
+                    systemPrefix=chinese if settings.language == "zh" else english,
+                )
+                if preset in {"fibre", "fibre_background"}:
+                    config["subAgentSelectionMode"] = "manual"
+                if preset == "team":
+                    members = await self.catalog.list_agents(user_id)
+                    preferred = next(
+                        (member for member in members if member.agent_id == settings.default_agent_id),
+                        None,
+                    )
+                    default_member = preferred or next(
+                        (member for member in members if member.is_default),
+                        members[0] if members else None,
+                    )
+                    config.update(
+                        subAgentSelectionMode="manual",
+                        availableSubAgentIds=[default_member.agent_id] if default_member is not None else [],
+                    )
+            created = DesktopAgentRecord(
+                agent_id=new_id("agent"),
+                user_id=user_id,
+                name=name,
+                config=config,
+            )
             if request.settings is not None:
                 created = await self._apply_agent_settings(created, request.settings, user_id)
             await self._record_agent_version(created)
@@ -737,6 +783,7 @@ class DesktopCatalogServiceMixin:
             "agent_mode": config.get("agentMode")
             or config.get("agent_mode")
             or "simple",
+            "background_delegation": bool(config.get("backgroundDelegation")),
             "sub_agent_selection_mode": config.get("subAgentSelectionMode")
             or config.get("sub_agent_selection_mode")
             or "auto_all",
@@ -798,6 +845,7 @@ class DesktopCatalogServiceMixin:
             "llm_provider_id": "llm_provider_id",
             "fast_llm_provider_id": "fast_llm_provider_id",
             "agent_mode": "agentMode",
+            "background_delegation": "backgroundDelegation",
             "sub_agent_selection_mode": "subAgentSelectionMode",
             "available_sub_agent_ids": "availableSubAgentIds",
             "max_loop_count": "maxLoopCount",

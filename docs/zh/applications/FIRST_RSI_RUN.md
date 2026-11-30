@@ -59,6 +59,36 @@ Windows 用户按照快速开始创建环境后，运行：
 
 示例从每次调优请求读取保留版本的哈希及已测训练证据来声明实验；修复重试复用同轮提案与训练证据，不关闭生产实验校验。
 
+以下是当前命令输出的节选，于 2026-11-25 采集自[提交 `26fc3a3`](https://github.com/ZHangZHengEric/Sage/blob/26fc3a39190ec947baabcc051c335955d5ef80d5/examples/v2/package_optimizer.py)，使用 Linux 上的 Python 3.12.3（省略 `original_hash` 和 `candidate_hash`）：
+
+```json
+{
+  "baseline_score": 0.4,
+  "selected_score": 0.8,
+  "goal_verified": false,
+  "training_questions": 1,
+  "rounds": [
+    {
+      "round": 1,
+      "accepted": true,
+      "reason": "Validation quality improved 0.4000 -> 0.6000; on 1 validation cases; 0 new training cases not backtested; 0 case regressions retained for follow-up"
+    },
+    {
+      "round": 2,
+      "accepted": false,
+      "reason": "Insufficient validation improvement"
+    },
+    {
+      "round": 3,
+      "accepted": true,
+      "reason": "Validation quality improved 0.6000 -> 0.8000; on 1 validation cases; 0 new training cases not backtested; 0 case regressions retained for follow-up"
+    }
+  ]
+}
+```
+
+保留的候选从 0.4 提升到 0.8，但 0.8 低于收敛目标，因此 `goal_verified` 仍为 `false`。请用这段节选而不是下面的历史输出来对照你的结果。
+
 ### 历史输出（不是当前字段合同）
 
 以下保留的输出来自 2026-10-12 版本，不是当前命令输出：
@@ -118,3 +148,9 @@ Windows 用户按照快速开始创建环境后，运行：
 ## 下一步：使用自己的 Agent 和评测
 
 如需使用真实模型，请阅读 [RSI 工作流指南](RSI.md)和[优化器 API 参考](https://github.com/ZHangZHengEric/Sage/blob/main/sagents/v2/optimization/README.md)。这些文档介绍宿主绑定、授权的可编辑范围、测试集、候选证据和失败处理。真实模型运行可能产生服务费用；本演示的预设评分不能作为它们的基准。
+
+## 可选：提交你的第一个 Sage PR
+
+如果你想在没有模型 API 密钥的情况下参与贡献，完善文档或补充离线测试都是非常有价值的贡献。你可以先浏览[开放的 good first issues](https://github.com/ZHangZHengEric/Sage/issues?q=is%3Aissue+is%3Aopen+label%3A%22good+first+issue%22)，并在动手前阅读[贡献指南](https://github.com/ZHangZHengEric/Sage/blob/main/CONTRIBUTING.md)。
+
+认领 issue 前，请先查看该 issue 下的评论和关联的 Pull Request——未指派负责人的 issue 也可能已经有活跃的 PR 在推进。如果你希望尽早获得反馈，欢迎在 issue 中留言或提交草稿 PR（draft PR）。

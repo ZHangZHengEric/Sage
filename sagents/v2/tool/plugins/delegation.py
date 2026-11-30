@@ -5,6 +5,8 @@ from __future__ import annotations
 from sagents.v2.runtime.execution.ownership import deferred_work_scope
 
 from typing import Any
+from hashlib import sha256
+from copy import deepcopy
 
 from sagents.v2.agent.multi_agent.contracts import (
     AgentDescriptor,
@@ -99,6 +101,14 @@ _DELEGATION_INPUT_SCHEMA: dict[str, Any] = {
     "additionalProperties": False,
 }
 
+_BACKGROUND_TASK_INPUT_SCHEMA = deepcopy(_DELEGATION_INPUT_SCHEMA)
+del _BACKGROUND_TASK_INPUT_SCHEMA["properties"]["session_id"]
+del _BACKGROUND_TASK_INPUT_SCHEMA["properties"]["tasks"]["items"]["properties"]["session_id"]
+_BACKGROUND_TASK_INPUT_SCHEMA["properties"]["tasks"]["description"] = (
+    "Independent tasks. Each starts a new background Session. Use the returned task_id "
+    "with sys_update_background_task to change an existing task."
+)
+
 
 class MultiAgentToolPlugin:
     """Mode-scoped decorated Tools backed only by V2 coordination contracts."""
@@ -137,13 +147,17 @@ class MultiAgentToolPlugin:
         *,
         coordinator: MultiAgentCoordinator,
         runtime: RuntimePort,
+        background_tasks=None,
     ) -> None:
-        owner = (
-            _FibreToolMethods(coordinator, runtime)
-            if coordinator.mode == AgentMode.FIBRE
-            else _TeamToolMethods(coordinator, runtime)
-        )
-        provider = DecoratedToolProvider(owner)
+        if coordinator.mode == AgentMode.TEAM:
+            provider = DecoratedToolProvider(_TeamToolMethods(coordinator, runtime))
+        elif background_tasks is None:
+            provider = DecoratedToolProvider(_FibreToolMethods(coordinator, runtime))
+        else:
+            provider = DecoratedToolProvider(
+                _FibreSpawnMethods(coordinator, runtime),
+                _BackgroundToolMethods(coordinator, runtime, background_tasks),
+            )
         self.catalog = provider
         self.executor = provider
         self.definitions = provider.definitions
@@ -303,9 +317,121 @@ class _DelegationMethods:
         )
 
 
-class _FibreToolMethods(_DelegationMethods):
-    reconcile_sys_delegate_task = _DelegationMethods._reconcile_delegation
+class _BackgroundProgress:
+    @tool(description="Record a brief, verified milestone on the background task card. The update stays with the task.")
+    def sys_report_background_progress(self, progress: str,
+                                       invocation: ToolInvocation | None = None) -> ToolExecutionResult:
+        assert invocation is not None
+        if not progress.strip() or len(progress) > 280:
+            raise ValueError("Progress must contain between 1 and 280 characters")
+        return ToolExecutionResult(
+            tool_call_id=invocation.call.tool_call_id, operation_id=invocation.call.operation_id,
+            content=(JsonBlock(value={"recorded": True}),),
+            metadata={"background_progress": progress.strip()},
+        )
 
+
+def background_progress_provider():
+    return DecoratedToolProvider(_BackgroundProgress())
+
+
+class _BackgroundToolMethods(_DelegationMethods):
+    def __init__(self, coordinator, runtime, tasks):
+        super().__init__(coordinator, runtime)
+        self.tasks = tasks
+
+    @tool(
+        description="Submit independent background work and return task IDs as soon as it is accepted. "
+        "The runtime delivers results or requests for input to this conversation. "
+        "Use sys_update_background_task for changes to an existing task.",
+        input_schema=_BACKGROUND_TASK_INPUT_SCHEMA,
+        supports_reconciliation=True,
+    )
+    async def sys_submit_background_tasks(self, tasks: list[dict[str, Any]], session_id: str = "",
+                                          invocation: ToolInvocation | None = None) -> dict[str, Any]:
+        assert invocation is not None
+        await self._assert_delegation_allowed(invocation)
+        if len(tasks) > self.coordinator.max_concurrency or any(value.get("session_id") for value in tasks):
+            raise ValueError("Submit up to the configured delegation limit, using a new Session per task")
+        descriptors = [await self.coordinator.registry.get(value["agent_id"]) for value in tasks]
+        submitted = []
+        for index, (value, descriptor) in enumerate(zip(tasks, descriptors, strict=True)):
+            task = DelegationTask(
+                task_id=sha256(f"{invocation.call.operation_id}:{index}".encode()).hexdigest(),
+                agent_id=descriptor.agent_id,
+                task_name=(value.get("task_name") or value["content"])[:160],
+                original_task=value.get("original_task") or value["content"],
+                content=value["content"],
+                parent_tool_call_id=invocation.call.tool_call_id,
+            )
+            worker, command = await self.coordinator.executor.child_command(
+                descriptor, task, parent_run_id=invocation.call.owner_run_id,
+                workspace_policy=self.coordinator.workspace_policy, background=True,
+            )
+            config = command.config.model_copy(update={"metadata": {
+                **command.config.metadata, "background_worker": worker.model_dump(mode="json"),
+            }})
+            try:
+                handle = await self.runtime.start_run(
+                    command.model_copy(update={"config": config}), invocation.request_context
+                )
+            except SageV2Error as exc:
+                if exc.info.code != "idempotency.conflict":
+                    raise
+                # A pre-upgrade submission already froze its private workspace.
+                # Resume that accepted Run without rebinding it or starting another.
+                handle = await self.tasks.find_legacy_submission(
+                    command, invocation.request_context
+                )
+                if handle is None:
+                    raise
+            await self.tasks.enqueue(handle, invocation.request_context)
+            submitted.append({"task_id": handle.run_id, "title": task.task_name})
+        return {"tasks": submitted}
+
+    async def reconcile_sys_submit_background_tasks(self, call, context):
+        value = await self.sys_submit_background_tasks(call.arguments["tasks"], invocation=ToolInvocation(call, context))
+        return ReconcileResult(
+            operation_id=call.operation_id, state=ReconcileState.SUCCEEDED,
+            result=ToolExecutionResult(tool_call_id=call.tool_call_id, operation_id=call.operation_id,
+                                       content=(JsonBlock(value=value),)),
+        )
+
+    @tool(description="Read the status and concise result of a background task in this conversation.")
+    async def sys_get_background_task(self, task_id: str, invocation: ToolInvocation | None = None) -> dict[str, Any]:
+        assert invocation is not None
+        origin = await self.runtime.get_run(invocation.call.owner_run_id)
+        task = await self.tasks.detail(task_id, invocation.request_context, source_session_id=origin.session_id)
+        return {name: task[name] for name in ("task_id", "title", "state", "summary")} | {
+            "artifacts": task["artifacts"][:10],
+        }
+
+    @tool(description="List recent background tasks in this conversation when the user refers to one by its title or asks what is running.")
+    async def sys_list_background_tasks(self, invocation: ToolInvocation | None = None) -> dict[str, Any]:
+        assert invocation is not None
+        origin = await self.runtime.get_run(invocation.call.owner_run_id)
+        page = await self.tasks.page((origin.session_id,), invocation.request_context, limit=12)
+        return {"tasks": [
+            {name: item[name] for name in ("task_id", "title", "state")} for item in page["items"]
+        ]}
+
+    @tool(description="Send a clarification or revised instruction to an existing background task in this conversation.")
+    async def sys_update_background_task(self, task_id: str, text: str,
+                                         invocation: ToolInvocation | None = None) -> dict[str, Any]:
+        assert invocation is not None
+        origin = await self.runtime.get_run(invocation.call.owner_run_id)
+        return await self.tasks.steer(task_id, text, invocation.call.operation_id, invocation.request_context,
+                                      source_session_id=origin.session_id)
+
+    @tool(description="Stop one background task in this conversation.")
+    async def sys_stop_background_task(self, task_id: str, invocation: ToolInvocation | None = None) -> dict[str, Any]:
+        assert invocation is not None
+        origin = await self.runtime.get_run(invocation.call.owner_run_id)
+        return await self.tasks.stop(task_id, invocation.call.operation_id, invocation.request_context,
+                                     source_session_id=origin.session_id)
+
+
+class _FibreSpawnMethods(_DelegationMethods):
     @tool(
         description=(
             "Create a new general-purpose expert sub-agent. The system_prompt "
@@ -341,6 +467,10 @@ class _FibreToolMethods(_DelegationMethods):
             )
         )
         return descriptor.model_dump(mode="json")
+
+
+class _FibreToolMethods(_FibreSpawnMethods):
+    reconcile_sys_delegate_task = _DelegationMethods._reconcile_delegation
 
     @tool(
         description=(

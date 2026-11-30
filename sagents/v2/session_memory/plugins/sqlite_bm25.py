@@ -3,7 +3,9 @@
 from __future__ import annotations
 
 import asyncio
+from collections.abc import Iterable
 from contextlib import closing
+from itertools import chain
 import os
 import sqlite3
 from pathlib import Path
@@ -43,6 +45,16 @@ class SqliteBm25SessionMemoryProvider:
         await bounded_to_thread(
             "memory-io", lambda: self._sync(records), lock=self._lock
         )
+
+    async def sync_stream(self, records: Iterable[SessionMemoryRecord]) -> None:
+        """Consume the records lazily in the same SQLite transaction."""
+        def write():
+            pending = iter(records)
+            first = next(pending, None)
+            if first is not None:
+                self._sync(chain((first,), pending))
+
+        await bounded_to_thread("memory-io", write, lock=self._lock)
 
     async def recall(self, query: SessionMemoryQuery) -> tuple[SessionMemoryHit, ...]:
         tokens = self._tokenize(query.text)
@@ -108,7 +120,7 @@ class SqliteBm25SessionMemoryProvider:
                 """
             )
 
-    def _sync(self, records: tuple[SessionMemoryRecord, ...]) -> None:
+    def _sync(self, records: Iterable[SessionMemoryRecord]) -> None:
         with closing(self._connect()) as connection, connection:
             # The primary-key lookup also decides whether an FTS row exists.
             # Serialize that decision with writers from other provider instances.

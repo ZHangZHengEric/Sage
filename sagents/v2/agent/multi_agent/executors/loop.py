@@ -12,6 +12,7 @@ from sagents.v2.runtime.execution.ownership import (
     require_execution_ownership,
 )
 from sagents.v2.agent import AgentLoopEngine
+from sagents.v2.agent.multi_agent.background import BACKGROUND_INVOCATION
 from sagents.v2.contracts.commands import (
     CancelRun,
     InputItem,
@@ -101,6 +102,13 @@ class LoopChildRunExecutor:
         Session, preserving the child Agent's own conversation.
         """
 
+        descriptor, command = await self.child_command(
+            descriptor, task, parent_run_id=parent_run_id, workspace_policy=workspace_policy
+        )
+        handle = await self.runtime.start_run(command, context)
+        return await self._drive_child(handle, descriptor, task, parent_run_id, context)
+
+    async def child_command(self, descriptor, task, *, parent_run_id, workspace_policy, background=False):
         if (
             task.invocation_mode == AgentInvocationMode.DELEGATION
             and not descriptor.is_declared_team
@@ -181,11 +189,14 @@ class LoopChildRunExecutor:
             config=config,
             session_concurrency_mode=SessionConcurrencyMode.SERIAL,
             resolved_spec_hash=self.resolved_spec_hash,
-            idempotency_key=f"delegate:{parent_run_id}:{task.task_id}",
-            parent_run_id=parent_run_id,
-            invocation_mode=task.invocation_mode.value,
+            idempotency_key=f"{'background' if background else 'delegate'}:{parent_run_id}:{task.task_id}",
+            parent_run_id=None if background else parent_run_id,
+            background_of_run_id=parent_run_id if background else None,
+            invocation_mode=BACKGROUND_INVOCATION if background else task.invocation_mode.value,
         )
-        handle = await self.runtime.start_run(command, context)
+        return descriptor, command
+
+    async def _drive_child(self, handle, descriptor, task, parent_run_id, context):
         self._descriptors_by_run[handle.run_id] = descriptor
         self._tasks_by_run[handle.run_id] = task
         current = await self.runtime.get_run(handle.run_id)

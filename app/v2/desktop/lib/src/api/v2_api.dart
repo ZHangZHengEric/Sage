@@ -10,7 +10,7 @@ import '../models.dart';
 import '../usage_models.dart';
 
 const sageSidecarProtocol = 'sage.runtime/v2';
-const sageSidecarRevision = 19;
+const sageSidecarRevision = 21;
 const _maxUploadBytes = 64 * 1024 * 1024;
 
 class SageApiException implements Exception {
@@ -79,7 +79,10 @@ class V2ApiClient {
     );
     final response = await request.close();
     if (response.statusCode != 200) {
-      throw _httpError(response.statusCode, await response.transform(utf8.decoder).join());
+      throw _httpError(
+        response.statusCode,
+        await response.transform(utf8.decoder).join(),
+      );
     }
     return _responseBytes(response);
   }
@@ -469,11 +472,23 @@ class V2ApiClient {
             .cast<String, Object?>(),
       );
 
-  Future<AgentConfiguration> createAgent(String name) async =>
-      AgentConfiguration.fromJson(
-        (await _json('POST', '/api/v2/agents', body: {'name': name}) as Map)
-            .cast<String, Object?>(),
-      );
+  Future<AgentConfiguration> createAgent(String name) => _createAgent(name);
+
+  Future<AgentConfiguration> createAgentFromPreset(String name, String preset) =>
+      _createAgent(name, preset: preset);
+
+  Future<AgentConfiguration> _createAgent(
+    String name, {
+    String? preset,
+  }) async => AgentConfiguration.fromJson(
+    (await _json(
+              'POST',
+              '/api/v2/agents',
+              body: {'name': name, 'preset': ?preset},
+            )
+            as Map)
+        .cast<String, Object?>(),
+  );
 
   Future<List<SkillSummary>> listSkills(String agentId) async {
     final value = await _json(
@@ -638,7 +653,11 @@ class V2ApiClient {
       return (await _json('POST', path, body: draft) as Map)
           .cast<String, Object?>();
     }
-    await for (final frame in _ndjson('POST', '$path?stream=true', body: draft)) {
+    await for (final frame in _ndjson(
+      'POST',
+      '$path?stream=true',
+      body: draft,
+    )) {
       switch (frame['kind']) {
         case 'progress':
           onProgress(
@@ -654,7 +673,9 @@ class V2ApiClient {
           return (frame['data'] as Map).cast<String, Object?>();
       }
     }
-    throw const SageApiException('Model capability check ended without a result.');
+    throw const SageApiException(
+      'Model capability check ended without a result.',
+    );
   }
 
   Future<List<ModelProviderSummary>> deleteModelProvider(
@@ -960,6 +981,87 @@ class V2ApiClient {
         'GET',
         '/api/v2/sessions/${Uri.encodeComponent(sessionId)}/tree/events',
       );
+
+  Future<List<Map<String, Object?>>> getWorkerSessionEvents(
+    String sessionId, {
+    required int afterSequence,
+    required int limit,
+  }) async {
+    final value = await _json(
+      'GET',
+      '/api/v2/sessions/${Uri.encodeComponent(sessionId)}/events'
+          '?after_sequence=$afterSequence&limit=$limit',
+    );
+    return [
+      for (final item in value as List)
+        (item as Map).cast<String, Object?>(),
+    ];
+  }
+
+  Future<BackgroundTaskPage> listBackgroundTasks({
+    String? sessionId,
+    String? cursor,
+  }) async => BackgroundTaskPage.fromJson(
+    (await _json(
+              'GET',
+              Uri(
+                path: '/api/v2/tasks',
+                queryParameters: {
+                  'source_session_id': ?sessionId,
+                  'cursor': ?cursor,
+                },
+              ).toString(),
+            )
+            as Map)
+        .cast<String, Object?>(),
+  );
+
+  Future<BackgroundTask> getBackgroundTask(String id) async =>
+      BackgroundTask.fromJson(
+        (await _json('GET', '/api/v2/tasks/${Uri.encodeComponent(id)}') as Map)
+            .cast<String, Object?>(),
+      );
+
+  Future<void> updateBackgroundTask(String id, String requestId, String text) =>
+      _command(
+        '/api/v2/tasks/${Uri.encodeComponent(id)}/instructions',
+        body: {'request_id': requestId, 'text': text},
+      );
+
+  Future<void> stopBackgroundTask(String id, String requestId) => _command(
+    '/api/v2/tasks/${Uri.encodeComponent(id)}/stop',
+    body: {'request_id': requestId},
+  );
+
+  Future<void> replyBackgroundTask(
+    String id,
+    String decision, {
+    required Map<String, Object?> expected,
+    required Map<String, Object?> payload,
+  }) => _command(
+    '/api/v2/tasks/${Uri.encodeComponent(id)}/reply',
+    body: {'decision': decision, 'expected': expected, 'payload': payload},
+  );
+
+  Future<Uint8List> downloadBackgroundArtifact(
+    String taskId,
+    String artifactId,
+  ) async {
+    final request = await _request(
+      'GET',
+      baseUri.resolve(
+        '/api/v2/tasks/${Uri.encodeComponent(taskId)}/artifacts/${Uri.encodeComponent(artifactId)}',
+      ),
+    );
+    final response = await request.close();
+    if (response.statusCode != 200) {
+      throw _httpError(
+        response.statusCode,
+        await response.transform(utf8.decoder).join(),
+      );
+    }
+    return _responseBytes(response);
+  }
 
   Future<void> pause(String runId) =>
       _command('/api/v2/runs/${Uri.encodeComponent(runId)}/pause');

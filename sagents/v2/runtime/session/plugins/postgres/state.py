@@ -75,8 +75,9 @@ class _PostgresSessionState(
         )
         self._pool = None
         self._init_lock = asyncio.Lock()
+        self._dispatch_recovery_lock = asyncio.Lock()
+        self._dispatch_recovered = False
         self._closed = False
-        self._stale_session_ids = set()
         super().__init__(**kwargs)
 
     @property
@@ -203,6 +204,37 @@ class _PostgresSessionState(
         # Every pooled connection already starts transactions in REPEATABLE READ.
         pass
 
+    async def list_dispatchable_runs(self):
+        # Active aggregates cannot be evicted, and all new writes in this
+        # single-process plugin already go through the in-memory coordinator.
+        if not self._dispatch_recovered:
+            async with self._dispatch_recovery_lock:
+                if not self._dispatch_recovered:
+                    await self._repair_stale_dispatch_projections()
+                    after = ""
+                    while after is not None:
+                        after, session_ids = await self._dispatchable_session_page(after)
+                        for session_id in session_ids:
+                            try:
+                                await self._ensure_session_loaded(session_id, missing_ok=True)
+                            except SageV2Error as exc:
+                                if exc.info.category not in {ErrorCategory.CORRUPT_STATE, ErrorCategory.UNSUPPORTED_SCHEMA}:
+                                    raise
+                                LOGGER.warning(
+                                    "scheduler.recovery.session_unreadable",
+                                    "Isolated unreadable Session during recovery",
+                                    session_id=session_id,
+                                    error_code=exc.info.code,
+                                )
+                            except (ValueError, TypeError, KeyError):
+                                LOGGER.warning(
+                                    "scheduler.recovery.session_unreadable",
+                                    "Isolated unreadable Session during recovery",
+                                    session_id=session_id,
+                                )
+                    self._dispatch_recovered = True
+        return await super().list_dispatchable_runs()
+
     async def close(self):
         self._closed = True
         await self._session_cache.close()
@@ -212,15 +244,23 @@ class _PostgresSessionState(
                 await finish_cleanup(pool.close())
 
     async def _insert_attachments(self, cursor, session_id):
-        for artifact_id, payload in self._pending_attachments(session_id):
+        for batch in self._pending_attachment_batches(session_id, max_bytes=4 << 20):
+            values = ", ".join(["(%s, %s, %s)"] * len(batch))
+            params = [value for artifact_id, payload in batch for value in (session_id, artifact_id, payload)]
             await cursor.execute(
-                f"INSERT INTO {self._table('attachments')} (session_id, artifact_id, payload) VALUES (%s, %s, %s)",
-                (session_id, artifact_id, payload),
+                f"INSERT INTO {self._table('attachments')} (session_id, artifact_id, payload) VALUES {values}",
+                params,
             )
 
     async def _write_workspace_projection(self, cursor, session_id, revision, states):
         # PostgreSQL's metadata query projects Run states directly from JSONB.
         pass
+
+    def _session_head_projection(self, revision, run_ids):
+        return {
+            "dispatch_projection_revision": revision,
+            "has_dispatchable_run": any(self._is_dispatchable_run(self._runs[rid]) for rid in run_ids),
+        }
 
     def _derived_upsert_sql(self):
         return f"""INSERT INTO {self._table("derived_state")} (session_id, namespace, "key", value)
@@ -243,6 +283,4 @@ class _PostgresSessionState(
 
     async def _prepare_session_access(self, session_id):
         await self._ensure_ready()
-        if session_id in self._stale_session_ids:
-            await self._reload_session_from_storage_locked(session_id)
-            self._stale_session_ids.discard(session_id)
+        await super()._prepare_session_access(session_id)

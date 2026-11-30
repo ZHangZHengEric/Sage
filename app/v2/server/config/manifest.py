@@ -215,6 +215,10 @@ def _runtime_capabilities(
                 "table_prefix": "",
                 **({"redis_url": settings.redis_url} if settings.redis_session_store else {}),
                 **({"key_prefix": settings.session_store_key_prefix} if settings.session_store_key_prefix else {}),
+                **(
+                    {"max_cached_bytes": settings.session_cache_max_bytes}
+                    if settings.session_cache_max_bytes is not None else {}
+                ),
             },
         )
         if settings.scheduler_plugin == "sage.scheduler.redis-distributed":

@@ -55,6 +55,7 @@ class AgentSettingsPatch(BaseModel):
     llm_provider_id: str | None = None
     fast_llm_provider_id: str | None = None
     agent_mode: Literal["simple", "fibre", "team"] | None = None
+    background_delegation: bool = False
     sub_agent_selection_mode: Literal["auto_all", "manual"] | None = None
     available_sub_agent_ids: list[str] | None = None
     max_loop_count: int | None = Field(default=None, ge=1, le=10_000)
@@ -77,6 +78,7 @@ class AgentCreate(BaseModel):
 
     name: str = Field(min_length=1, max_length=255)
     source_agent_id: str | None = None
+    preset: Literal["simple", "fibre", "fibre_background", "team"] | None = None
     settings: AgentSettingsPatch | None = None
     model_config = {"extra": "forbid"}
 

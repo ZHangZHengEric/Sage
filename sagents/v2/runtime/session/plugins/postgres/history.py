@@ -73,6 +73,59 @@ class PostgresHistoryQueries:
         )
         return SessionEventPage(tuple(events), session.last_sequence, start)
 
+    async def read_authorized_run_events(self, pairs, context):
+        """Read only selected Run events, keeping the ownership check in the read snapshot."""
+        store = self
+        pairs = tuple(dict.fromkeys(pairs))
+        if not pairs:
+            return {}
+        if len(pairs) > 200:
+            raise ValueError("invalid Run event batch")
+        sessions, runs = zip(*pairs)
+        async with store._reader_connection() as connection:
+            await store._begin_snapshot(connection)
+            async with connection.cursor() as cursor:
+                await cursor.execute(
+                    f"""
+                    SELECT s.session_id, l.identity, s.compact_state #> '{{sessions,0,owner}}'
+                    FROM unnest(%s::text[], %s::text[]) AS requested(sid,rid)
+                    JOIN {store._table('locations')} l
+                      ON l.kind='run_id' AND l.identity=requested.rid AND l.session_id=requested.sid
+                    JOIN {store._table('sessions')} s ON s.session_id=l.session_id
+                    """,
+                    (list(sessions), list(runs)),
+                )
+                owners, result = {}, {}
+                for sid, rid, owner in await cursor.fetchall():
+                    owners[sid] = _decode(owner)
+                    result[sid, rid] = []
+                if not result:
+                    return {}
+                sessions, runs = zip(*result)
+                legacy = tuple(sid for sid, owner in owners.items() if owner is None)
+                if legacy and "session.admin" not in context.actor.scopes:
+                    views = await store._read_session_views_on_connection(connection, legacy, run_ids=())
+                    for sid in legacy:
+                        if sid in views:
+                            owners[sid] = views[sid].owner
+                for owner in owners.values():
+                    store._authorize_session_owner(
+                        ActorRef.model_validate(owner) if owner is not None else None, context,
+                    )
+                await cursor.execute(
+                    f"""
+                    SELECT e.session_id,e.run_id,e.event
+                    FROM unnest(%s::text[], %s::text[]) AS requested(sid,rid)
+                    JOIN {store._table('run_events')} e ON e.run_id=requested.rid AND e.session_id=requested.sid
+                    ORDER BY e.run_id,e.run_sequence
+                    """,
+                    (list(sessions), list(runs)),
+                )
+                rows = await cursor.fetchall()
+        for sid, rid, event in rows:
+            result[sid, rid].append(RuntimeEvent.model_validate(_decode(event)))
+        return result
+
     async def latest_authorized_session_command(self, session_id, context):
         store = self
         if store.durable_history_pages:

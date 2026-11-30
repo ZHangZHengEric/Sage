@@ -449,7 +449,14 @@ class _SettingsScreenState extends State<SettingsScreen> {
     }
   }
 
-  Future<void> _createAgent({String? sourceId}) async {
+  String _agentPresetName(String preset) => switch (preset) {
+    'fibre' => 'Fibre',
+    'fibre_background' => context.l10n.text('tasks.preset'),
+    'team' => 'Team',
+    _ => context.l10n.text('settings.presetSimple'),
+  };
+
+  Future<void> _createAgent({String? sourceId, String? preset}) async {
     try {
       await _flushAgentText();
     } on Object {
@@ -460,7 +467,8 @@ class _SettingsScreenState extends State<SettingsScreen> {
     try {
       final created = sourceId == null
           ? await widget.controller.createAgent(
-              context.l10n.text('settings.newAgent'),
+              _agentPresetName(preset ?? 'simple'),
+              preset: preset,
             )
           : await widget.controller.cloneAgent(
               sourceId,
@@ -1074,13 +1082,30 @@ class _SettingsScreenState extends State<SettingsScreen> {
       title: context.l10n.text('settings.agent'),
       status: _saving,
       fillRemaining: true,
-      listAction: _SettingsActionButton(
-        key: const ValueKey('settings-agent-add'),
-        onTap: _saving || loadingSelection || _editingAgent
-            ? null
-            : _createAgent,
-        icon: const Icon(CupertinoIcons.add, size: 15),
-        label: context.l10n.text('common.add'),
+      listAction: GlassMenu(
+        menuWidth: 230,
+        autoAdjustToScreen: true,
+        settings: _glass(context),
+        triggerBuilder: (context, toggle) => _SettingsActionButton(
+          key: const ValueKey('settings-agent-add'),
+          onTap: _saving || loadingSelection || _editingAgent ? null : toggle,
+          icon: const Icon(CupertinoIcons.add, size: 15),
+          label: context.l10n.text('common.add'),
+        ),
+        items: [
+          for (final (preset, icon) in const [
+            ('simple', CupertinoIcons.person),
+            ('fibre', CupertinoIcons.arrow_right_arrow_left),
+            ('fibre_background', CupertinoIcons.clock),
+            ('team', CupertinoIcons.person_2),
+          ])
+            GlassMenuItem(
+              key: ValueKey('settings-agent-preset-$preset'),
+              title: _agentPresetName(preset),
+              icon: Icon(icon, size: 15),
+              onTap: () => _createAgent(preset: preset),
+            ),
+        ],
       ),
       action: Wrap(
         alignment: WrapAlignment.end,
@@ -1374,6 +1399,27 @@ class _SettingsScreenState extends State<SettingsScreen> {
                                 )
                               : Text(agent.agentMode),
                         ),
+                        if (agent.agentMode == 'fibre')
+                          _SettingsRow(
+                            label: context.l10n.text('tasks.enabled'),
+                            control: AbsorbPointer(
+                              absorbing: !_editingAgent,
+                              child: GlassSwitch(
+                                key: const ValueKey(
+                                  'agent-background-delegation',
+                                ),
+                                value: agent.backgroundDelegation,
+                                activeColor: Theme.of(
+                                  context,
+                                ).colorScheme.primary,
+                                settings: _glass(context),
+                                useOwnLayer: true,
+                                onChanged: (value) => _saveAgent({
+                                  'background_delegation': value,
+                                }),
+                              ),
+                            ),
+                          ),
                         if (agent.agentMode == 'fibre' ||
                             agent.agentMode == 'team')
                           _SettingsRow(
@@ -6897,8 +6943,9 @@ class _ModelSettingsState extends State<_ModelSettings> {
                         key: const ValueKey('settings-model-probe-progress'),
                         minWidth: 0,
                         color: Theme.of(context).colorScheme.primary,
-                        backgroundColor:
-                            Theme.of(context).colorScheme.outlineVariant,
+                        backgroundColor: Theme.of(
+                          context,
+                        ).colorScheme.outlineVariant,
                         value: _probeTotal == 0
                             ? null
                             : _probeCompleted / _probeTotal,

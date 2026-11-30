@@ -10,6 +10,7 @@ class _ThreadPanel extends StatefulWidget {
     required this.onToggleRail,
     required this.onToggleWorkspace,
     required this.onOpenPlan,
+    required this.onOpenBackgroundTask,
     this.compact = false,
   });
 
@@ -20,6 +21,7 @@ class _ThreadPanel extends StatefulWidget {
   final VoidCallback onToggleWorkspace;
   final bool compact;
   final ValueChanged<String> onOpenPlan;
+  final ValueChanged<BackgroundTask> onOpenBackgroundTask;
 
   final ValueChanged<ReplayHtmlFrame?> onReplayFrame;
 
@@ -29,6 +31,118 @@ class _ThreadPanel extends StatefulWidget {
 
 class _ThreadPanelState extends State<_ThreadPanel> {
   bool _replaying = false;
+  Timer? _taskTimer;
+  bool _loadingTasks = false;
+  bool _taskRefreshPending = false;
+  RuntimeActivity? _lastSubmission;
+  List<BackgroundTask> _backgroundTasks = const [];
+  BackgroundTask? _inspectedTask;
+  bool _workerLoadFailed = false;
+
+  @override
+  void initState() {
+    super.initState();
+    unawaited(_refreshTasks());
+    _taskTimer = Timer.periodic(
+      const Duration(seconds: 4),
+      (_) => unawaited(_refreshTasks()),
+    );
+  }
+
+  @override
+  void didUpdateWidget(covariant _ThreadPanel oldWidget) {
+    super.didUpdateWidget(oldWidget);
+    final conversation = widget.controller.selectedConversation;
+    if (conversation == null || conversation.runId.isEmpty) return;
+    final submission = conversation.processPanels.reversed
+        .takeWhile((panel) => panel.runId == conversation.runId)
+        .expand((panel) => panel.activities.reversed)
+        .where(
+          (activity) =>
+              activity.label == 'sys_submit_background_tasks' &&
+              !activity.active &&
+              !activity.failed &&
+              activity.result.isNotEmpty,
+        )
+        .firstOrNull;
+    if (submission == null || identical(submission, _lastSubmission)) return;
+    _lastSubmission = submission;
+    unawaited(_refreshTasks());
+  }
+
+  @override
+  void dispose() {
+    _taskTimer?.cancel();
+    super.dispose();
+  }
+
+  Future<void> _refreshTasks() async {
+    if (!mounted) return;
+    final worker = widget.controller.selectedDisplayConversation;
+    if (worker != null && worker.backgroundTaskState != null) {
+      if (!_loadingTasks) await _refreshWorker(worker);
+      return;
+    }
+    final conversation = widget.controller.selectedConversation;
+    final sessionId = conversation?.sessionId;
+    if (sessionId == null ||
+        conversation == null ||
+        widget.controller.viewingSubSession) {
+      return;
+    }
+    if (_loadingTasks) {
+      _taskRefreshPending = true;
+      return;
+    }
+    _loadingTasks = true;
+    try {
+      final page = await widget.controller.backgroundTasks(
+        sessionId: sessionId,
+      );
+      if (!mounted || widget.controller.selectedConversation != conversation)
+        return;
+      final current = _backgroundTasks;
+      final next = page.items;
+      if (next.length != current.length ||
+          next.indexed.any((entry) {
+            final previous = current[entry.$1];
+            final task = entry.$2;
+            return previous.id != task.id ||
+                previous.cursor != task.cursor ||
+                previous.deliveryRunId != task.deliveryRunId ||
+                previous.deliveryMessages.lastOrNull?.id !=
+                    task.deliveryMessages.lastOrNull?.id;
+          })) {
+        setState(() => _backgroundTasks = next);
+      }
+      widget.controller.observeBackgroundDeliveries(conversation, next);
+    } on Object {
+      // The conversation remains usable while the sidecar reconnects.
+    } finally {
+      _loadingTasks = false;
+      if (mounted && _taskRefreshPending) {
+        _taskRefreshPending = false;
+        unawaited(_refreshTasks());
+      }
+    }
+  }
+
+  Future<void> _refreshWorker(Conversation worker) async {
+    _loadingTasks = true;
+    try {
+      final task = await widget.controller.backgroundTask(worker.runId);
+      if (!mounted || !identical(widget.controller.selectedDisplayConversation, worker)) return;
+      setState(() {
+        _inspectedTask = task;
+        _workerLoadFailed = false;
+      });
+      await widget.controller.loadBackgroundSessionEvents(worker, task);
+    } on Object {
+      if (mounted) setState(() => _workerLoadFailed = true);
+    } finally {
+      _loadingTasks = false;
+    }
+  }
 
   @override
   Widget build(BuildContext context) {
@@ -36,9 +150,24 @@ class _ThreadPanelState extends State<_ThreadPanel> {
     final conversation = controller.selectedDisplayConversation;
     if (conversation == null) return const SizedBox.shrink();
     final readOnly = controller.viewingSubSession;
+    final activeTasks = readOnly
+        ? const <BackgroundTask>[]
+        : _backgroundTasks
+              .where((task) => task.active)
+              .toList();
+    final inspectedTask = _inspectedTask;
+    final backgroundWorker = conversation.backgroundTaskState != null;
     final interaction = conversation.pendingInteraction;
     final interactionCard =
-        interaction != null && !_isInlineQuestionnaire(interaction)
+        backgroundWorker && inspectedTask != null && inspectedTask.interaction != null
+        ? _BackgroundTaskInteraction(
+            key: ValueKey(inspectedTask.interaction!.id),
+            task: inspectedTask,
+            interaction: inspectedTask.interaction!,
+            controller: controller,
+            onChanged: _refreshTasks,
+          )
+        : !backgroundWorker && interaction != null && !_isInlineQuestionnaire(interaction)
         ? _InteractionCard(
             key: ValueKey(interaction.id),
             interaction: interaction,
@@ -63,7 +192,16 @@ class _ThreadPanelState extends State<_ThreadPanel> {
             workspaceCollapsed: widget.workspaceCollapsed,
             onToggleRail: widget.onToggleRail,
             onToggleWorkspace: widget.onToggleWorkspace,
+            onOpenTask: inspectedTask == null
+                ? null
+                : () => widget.onOpenBackgroundTask(inspectedTask),
           ),
+          if (_workerLoadFailed)
+            _TaskButton(
+              label: context.l10n.text('tasks.retry'),
+              onTap: _refreshTasks,
+              compact: true,
+            ),
           if (_replaying)
             Expanded(
               child: _ConversationReplay(
@@ -75,6 +213,12 @@ class _ThreadPanelState extends State<_ThreadPanel> {
                   setState(() => _replaying = false);
                 },
               ),
+            )
+          else if (backgroundWorker && conversation.messages.isEmpty)
+            Expanded(
+              child: _workerLoadFailed
+                  ? const SizedBox.shrink()
+                  : const Center(child: CircularProgressIndicator()),
             )
           else if (conversation.messages.isEmpty &&
               conversation.pendingInteraction == null)
@@ -118,12 +262,17 @@ class _ThreadPanelState extends State<_ThreadPanel> {
               child: _MessageList(
                 controller: controller,
                 conversation: conversation,
+                readOnly: backgroundWorker,
+                backgroundTasks: readOnly
+                    ? const []
+                    : _backgroundTasks.where((task) => !task.active).toList(),
+                onOpenBackgroundTask: widget.onOpenBackgroundTask,
                 subSessions:
                     controller.selectedConversation?.subSessions ?? const [],
               ),
             ),
             ?interactionCard,
-            if (_isPlanApproval(conversation.pendingInteraction))
+            if (!backgroundWorker && _isPlanApproval(conversation.pendingInteraction))
               Center(
                 child: ConstrainedBox(
                   constraints: const BoxConstraints(maxWidth: 680),
@@ -150,6 +299,46 @@ class _ThreadPanelState extends State<_ThreadPanel> {
                       onReply: readOnly
                           ? controller.replyDisplayInteraction
                           : controller.replyInteraction,
+                    ),
+                  ),
+                ),
+              ),
+            if (activeTasks.isNotEmpty)
+              Center(
+                child: ConstrainedBox(
+                  constraints: BoxConstraints(
+                    maxWidth: 820,
+                    maxHeight: min(
+                      224.0,
+                      MediaQuery.sizeOf(context).height * (widget.compact ? .16 : .28),
+                    ),
+                  ),
+                  child: SingleChildScrollView(
+                    key: const ValueKey('background-approval-shelf'),
+                    primary: false,
+                    padding: const EdgeInsets.symmetric(horizontal: 34),
+                    child: Column(
+                      children: [
+                        for (final task in activeTasks)
+                          Padding(
+                            padding: const EdgeInsets.only(bottom: 6),
+                            child: task.interaction?.type == 'approval'
+                                ? _BackgroundTaskInteraction(
+                                    key: ValueKey('background-approval:${task.id}:${task.interaction!.id}'),
+                                    task: task,
+                                    interaction: task.interaction!,
+                                    controller: controller,
+                                    onChanged: _refreshTasks,
+                                    inline: true,
+                                    onOpenTask: () => widget.onOpenBackgroundTask(task),
+                                  )
+                                : _BackgroundTaskCard(
+                                    task: task,
+                                    onOpen: () => widget.onOpenBackgroundTask(task),
+                                    showActivity: true,
+                                  ),
+                          ),
+                      ],
                     ),
                   ),
                 ),
@@ -189,6 +378,7 @@ class _ThreadHeader extends StatelessWidget {
     required this.workspaceCollapsed,
     required this.onToggleRail,
     required this.onToggleWorkspace,
+    this.onOpenTask,
   });
 
   final WorkspaceController controller;
@@ -199,6 +389,7 @@ class _ThreadHeader extends StatelessWidget {
   final bool workspaceCollapsed;
   final VoidCallback onToggleRail;
   final VoidCallback onToggleWorkspace;
+  final VoidCallback? onOpenTask;
 
   @override
   Widget build(BuildContext context) {
@@ -237,11 +428,19 @@ class _ThreadHeader extends StatelessWidget {
             ),
           ),
         ),
-        if (conversation.status != RunStatus.idle) ...[
+        if (conversation.backgroundTaskState case final state?) ...[
+          Text(context.l10n.text('tasks.$state')),
+          if (onOpenTask != null)
+            _HeaderIconButton(
+              icon: CupertinoIcons.ellipsis,
+              tooltip: context.l10n.text('tasks.title'),
+              onTap: onOpenTask!,
+            ),
+        ] else if (conversation.status != RunStatus.idle) ...[
           _RunStatusChip(status: conversation.status),
           const SizedBox(width: 4),
         ],
-        if ({
+        if (conversation.backgroundTaskState == null && {
           RunStatus.starting,
           RunStatus.running,
         }.contains(conversation.status))
@@ -249,13 +448,14 @@ class _ThreadHeader extends StatelessWidget {
             icon: CupertinoIcons.pause,
             onTap: controller.pause,
           ),
-        if (conversation.status == RunStatus.suspended &&
+        if (conversation.backgroundTaskState == null &&
+            conversation.status == RunStatus.suspended &&
             conversation.pendingInteraction == null)
           _HeaderIconButton(
             icon: CupertinoIcons.play,
             onTap: controller.resume,
           ),
-        if ({
+        if (conversation.backgroundTaskState == null && {
           RunStatus.starting,
           RunStatus.running,
           RunStatus.suspending,
@@ -295,6 +495,8 @@ class _MessageList extends StatefulWidget {
     required this.controller,
     required this.conversation,
     this.subSessions = const [],
+    this.backgroundTasks = const [],
+    this.onOpenBackgroundTask,
     this.readOnly = false,
     this.replayNow,
   });
@@ -302,6 +504,8 @@ class _MessageList extends StatefulWidget {
   final WorkspaceController controller;
   final Conversation conversation;
   final List<Conversation> subSessions;
+  final List<BackgroundTask> backgroundTasks;
+  final ValueChanged<BackgroundTask>? onOpenBackgroundTask;
   final bool readOnly;
   final DateTime Function()? replayNow;
 
@@ -384,12 +588,15 @@ class _MessageListState extends State<_MessageList> {
               '${value.pendingInteraction?.id ?? ''}',
         )
         .join('|');
+    final taskSignature = widget.backgroundTasks
+        .map((task) => '${task.id}:${task.cursor}')
+        .join('|');
     final interaction = conversation.pendingInteraction;
     final interactionSignature = interaction == null
         ? ''
         : '${interaction.id}:${interaction.type}:${interaction.payload.hashCode}';
     return '$messageSignature:$processSignature:$subSessionSignature:'
-        '${conversation.thinking}:$interactionSignature';
+        '${conversation.thinking}:$interactionSignature:$taskSignature';
   }
 
   void _handleScroll() {
@@ -649,6 +856,14 @@ class _MessageListState extends State<_MessageList> {
   @override
   Widget build(BuildContext context) {
     final children = <Widget>[];
+    final shownTaskIds = <String>{};
+    void addBackgroundTask(BackgroundTask task) {
+      final open = widget.onOpenBackgroundTask;
+      if (open == null || !shownTaskIds.add(task.id)) return;
+      children.add(
+        _BackgroundTaskCard(task: task, onOpen: () => open(task)),
+      );
+    }
     final attachedPanelIds = <String>{};
     final supersededUi = supersededOpenUiMessages(conversation.messages);
     final pendingInteraction = conversation.pendingInteraction;
@@ -667,6 +882,19 @@ class _MessageListState extends State<_MessageList> {
         questionnairePanelId.isNotEmpty &&
         message.role == 'assistant' &&
         _panelForMessage(message)?.id == questionnairePanelId;
+    final visibleMessageIds = {
+      for (final message in conversation.messages)
+        if (!message.processOnly &&
+            !hiddenByQuestionnaire(message) &&
+            !supersededUi.contains(message.id))
+          message.id,
+    };
+    final completionAnchors = {
+      for (final task in widget.backgroundTasks)
+        task.id: task.deliveryMessages.reversed
+            .where((message) => visibleMessageIds.contains(message.id))
+            .firstOrNull?.id,
+    };
     Widget questionnaireCard() => IgnorePointer(
       ignoring:
           widget.readOnly ||
@@ -720,6 +948,13 @@ class _MessageListState extends State<_MessageList> {
           supersededUi.contains(message.id)) {
         continue;
       }
+      for (final task in widget.backgroundTasks) {
+        final completedAt = task.updatedAt;
+        if (completionAnchors[task.id] == null &&
+            completedAt != null && completedAt.isBefore(message.createdAt)) {
+          addBackgroundTask(task);
+        }
+      }
       final panel = message.role == 'assistant'
           ? _panelForMessage(message)
           : null;
@@ -759,6 +994,9 @@ class _MessageListState extends State<_MessageList> {
           ),
         ),
       );
+      for (final task in widget.backgroundTasks) {
+        if (completionAnchors[task.id] == message.id) addBackgroundTask(task);
+      }
       final attachedPanels = conversation.processPanels
           .where(
             (value) =>
@@ -832,6 +1070,12 @@ class _MessageListState extends State<_MessageList> {
     if (inlineQuestionnaire != null && !questionnaireInserted) {
       children.add(questionnaireCard());
       children.add(const SizedBox(height: 26));
+    }
+    for (final task in widget.backgroundTasks) {
+      if (!shownTaskIds.contains(task.id)) {
+        addBackgroundTask(task);
+        children.add(const SizedBox(height: 12));
+      }
     }
     final jumpTargets = _jumpTargets();
     final activeJumpMessageIndex =
@@ -938,7 +1182,9 @@ class _MessageListState extends State<_MessageList> {
     final parentSessionId = conversation.sessionId;
     final values = <Conversation>[
       for (final value in widget.subSessions)
-        if (value.parentSessionId == parentSessionId &&
+        if (value.backgroundTaskState == null &&
+            !widget.backgroundTasks.any((task) => task.id == value.runId) &&
+            value.parentSessionId == parentSessionId &&
             (panel.runId.isEmpty || value.parentRunId == panel.runId))
           value,
     ];

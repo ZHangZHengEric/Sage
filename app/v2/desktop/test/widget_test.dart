@@ -28,6 +28,7 @@ import 'package:sage_desktop_v2/src/ui/file_preview.dart';
 import 'package:sage_desktop_v2/src/ui/shared/desktop_notice.dart';
 import 'package:sage_desktop_v2/src/ui/tool_activity_presentation.dart';
 import 'package:sage_desktop_v2/src/ui/usage_overview.dart';
+import 'package:sage_desktop_v2/src/ui/workspace_panels/workspace_panel_plugin.dart';
 
 class _DesktopPluginApi extends _FakeApi {
   final events = StreamController<Map<String, Object?>>();
@@ -271,6 +272,7 @@ class _FakeApi extends V2ApiClient {
   final _sessionTreeEvents = StreamController<Map<String, Object?>>.broadcast();
   Map<String, Object?>? lastAgentPatch;
   String? lastCreatedAgentName;
+  String? lastCreatedAgentPreset;
   Map<String, Object?>? lastModelPatch;
   Map<String, Object?>? lastModelCreate;
   Map<String, Object?>? lastModelCapabilityDraft;
@@ -453,6 +455,16 @@ class _FakeApi extends V2ApiClient {
       availableTools: const ['read_file'],
       availableSkills: const [],
     );
+  }
+
+  @override
+  Future<AgentConfiguration> createAgentFromPreset(String name, String preset) async {
+    lastCreatedAgentPreset = preset;
+    final created = await createAgent(name);
+    return created.applyPatch({
+      'agent_mode': preset == 'fibre_background' ? 'fibre' : preset,
+      'background_delegation': preset == 'fibre_background',
+    });
   }
 
   @override
@@ -1226,6 +1238,200 @@ class _SteeringProcessApi extends _ControlledProcessApi {
   }
 }
 
+class _BackgroundActivityApi extends _FakeApi {
+  String state = 'running';
+  bool hasTask = true;
+  String? instruction;
+  String? decision;
+  final requestedSessions = <String?>[];
+
+  Map<String, Object?> get _task => {
+    'task_id': 'worker_run',
+    'source_session_id': 'source_session',
+    'title': '检查延迟',
+    'summary': '已读取请求记录',
+    'latest_activity': {
+      'tool_name': 'file_read',
+      'type': 'tool.call.succeeded',
+      'at': '2026-11-30T10:10:00Z',
+    },
+    'state': state,
+    if (state == 'completed') 'result_text': '## 交付完成\n\n**验证通过**',
+    'cursor': state == 'running' ? 2 : 3,
+    if (state == 'waiting_for_user') ...{
+      'interaction_expected': {'interaction_id': 'worker_approval', 'revision': 3},
+      'interaction': {
+        'interaction_id': 'worker_approval',
+        'interaction_type': 'approval',
+        'allowed_decisions': ['approve'],
+      },
+    },
+  };
+
+  @override
+  Future<BackgroundTaskPage> listBackgroundTasks({
+    String? sessionId,
+    String? cursor,
+  }) async {
+    requestedSessions.add(sessionId);
+    return BackgroundTaskPage.fromJson({
+      'items': [if (hasTask && sessionId == 'source_session') _task],
+    });
+  }
+
+  @override
+  Future<BackgroundTask> getBackgroundTask(String id) async =>
+      BackgroundTask.fromJson(_task);
+
+  @override
+  Future<void> updateBackgroundTask(
+    String id,
+    String requestId,
+    String text,
+  ) async {
+    expect(id, 'worker_run');
+    instruction = text;
+  }
+
+  @override
+  Future<void> stopBackgroundTask(String id, String requestId) async {
+    expect(id, 'worker_run');
+    state = 'cancelled';
+  }
+
+  @override
+  Future<void> replyBackgroundTask(
+    String id,
+    String decision, {
+    required Map<String, Object?> expected,
+    required Map<String, Object?> payload,
+  }) async {
+    expect(id, 'worker_run');
+    expect(expected, {'interaction_id': 'worker_approval', 'revision': 3});
+    this.decision = decision;
+    state = 'running';
+  }
+}
+
+class _BackgroundSubmissionApi extends _ControlledProcessApi {
+  bool accepted = false;
+  bool awaitingApproval = false;
+  bool completed = false;
+  String? decision;
+  int workerHistoryRequests = 0;
+
+  @override
+  Future<BackgroundTaskPage> listBackgroundTasks({
+    String? sessionId,
+    String? cursor,
+  }) async => BackgroundTaskPage.fromJson({
+    'items': [
+      if (accepted && sessionId == 'session_tool_shimmer')
+        {
+          'task_id': 'background_worker',
+          'session_id': 'worker_session',
+          'source_session_id': sessionId,
+          'tool_call_id': 'call_delegate',
+          'title': '生成小游戏',
+          'summary': '',
+          'state': completed
+              ? 'completed'
+              : awaitingApproval ? 'waiting_for_user' : 'running',
+          'cursor': completed ? 4 : (decision != null ? 3 : (awaitingApproval ? 2 : 1)),
+          if (completed)
+            'delivery_messages': [
+              {
+                'id': 'task-completion-notice',
+                'text': '小游戏已完成。',
+                'created_at': '2030-01-01T12:00:00Z',
+              },
+            ],
+          if (awaitingApproval) ...{
+            'interaction_expected': {'interaction_id': 'inline_approval', 'revision': 2},
+            'interaction': {
+              'interaction_id': 'inline_approval',
+              'interaction_type': 'approval',
+              'allowed_decisions': ['approve_once', 'approve_and_remember', 'deny'],
+              'payload': {
+                'tool_name': 'execute_shell_command',
+                'arguments': {'command': 'wc -l ./index.html'},
+              },
+            },
+          },
+        },
+    ],
+  });
+
+  @override
+  Future<BackgroundTask> getBackgroundTask(String id) async => BackgroundTask.fromJson({
+    'task_id': id,
+    'session_id': 'worker_session',
+    'source_session_id': 'session_tool_shimmer',
+    'title': '生成小游戏',
+    'brief': '创建一个单页小游戏，并运行本地验证。',
+    'summary': '',
+    'state': 'running',
+    'cursor': 3,
+  });
+
+  @override
+  Future<List<Map<String, Object?>>> getWorkerSessionEvents(
+    String sessionId, {
+    required int afterSequence,
+    required int limit,
+  }) async {
+    expect(sessionId, 'worker_session');
+    workerHistoryRequests++;
+    return [
+      if (afterSequence < 2)
+        {
+          'type': 'tool.call.started',
+          'run_id': 'background_worker',
+          'session_id': 'worker_session',
+          'run_sequence': 2,
+          'session_sequence': 2,
+          'data': {
+            'tool_call_id': 'worker_file_read',
+            'tool_name': 'file_read',
+            'arguments': {'file_path': 'index.html'},
+          },
+        },
+      if (afterSequence < 3)
+        {
+          'type': 'item.completed',
+          'run_id': 'background_worker',
+          'session_id': 'worker_session',
+          'run_sequence': 3,
+          'session_sequence': 3,
+          'data': {
+            'item': {
+              'data': {
+                'kind': 'tool_result',
+                'tool_call_id': 'worker_file_read',
+                'content': [
+                  {'kind': 'text', 'text': '读取了 index.html'},
+                ],
+              },
+            },
+          },
+        },
+    ];
+  }
+
+  @override
+  Future<void> replyBackgroundTask(
+    String id,
+    String decision, {
+    required Map<String, Object?> expected,
+    required Map<String, Object?> payload,
+  }) async {
+    expect(id, 'background_worker');
+    expect(expected, {'interaction_id': 'inline_approval', 'revision': 2});
+    this.decision = decision;
+    awaitingApproval = false;
+  }
+}
+
 class _QuestionnaireRetryApi extends _FakeApi {
   final starts = <Map<String, Object?>>[];
   @override
@@ -1370,7 +1576,7 @@ class _ControlledProcessApi extends _FakeApi {
     });
   }
 
-  void emitRunningTool() {
+  void emitRunningTool({String tool = 'sys_team_delegate_task'}) {
     _events
       ..add({
         'kind': 'stream.opened',
@@ -1399,7 +1605,7 @@ class _ControlledProcessApi extends _FakeApi {
         'data': {
           'kind': 'tool',
           'tool_call_id': 'call_delegate',
-          'tool_name': 'sys_team_delegate_task',
+          'tool_name': tool,
           'state': 'proposed',
           'arguments': {'agent_id': 'agent_review', 'task': '检查实现'},
         },
@@ -1414,7 +1620,7 @@ class _ControlledProcessApi extends _FakeApi {
         'data': {
           'kind': 'tool',
           'tool_call_id': 'call_delegate',
-          'tool_name': 'sys_team_delegate_task',
+          'tool_name': tool,
           'state': 'started',
         },
       });
@@ -1437,14 +1643,61 @@ class _ControlledProcessApi extends _FakeApi {
     });
   }
 
-  Future<void> finishToolRun() async {
+  void emitBackgroundReply() {
+    _events.add({
+      'protocol_version': 'sage.runtime/v2',
+      'type': 'message.delta',
+      'run_id': 'run_tool_shimmer',
+      'session_id': 'session_tool_shimmer',
+      'turn_id': 'turn_tool_shimmer',
+      'item_id': 'opening_reply',
+      'run_sequence': 4,
+      'data': {
+        'kind': 'item',
+        'operation': 'delta',
+        'delta': '我会把小游戏的制作交给执行者。',
+        'display_in_conversation': true,
+      },
+    });
+  }
+
+  void emitBackgroundSubmission() {
+    _events.add({
+      'protocol_version': 'sage.runtime/v2',
+      'type': 'item.completed',
+      'run_id': 'run_tool_shimmer',
+      'session_id': 'session_tool_shimmer',
+      'turn_id': 'turn_tool_shimmer',
+      'run_sequence': 5,
+      'data': {
+        'item': {
+          'data': {
+            'kind': 'tool_result',
+            'tool_call_id': 'call_delegate',
+            'content': [
+              {
+                'kind': 'json',
+                'value': {
+                  'tasks': [
+                    {'task_id': 'background_worker', 'title': '生成小游戏'},
+                  ],
+                },
+              },
+            ],
+          },
+        },
+      },
+    });
+  }
+
+  Future<void> finishToolRun({int sequence = 5}) async {
     _events.add({
       'protocol_version': 'sage.runtime/v2',
       'type': 'run.completed',
       'run_id': 'run_tool_shimmer',
       'session_id': 'session_tool_shimmer',
       'turn_id': 'turn_tool_shimmer',
-      'run_sequence': 5,
+      'run_sequence': sequence,
       'data': {'kind': 'run', 'state': 'completed'},
     });
     await _events.close();
@@ -1617,7 +1870,7 @@ class _SessionTreeApi extends _ControlledProcessApi {
   Stream<Map<String, Object?>> subscribeSessionTree(String sessionId) =>
       _treeEvents.stream;
 
-  void emitChildSession() {
+  void emitChildSession({bool background = false}) {
     _treeEvents
       ..add({
         'kind': 'session.discovered',
@@ -1636,6 +1889,7 @@ class _SessionTreeApi extends _ControlledProcessApi {
         'agent_id': 'agent_review',
         'parent_run_id': 'run_controlled',
         'parent_tool_call_id': 'call_delegate',
+        if (background) 'invocation_mode': 'background_delegation',
         'task_name': '检查快速排序',
         'original_task': '实现并验证快速排序',
       })
@@ -2498,6 +2752,21 @@ Future<WorkspaceController> _controller({_FakeApi? api}) async {
     preferencesLoader: SharedPreferences.getInstance,
   );
   return value;
+}
+
+WorkspaceController _backgroundPanelController(_BackgroundActivityApi api) {
+  SharedPreferences.setMockInitialValues({
+    'sage.desktop_v2.conversations.v1': jsonEncode({
+      WorkspaceController.agentWorkspaceId: [
+        {'id': 'source-chat', 'session_id': 'source_session', 'title': '原会话'},
+        {'id': 'other-chat', 'session_id': 'other_session', 'title': '另一个会话'},
+      ],
+    }),
+  });
+  return _newController(
+    api: api,
+    preferencesLoader: SharedPreferences.getInstance,
+  );
 }
 
 Future<TestGesture> _hoverFileTreeRow(WidgetTester tester, String path) async {
@@ -6880,6 +7149,183 @@ void main() {
     expect(find.text('9s'), findsOneWidget);
   });
 
+  test('recovered background reply promotes a cached message exactly once', () async {
+    final controller = await _controller(api: _FakeApi());
+    addTearDown(() => _disposeController(controller));
+    if (controller.selectedConversation == null) controller.createConversation();
+    final origin = controller.selectedConversation!;
+    origin
+      ..runId = 'legacy-delivery'
+      ..status = RunStatus.failed;
+    origin.messages.add(ChatMessage(
+      id: 'stored-reply',
+      role: 'assistant',
+      text: '未显示的回报',
+      processOnly: true,
+      interrupted: true,
+    ));
+    final task = BackgroundTask.fromJson({
+      'task_id': 'worker',
+      'source_session_id': 'parent',
+      'title': '后台任务',
+      'state': 'completed',
+      'summary': '',
+      'cursor': 4,
+      'delivery_run_id': 'legacy-delivery',
+      'delivery_messages': [
+        {'id': 'stored-reply', 'text': '任务已经完成'},
+      ],
+    });
+
+    controller.observeBackgroundDeliveries(origin, [task]);
+    controller.observeBackgroundDeliveries(origin, [task]);
+    final reply = origin.messages.where((message) => message.id == 'stored-reply').single;
+    expect(reply.text, '任务已经完成');
+    expect(reply.processOnly, isFalse);
+    expect(reply.interrupted, isFalse);
+    expect(origin.status, RunStatus.completed);
+    origin.messages.add(ChatMessage(
+      id: 'legacy-fallback',
+      role: 'assistant',
+      text: '后台任务「后台任务」已完成。',
+    ));
+    final failedDelivery = BackgroundTask.fromJson({
+      'task_id': 'other-worker',
+      'source_session_id': 'parent',
+      'title': '另一个后台任务',
+      'state': 'completed',
+      'summary': '结果保留在任务详情',
+      'cursor': 4,
+      'delivery_run_id': 'failed-delivery',
+      'delivery_finished': true,
+      'hidden_delivery_message_ids': ['legacy-fallback'],
+    });
+    controller.observeBackgroundDeliveries(origin, [failedDelivery]);
+    controller.observeBackgroundDeliveries(origin, [failedDelivery]);
+    expect(origin.messages, [reply]);
+    expect(origin.runId, 'legacy-delivery');
+  });
+
+  testWidgets('background submission shows its card before the parent ends', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1200, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final api = _BackgroundSubmissionApi();
+    final controller = await _controller(api: api);
+    addTearDown(() => _disposeController(controller));
+
+    await tester.pumpWidget(SageDesktopV2App(controller: controller));
+    await tester.pumpAndSettle();
+    await tester.enterText(
+      find.byKey(const ValueKey('agent-composer')),
+      '生成小游戏',
+    );
+    await tester.tap(find.byKey(const ValueKey('send-button')));
+    await tester.pump();
+    api.emitRunningTool(tool: 'sys_submit_background_tasks');
+    await tester.pump(const Duration(milliseconds: 20));
+    final card = find.descendant(
+      of: find.byKey(const ValueKey('thread-repaint-boundary')),
+      matching: find.byKey(const ValueKey('background-task:background_worker')),
+    );
+    expect(card, findsNothing);
+    api.emitBackgroundReply();
+    await tester.pump(const Duration(milliseconds: 20));
+    expect(
+      find.text('我会把小游戏的制作交给执行者。', findRichText: true),
+      findsOneWidget,
+    );
+    expect(card, findsNothing);
+
+    api.accepted = true;
+    api.emitBackgroundSubmission();
+    await tester.pump(const Duration(milliseconds: 20));
+    await tester.pump();
+    expect(card, findsOneWidget);
+    expect(controller.selectedConversation?.status, RunStatus.running);
+
+    await api.finishToolRun(sequence: 6);
+    await tester.pumpAndSettle();
+    expect(card, findsOneWidget);
+    expect(controller.selectedConversation?.status, RunStatus.completed);
+    api.awaitingApproval = true;
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+    final approval = find.byKey(
+      const ValueKey('background-approval:background_worker:inline_approval'),
+    );
+    expect(approval, findsOneWidget);
+    expect(find.byType(Dialog), findsNothing);
+    final shelf = find.byKey(const ValueKey('background-approval-shelf'));
+    final composer = find.byKey(const ValueKey('agent-composer'));
+    expect(find.descendant(of: shelf, matching: approval), findsOneWidget);
+    expect(tester.getBottomLeft(shelf).dy, lessThan(tester.getTopLeft(composer).dy));
+    final allow = find.byKey(const ValueKey('interaction-submit-approve_once'));
+    final deny = find.byKey(const ValueKey('interaction-submit-deny'));
+    expect(tester.getCenter(allow).dy, closeTo(tester.getCenter(deny).dy, 1));
+    expect(tester.getSize(allow).width, lessThan(128));
+    expect(tester.getSize(deny).width, lessThan(128));
+    expect(tester.getSize(allow).height, 32);
+    final preview = find.byKey(
+      const ValueKey('inline-background-approval-preview'),
+    );
+    expect(preview, findsNothing);
+    await tester.ensureVisible(approval);
+    await tester.tap(find.byKey(
+      const ValueKey('inline-background-approval-preview-toggle'),
+    ));
+    await tester.pumpAndSettle();
+    expect(preview, findsOneWidget);
+    expect(tester.widget<SelectableText>(preview).data, 'wc -l ./index.html');
+    await tester.ensureVisible(allow);
+    await tester.tap(allow);
+    await tester.pumpAndSettle();
+    expect(api.decision, 'approve_once');
+    expect(approval, findsNothing);
+    expect(find.descendant(of: shelf, matching: card), findsOneWidget);
+    expect(controller.selectedConversation?.status, RunStatus.completed);
+    final workerRow = find.byKey(const ValueKey('sub-session-tile:worker_session'));
+    expect(workerRow, findsOneWidget);
+    expect(find.descendant(of: workerRow, matching: find.text('运行中')), findsOneWidget);
+    expect(api.workerHistoryRequests, 0);
+    await tester.tap(workerRow);
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 100));
+    final worker = controller.selectedDisplayConversation!;
+    expect(worker.sessionId, 'worker_session');
+    expect(worker.messages.single.text, '创建一个单页小游戏，并运行本地验证。');
+    expect(worker.processPanels.single.activities.single.label, 'file_read');
+    expect(worker.processPanels.single.activities.single.result, '读取了 index.html');
+    expect(api.workerHistoryRequests, 1);
+    expect(worker.toJson().containsKey('process_panels'), isFalse);
+    expect(worker.toJson().containsKey('messages'), isFalse);
+
+    final origin = controller.selectedConversation!;
+    origin.messages.add(ChatMessage(
+      id: 'later-message',
+      role: 'user',
+      text: '之后再问的问题',
+      createdAt: DateTime.utc(2030, 1, 1, 13),
+    ));
+    api.completed = true;
+    await controller.selectConversation(controller.selectedGroupId, origin.id);
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+    expect(shelf, findsNothing);
+    final completion = find.byKey(const ValueKey('task-completion-notice'));
+    final later = find.byKey(const ValueKey('later-message'));
+    await tester.ensureVisible(card);
+    expect(tester.getTopLeft(card).dy, greaterThan(tester.getTopLeft(completion).dy));
+    expect(tester.getTopLeft(card).dy, lessThan(tester.getTopLeft(later).dy));
+    await tester.tap(card);
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('background-task-detail-panel')), findsOneWidget);
+    expect(find.byType(Dialog), findsNothing);
+  });
+
   testWidgets('active tool text shimmers until the tool completes', (
     tester,
   ) async {
@@ -6936,6 +7382,38 @@ void main() {
     await api.finishToolRun();
     await tester.pumpAndSettle();
   });
+
+  testWidgets(
+    'background discovery keeps a lightweight child and ignores its replay',
+    (tester) async {
+      final api = _SessionTreeApi();
+      final controller = await _controller(api: api);
+      addTearDown(() => _disposeController(controller));
+
+      await tester.pumpWidget(SageDesktopV2App(controller: controller));
+      await tester.pumpAndSettle();
+      await tester.enterText(
+        find.byKey(const ValueKey('agent-composer')),
+        '委派后台任务',
+      );
+      await tester.tap(find.byKey(const ValueKey('send-button')));
+      await tester.pump();
+      api.emitRunningProcess();
+      await tester.pump(const Duration(milliseconds: 20));
+      api.emitChildSession();
+      await tester.pump(const Duration(milliseconds: 20));
+      expect(controller.selectedConversation?.subSessions, hasLength(1));
+
+      api.emitChildSession(background: true);
+      await tester.pump(const Duration(milliseconds: 20));
+      final worker = controller.selectedConversation!.subSessions.single;
+      expect(worker.backgroundTaskState, 'running');
+      expect(worker.messages, isEmpty);
+      expect(worker.processPanels, isEmpty);
+      expect(find.text('正在检查分区逻辑。'), findsNothing);
+      await tester.pumpWidget(const SizedBox());
+    },
+  );
 
   testWidgets(
     'session tree reconnects and shows child messages in the parent flow',
@@ -9960,6 +10438,159 @@ void main() {
     );
   });
 
+  for (final brightness in Brightness.values) {
+    testWidgets('background task status and controls in ${brightness.name}', (
+      tester,
+    ) async {
+      tester.view.physicalSize = const Size(1200, 800);
+      tester.view.devicePixelRatio = 1;
+      tester.platformDispatcher.platformBrightnessTestValue = brightness;
+      addTearDown(tester.view.resetPhysicalSize);
+      addTearDown(tester.view.resetDevicePixelRatio);
+      addTearDown(tester.platformDispatcher.clearPlatformBrightnessTestValue);
+      final api = _BackgroundActivityApi();
+      final controller = _backgroundPanelController(api);
+      addTearDown(() => _disposeController(controller));
+      await tester.pumpWidget(SageDesktopV2App(controller: controller));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('background-tasks-button')));
+      await tester.pumpAndSettle();
+      expect(find.text('已读取请求记录'), findsOneWidget);
+      await tester.tap(
+        find.byKey(const ValueKey('background-task:worker_run')),
+      );
+      await tester.pumpAndSettle();
+      final details = find.byKey(const ValueKey('background-task-detail-panel'));
+      expect(details, findsOneWidget);
+      expect(find.byType(Dialog), findsNothing);
+      await tester.enterText(
+        find.descendant(of: details, matching: find.byType(TextField)),
+        '先看桌面端',
+      );
+      await tester.tap(find.descendant(of: details, matching: find.text('发送')));
+      await tester.pumpAndSettle();
+      expect(api.instruction, '先看桌面端');
+      await tester.tap(find.descendant(of: details, matching: find.text('停止')));
+      await tester.pumpAndSettle();
+      expect(find.text('已取消'), findsOneWidget);
+      api.state = 'completed';
+      await tester.tap(find.byKey(const ValueKey('background-task-detail-back')));
+      await tester.pump(const Duration(seconds: 4));
+      await tester.pumpAndSettle();
+      await tester.tap(find.byKey(const ValueKey('background-task:worker_run')));
+      await tester.pumpAndSettle();
+      expect(find.descendant(of: details, matching: find.byType(MarkdownBody)), findsOneWidget);
+      expect(find.text('验证通过', findRichText: true), findsOneWidget);
+      expect(find.text('## 交付完成', findRichText: true), findsNothing);
+      final surface = find.byKey(const ValueKey('background-tasks-surface'));
+      expect(
+        tester.widget<ColoredBox>(surface).color,
+        Theme.of(tester.element(surface)).colorScheme.surface.withValues(alpha: 1),
+      );
+      await tester.pumpWidget(const SizedBox());
+    });
+  }
+
+  testWidgets('background updates reveal one right-side task panel', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1200, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final api = _BackgroundActivityApi()..hasTask = false;
+    final controller = _backgroundPanelController(api);
+    addTearDown(() => _disposeController(controller));
+    final dock = WorkspacePanelDockController();
+    addTearDown(dock.dispose);
+    await tester.pumpWidget(
+      SageDesktopV2App(controller: controller, panelDockController: dock),
+    );
+    await tester.pumpAndSettle();
+
+    const tasks = 'sage.workspace.tasks';
+    final panel = find.byKey(const ValueKey('background-tasks-panel'));
+    expect(panel, findsNothing);
+    final files = dock.activeInstanceId!;
+    api.hasTask = true;
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+    expect(dock.activePluginId, tasks);
+    expect(panel, findsOneWidget);
+    expect(find.byType(Dialog), findsNothing);
+    expect(find.textContaining(localizedToolName('file_read', 'zh')), findsOneWidget);
+
+    dock.activateInstance(files);
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+    expect(dock.activeInstanceId, files);
+
+    api.state = 'waiting_for_user';
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+    expect(dock.activePluginId, tasks);
+    final taskPanel = dock.activeInstanceId;
+    expect(find.text('待处理'), findsWidgets);
+
+    api.state = 'completed';
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+    expect(dock.activeInstanceId, taskPanel);
+    expect(dock.openInstances.where((value) => value.pluginId == tasks), hasLength(1));
+    expect(find.text('已完成'), findsWidgets);
+    await tester.tap(find.byKey(const ValueKey('background-task:worker_run')));
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('background-task-detail-panel')), findsOneWidget);
+    await controller.selectConversation(controller.selectedGroupId, 'other-chat');
+    await tester.pumpAndSettle();
+    expect(find.byKey(const ValueKey('background-task-detail-panel')), findsNothing);
+    expect(find.byKey(const ValueKey('background-task:worker_run')), findsNothing);
+    dock.activateInstance(files);
+    api.state = 'waiting_for_user';
+    await tester.pump(const Duration(seconds: 4));
+    await tester.pumpAndSettle();
+    expect(dock.activeInstanceId, files);
+    await controller.selectConversation(controller.selectedGroupId, 'source-chat');
+    await tester.pumpAndSettle();
+    expect(dock.activePluginId, tasks);
+    expect(find.byKey(const ValueKey('background-task:worker_run')), findsWidgets);
+    expect(api.requestedSessions, containsAll(['source_session', 'other_session']));
+    expect(api.requestedSessions, isNot(contains(null)));
+    await tester.pumpWidget(const SizedBox());
+  });
+
+  testWidgets('background task attention opens the worker approval', (
+    tester,
+  ) async {
+    tester.view.physicalSize = const Size(1200, 800);
+    tester.view.devicePixelRatio = 1;
+    addTearDown(tester.view.resetPhysicalSize);
+    addTearDown(tester.view.resetDevicePixelRatio);
+    final api = _BackgroundActivityApi()..state = 'waiting_for_user';
+    final controller = _backgroundPanelController(api);
+    addTearDown(() => _disposeController(controller));
+    await tester.pumpWidget(SageDesktopV2App(controller: controller));
+    await tester.pumpAndSettle();
+    await tester.tap(find.byKey(const ValueKey('background-tasks-button')));
+    await tester.pumpAndSettle();
+    await tester.tap(
+      find.descendant(
+        of: find.byKey(const ValueKey('background-task:worker_run')),
+        matching: find.text('待处理'),
+      ),
+    );
+    await tester.pumpAndSettle();
+    final approval = find.byKey(const ValueKey('worker_approval'));
+    expect(approval, findsOneWidget);
+    await tester.tap(
+      find.descendant(of: approval, matching: find.text('批准')),
+    );
+    await tester.pumpAndSettle();
+    expect(api.decision, 'approve');
+    expect(approval, findsNothing);
+    await tester.pumpWidget(const SizedBox());
+  });
+
   testWidgets('agent settings are view first and auto-save while editing', (
     tester,
   ) async {
@@ -10023,11 +10654,22 @@ void main() {
         await tester.tap(find.byKey(const ValueKey('settings-agent-add')));
         await tester.pumpAndSettle();
 
-        expect(api.lastCreatedAgentName, '新建智能体');
+        expect(api.lastCreatedAgentName, isNull);
+        for (final preset in ['simple', 'fibre', 'fibre_background', 'team']) {
+          expect(find.byKey(ValueKey('settings-agent-preset-$preset')), findsOneWidget);
+        }
+        final preset = brightness == Brightness.dark ? 'fibre_background' : 'simple';
+        final name = preset == 'simple' ? '通用助手' : '后台 Fibre';
+        await tester.tap(find.byKey(ValueKey('settings-agent-preset-$preset')));
+        await tester.pumpAndSettle();
+
+        expect(api.lastCreatedAgentName, name);
+        expect(api.lastCreatedAgentPreset, preset);
         expect(controller.agentConfiguration?.id, 'agent_created');
-        expect(controller.agentConfiguration?.agentMode, 'simple');
+        expect(controller.agentConfiguration?.agentMode, preset == 'simple' ? 'simple' : 'fibre');
+        expect(controller.agentConfiguration?.backgroundDelegation, preset == 'fibre_background');
         expect(find.byKey(const ValueKey('agent-name-field')), findsOneWidget);
-        expect(find.text('新建智能体'), findsWidgets);
+        expect(find.text(name), findsWidgets);
       },
     );
   }

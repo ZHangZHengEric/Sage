@@ -229,3 +229,17 @@ def test_metadata_replay_applies_state_patches_run_deletes_and_canonical_owner_p
     rows, owners = metadata_from_payload(state)
     assert [(row.run_id,row.state) for row in rows] == [('first',RunState.CANCELLED)]
     assert owners['s']['principal_id'] == 'owner'
+
+
+def test_legacy_owner_fallback_ignores_replay_buffered_deltas():
+    from sagents.v2.runtime.session.run_metadata import metadata_from_payload
+
+    owner = {'principal_id': 'owner', 'principal_type': 'user', 'tenant_id': 'tenant'}
+    _, owners = metadata_from_payload({
+        'sessions': [{'session_id': 's', 'owner': None}],
+        'run_events': {'first': [
+            {'type': 'message.delta', 'session_id': 's', 'session_sequence': None},
+            {'type': 'run.accepted', 'session_id': 's', 'session_sequence': 1, 'actor': owner},
+        ]},
+    })
+    assert owners['s'] == owner

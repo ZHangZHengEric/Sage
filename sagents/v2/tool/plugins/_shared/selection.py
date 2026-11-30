@@ -25,6 +25,12 @@ DEFAULT_ALWAYS_VISIBLE_TOOLS = (
     "sys_spawn_agent",
     "sys_delegate_task",
     "sys_team_delegate_task",
+    "sys_submit_background_tasks",
+    "sys_list_background_tasks",
+    "sys_get_background_task",
+    "sys_update_background_task",
+    "sys_stop_background_task",
+    "sys_report_background_progress",
 )
 
 

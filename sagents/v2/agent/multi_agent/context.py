@@ -6,6 +6,7 @@ import json
 
 from sagents.v2.prompt_i18n import prompt_text, run_prompt_language
 from sagents.v2.agent.multi_agent.contracts import AgentMode
+from sagents.v2.agent.multi_agent.background import BACKGROUND_INVOCATION
 from sagents.v2.agent.multi_agent.registry import AgentRegistry
 from sagents.v2.context.contracts import ContextSegment, ContextStability
 from sagents.v2.runtime.session.contracts import SessionStore
@@ -19,16 +20,29 @@ class AgentRosterContextProvider:
         *,
         allow_delegation: bool = True,
         session_store: SessionStore | None = None,
+        background_delegation: bool = False,
     ) -> None:
         self.registry = registry
         self.mode = mode
         self.allow_delegation = allow_delegation
         self.session_store = session_store
+        self.background_delegation = background_delegation and mode == AgentMode.FIBRE
 
     async def segments(self, command, *, run_id: str | None = None) -> tuple[ContextSegment, ...]:
+        if command.background_delivery_of is not None:
+            return ()
         language = run_prompt_language(command.config.metadata)
+        worker_instructions = ()
+        if command.background_of_run_id is not None:
+            worker_instructions = (ContextSegment(
+                segment_id="background_worker",
+                content=prompt_text("fibre_background_worker", language),
+                stability=ContextStability.STABLE,
+                priority=-55,
+            ),)
         if not self.allow_delegation:
             return (
+                *worker_instructions,
                 ContextSegment(
                     segment_id="agent_delegation_boundary",
                     content=(
@@ -41,7 +55,7 @@ class AgentRosterContextProvider:
                 ),
             )
         if self.mode not in {AgentMode.FIBRE, AgentMode.TEAM}:
-            return ()
+            return worker_instructions
         members = await self.registry.list()
         roster = "\n".join(
             f"- {self.registry.display_id(member.agent_id)}: {member.name} — "
@@ -49,9 +63,10 @@ class AgentRosterContextProvider:
             for member in members
         ) or "- " + prompt_text("no_agents", language)
         behavior = prompt_text(
-            "fibre" if self.mode == AgentMode.FIBRE else "team", language
+            "fibre_background" if self.background_delegation else "fibre" if self.mode == AgentMode.FIBRE else "team", language
         )
         segments = (
+            *worker_instructions,
             ContextSegment(
                 segment_id="agent_roster",
                 content=f"<multi_agent_mode>\n{behavior}\n{roster}\n</multi_agent_mode>",
@@ -66,12 +81,21 @@ class AgentRosterContextProvider:
         # available as soon as child creation commits, before a tool returns.
         children = await self.session_store.managed_session_heads(run_id)
         rows = []
+        background = []
         for child in children:
             origin = child.first
+            latest = child.latest
+            if origin.invocation_mode == BACKGROUND_INVOCATION:
+                if self.background_delegation and latest.state.value not in {"completed", "failed", "cancelled"}:
+                    background.append({
+                        "task_id": latest.run_id,
+                        "state": latest.state.value,
+                        "task": " ".join(str(latest.task_name or "").split())[:120],
+                    })
+                continue
             # Forks and Flow children are not delegated member conversations.
             if origin.invocation_mode != "delegation":
                 continue
-            latest = child.latest
             title = " ".join(
                 str(latest.task_name or "").split()
             )[:20]
@@ -83,6 +107,16 @@ class AgentRosterContextProvider:
                     "task": title,
                 }
             )
+        if background:
+            segments += (ContextSegment(
+                segment_id="background_tasks",
+                content="<active_background_tasks>\n"
+                + prompt_text("fibre_background_tasks", language) + "\n"
+                + json.dumps(background[-12:], ensure_ascii=False, separators=(",", ":")).replace("<", "\\u003c")
+                + "\n</active_background_tasks>",
+                stability=ContextStability.SEMI_STABLE,
+                priority=-54,
+            ),)
         if not rows:
             return segments
         return (

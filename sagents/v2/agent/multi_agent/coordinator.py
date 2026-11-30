@@ -134,6 +134,7 @@ class MultiAgentCoordinator:
         self.registry = registry
         self.executor = executor
         self.workspace_policy = workspace_policy
+        self.max_concurrency = max_concurrency
         self._concurrency_limiter = concurrency_limiter or DelegationConcurrencyLimiter(
             max_concurrency=max_concurrency,
             max_per_tenant=max_concurrency,

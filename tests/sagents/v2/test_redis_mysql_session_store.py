@@ -759,6 +759,278 @@ async def test_background_snapshot_chunks_survive_resume_and_reader_compaction_r
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("history_runs", [1, 10])
+async def test_archive_reads_only_pending_revisions_and_skips_large_compaction(monkeypatch, history_runs):
+    from sagents.v2.runtime.session.plugins._shared import redis_archive
+
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    archive = Archive()
+    value = store(redis, archive)
+    value.snapshot_interval = 1
+    monkeypatch.setattr(redis_archive, "_MAX_COMPACTION_INPUT_BYTES", 1)
+    try:
+        sid = None
+        for index in range(history_runs):
+            prior = await value.create_run(
+                command(f"history-{index}").model_copy(update={"session_id": sid}), CONTEXT
+            )
+            sid = prior.handle.session_id
+            await transition(value, prior, RunState.CANCELLED, f"cancel-history-{index}")
+        assert sid is not None
+        created = await value.create_run(command().model_copy(update={"session_id": sid}), CONTEXT)
+        await transition(value, created, RunState.RUNNING, "running")
+        await redis.sadd(value._key("pending"), sid)
+        await value._archive_session(sid)
+        previous = await archive.revision(sid)
+        assert previous is not None
+        await transition(value, created, RunState.CANCELLED, "cancel")
+        key = value._session_key(sid)
+        current = int(await redis.hget(key, "revision"))
+        assert current == previous + 1
+        original_hmget = redis.hmget
+
+        async def get_fields(name, fields):
+            return await original_hmget(name, fields)
+
+        read_fields = AsyncMock(wraps=get_fields)
+        monkeypatch.setattr(redis, "hmget", read_fields)
+        read_snapshot = AsyncMock(side_effect=AssertionError("already archived base was loaded"))
+        monkeypatch.setattr(value, "_read_snapshot_base", read_snapshot)
+
+        await value._archive_session(sid)
+
+        assert await archive.revision(sid) == current
+        assert await redis.hget(key, "archived_revision") == str(current)
+        assert not await redis.sismember(value._key("pending"), sid)
+        assert [field for call in read_fields.await_args_list if call.args[0] == key
+                for field in call.args[1] if field.startswith("d:")] == [
+            f"d:{revision}" for revision in range(previous + 1, current + 1)
+        ]
+        read_snapshot.assert_not_awaited()
+    finally:
+        await value.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("large", [False, True])
+async def test_newly_seeded_archive_does_not_download_the_same_snapshot_again(monkeypatch, large):
+    from sagents.v2.runtime.session.plugins._shared import aggregate
+
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    archive = Archive()
+    value = store(redis, archive)
+    value.snapshot_chunk_chars = 128
+    if large:
+        monkeypatch.setattr(aggregate, "_LARGE_AGGREGATE_EVENT_COUNT", 1)
+    try:
+        created = await value.create_run(command(), CONTEXT)
+        sid = created.handle.session_id
+        await transition(value, created, RunState.CANCELLED, "cancel")
+        await value._archive_session(sid)
+        payload = await archive._fetch_session(sid)
+        await redis.delete(value._session_key(sid))
+        reread = AsyncMock(side_effect=AssertionError("downloaded the newly seeded snapshot"))
+        monkeypatch.setattr(value, "_read_hot", reread)
+
+        assert await value._seed_archived_session(sid, payload) is payload
+        reread.assert_not_awaited()
+        token = await redis.hget(value._session_key(sid), "base_snapshot")
+        chunks = await redis.hgetall(value._key(f"snapshot:{token}"))
+        assert "".join(chunks[str(index)] for index in range(len(chunks))) == aggregate._json(payload)
+    finally:
+        await value.close()
+
+
+@pytest.mark.asyncio
+async def test_exact_run_reads_sql_only_when_redis_has_no_newer_revision():
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    archive = Archive()
+    writer = store(redis, archive)
+    reader = store(redis, archive)
+    try:
+        created = await writer.create_run(command(), CONTEXT)
+        sid, rid = created.handle.session_id, created.handle.run_id
+        expected = await writer.get_run(rid)
+        archived_read = AsyncMock(return_value=expected)
+        archive._query_get_run = archived_read
+        from sagents.v2.runtime.session.access import AuthorizedSessionAccess
+        access = AuthorizedSessionAccess(reader)
+        await redis.sadd(writer._key("pending"), sid)
+        await writer._archive_session(sid)
+
+        assert await access.get_run(rid, CONTEXT) == expected
+        archived_read.assert_awaited_once_with(rid, context=CONTEXT)
+        assert sid not in reader._loaded_session_ids
+
+        await transition(writer, created, RunState.RUNNING, "start-after-archive")
+        assert (await access.get_run(rid, CONTEXT)).state == RunState.RUNNING
+        assert archived_read.await_count == 1
+    finally:
+        await reader.close()
+        await writer.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("redis_has_delta", [False, True])
+async def test_cold_writer_defers_archived_terminal_events_without_rewriting_redis_snapshot(
+    monkeypatch, redis_has_delta,
+):
+    from sagents.v2.runtime.session.plugins._shared import redis_persistence
+
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    archive = Archive()
+    first, cold = store(redis, archive), store(redis, archive)
+    try:
+        old = await first.create_run(command(), CONTEXT)
+        sid, old_id = old.handle.session_id, old.handle.run_id
+        await transition(first, old, RunState.CANCELLED, "old-finished")
+        old_events = await first.read_events(old_id)
+        await first._archive_session(sid)
+
+        async def install_view(session_id):
+            payload = deepcopy(archive.states[session_id])
+            payload["run_events"].pop(old_id)
+            payload["_deferred_run_events"] = [old_id]
+            return payload
+
+        archive._fetch_session_for_install = install_view
+        if redis_has_delta:
+            active = await first.create_run(command().model_copy(update={
+                "session_id": sid, "idempotency_key": "advance-hot",
+            }), CONTEXT)
+        monkeypatch.setattr(redis_persistence, "_LARGE_AGGREGATE_EVENT_COUNT", 1)
+        cold._read_snapshot_base = AsyncMock(side_effect=AssertionError("loaded archived Redis snapshot"))
+        if redis_has_delta:
+            chosen = active
+        else:
+            chosen = await cold.create_run(command().model_copy(update={
+                "session_id": sid, "idempotency_key": "cold-create",
+            }), CONTEXT)
+        restarted = await cold.get_run(chosen.handle.run_id)
+        assert restarted.state == RunState.QUEUED
+        assert cold._deferred_run_events[sid] == {old_id}
+        assert not cold._run_events[old_id]
+        assert cold._persisted_run_sequences[old_id] == len(old_events)
+        await transition(cold, chosen, RunState.RUNNING, "cold-execution")
+        cold._read_snapshot_base.assert_not_awaited()
+        # A worker with the old read path still replays the whole original log.
+        archive._fetch_session_for_install = None
+        reader = store(redis, archive)
+        try:
+            assert await reader.read_events(old_id) == old_events
+            assert (await reader.get_run(chosen.handle.run_id)).state == RunState.RUNNING
+        finally:
+            await reader.close()
+    finally:
+        await cold.close()
+        await first.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("run_already_archived", [False, True])
+async def test_read_interrupted_run_combines_archived_head_and_redis_deltas(run_already_archived):
+    from sagents.v2.contracts.checkpoint import Checkpoint
+    from sagents.v2.contracts.common import utc_now
+
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    archive = Archive()
+    writer, reader = store(redis, archive), store(redis, archive)
+    try:
+        initial = await writer.create_run(command(), CONTEXT)
+        sid = initial.handle.session_id
+        if not run_already_archived:
+            await transition(writer, initial, RunState.CANCELLED, "finish-archive-base")
+        await redis.sadd(writer._key("pending"), sid)
+        await writer._archive_session(sid)
+        if run_already_archived:
+            selected = initial
+        else:
+            selected = await writer.create_run(command().model_copy(update={
+                "session_id": sid, "idempotency_key": "start-after-archive",
+            }), CONTEXT)
+        rid = selected.handle.run_id
+        base = archive.states[sid]
+        base_run = next((row for row in base["runs"] if row["run_id"] == rid), None)
+        archive._query_recovery_base = AsyncMock(return_value=(
+            base["sessions"][0]["revision"], deepcopy(base_run), None,
+        ))
+        reader._fetch_session = AsyncMock(side_effect=AssertionError("materialized whole Session"))
+        checkpoint = Checkpoint(
+            checkpoint_id="recovery-from-redis-delta", checkpoint_codec_version="test",
+            session_id=sid, run_id=rid,
+            run_sequence=(await writer.get_run(rid)).last_run_sequence,
+            session_revision=selected.handle.accepted_session_revision,
+            state={"valid": True}, resolved_spec_hash="sha256:spec", created_at=utc_now(),
+        )
+        current = await writer.commit_run(
+            run_id=rid, expected_revision=selected.handle.run_revision,
+            expected_states={RunState.QUEUED}, new_state=RunState.RUNNING,
+            drafts=(), context=CONTEXT, idempotency_key="latest-checkpoint",
+            checkpoint=checkpoint,
+        )
+        recovered = await reader.read_interrupted_run_recovery_state(rid)
+        assert recovered is not None
+        assert recovered.run == current.run
+        assert recovered.command == await writer.get_start_command(rid)
+        assert recovered.checkpoint == checkpoint
+        reader._fetch_session.assert_not_awaited()
+        await redis.hdel(writer._session_key(sid), f"d:{current.session.revision}")
+        assert await reader.read_interrupted_run_recovery_state(rid) is None
+    finally:
+        await reader.close()
+        await writer.close()
+
+
+@pytest.mark.asyncio
+async def test_context_reads_archived_prefix_without_loading_newer_redis_history():
+    from sagents.v2.contracts.events import RuntimeEvent
+
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    archive = Archive()
+    writer, reader = store(redis, archive), store(redis, archive)
+    try:
+        created = await writer.create_run(command(), CONTEXT)
+        sid, rid = created.handle.session_id, created.handle.run_id
+        await redis.sadd(writer._key("pending"), sid)
+        await writer._archive_session(sid)
+        archived = archive.states[sid]["sessions"][0]
+        boundary = archived["last_sequence"]
+        archive._query_get_run = AsyncMock()
+        archive._query_has_session_event_prefix = AsyncMock(
+            side_effect=lambda session_id, revision, through: (
+                session_id == sid and revision <= archived["revision"] and through <= boundary
+            )
+        )
+        archive._query_context_canonical_run_ids = AsyncMock(return_value={rid})
+
+        async def pages(session_id, through, size, *, after_sequence=0):
+            assert (session_id, through, size, after_sequence) == (sid, boundary, 1, boundary - 1)
+            yield (RuntimeEvent.model_validate(archive.states[sid]["run_events"][rid][-1]),)
+
+        archive._query_context_event_pages = pages
+        await transition(writer, created, RunState.RUNNING, "advance-redis")
+        reader._fetch_session = AsyncMock(side_effect=AssertionError("materialized redis session"))
+        assert await reader.read_context_canonical_run_ids(sid, through_sequence=boundary) == {rid}
+        events = [
+            event async for page in reader.iter_context_session_event_pages(
+                sid, after_sequence=boundary - 1, through_sequence=boundary, page_size=1,
+            ) for event in page
+        ]
+        assert [event.session_sequence for event in events] == [boundary]
+        assert sid not in reader._loaded_session_ids
+        assert await reader.read_context_canonical_run_ids(sid, through_sequence=boundary + 1) is None
+        archive._query_context_canonical_run_ids.assert_awaited_once_with(sid, boundary)
+        archive._query_has_session_event_prefix.assert_not_awaited()
+        await redis.hdel(writer._session_key(sid), "archived_prefix")
+        assert await reader.read_context_canonical_run_ids(sid, through_sequence=boundary) == {rid}
+        archive._query_has_session_event_prefix.assert_awaited_once_with(sid, archived["revision"], boundary)
+        reader._fetch_session.assert_not_awaited()
+    finally:
+        await reader.close()
+        await writer.close()
+
+
+@pytest.mark.asyncio
 async def test_large_initial_session_is_uploaded_as_bounded_chunks():
     from sagents.v2.contracts.commands import InputItem
     from sagents.v2.contracts.items import TextBlock
@@ -946,3 +1218,32 @@ async def test_activity_projection_survives_old_writer_and_deletion(monkeypatch)
         await redis.hset(key, "deleted", "1")
         assert not await value.has_nonterminal_sessions([sid])
     await value.close()
+
+
+@pytest.mark.asyncio
+async def test_background_session_recovers_and_keeps_undelivered_result_across_instances():
+    server = fakeredis.FakeServer()
+    archive = Archive()
+    first = store(fakeredis.aioredis.FakeRedis(server=server, decode_responses=True), archive)
+    second = store(fakeredis.aioredis.FakeRedis(server=server, decode_responses=True), archive)
+    try:
+        origin = await first.create_run(command("background-source"), CONTEXT)
+        dispatch_start = command("background-worker").model_copy(update={
+            "background_of_run_id": origin.handle.run_id,
+            "invocation_mode": "background_delegation",
+        })
+        worker = await first.create_run(dispatch_start, CONTEXT)
+        duplicate = await second.create_run(dispatch_start, CONTEXT)
+        assert duplicate.handle.run_id == worker.handle.run_id
+        assert duplicate.duplicate
+        assert worker.handle.run_id in {
+            intent.run.run_id for intent in await second.list_dispatchable_runs()
+        }
+        assert (await second.get_session(worker.handle.session_id)).parent_session_id == origin.handle.session_id
+        await transition(second, worker, RunState.CANCELLED, "background-cancel")
+        assert worker.handle.session_id in await first.list_background_delivery_sessions()
+        await second.mark_background_delivery_settled(worker.handle.session_id)
+        assert worker.handle.session_id not in await first.list_background_delivery_sessions()
+    finally:
+        await second.close()
+        await first.close()

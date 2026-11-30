@@ -16,6 +16,7 @@ import json
 import secrets
 import time
 from typing import Any, Literal
+from urllib.parse import quote
 
 from fastapi import FastAPI, File, Form, HTTPException, Query, Request, UploadFile
 from fastapi.exceptions import RequestValidationError
@@ -28,6 +29,7 @@ from pydantic import BaseModel, Field
 from sagents.v2.contracts.session_commit import SessionMergeStrategy
 from sagents.v2.contracts.errors import ErrorCategory, SageV2Error
 from sagents.v2.contracts.common import new_id
+from sagents.v2.agent.multi_agent.background import BackgroundTaskInstruction, BackgroundTaskReply, BackgroundTaskStop, BackgroundTasks
 
 from app.v2.desktop.backend.schemas import (
     AgentCreate,
@@ -970,6 +972,71 @@ def create_app(
         return _success(
             await _safe(runtime_service.list_sessions(get_desktop_user_id(request)))
         )
+
+    @app.get("/api/v2/tasks")
+    async def list_background_tasks(request: Request, source_session_id: str | None = None,
+                                    state: str | None = None, cursor: str | None = None,
+                                    limit: int = Query(50, ge=1, le=100)):
+        user_id = get_desktop_user_id(request)
+        await runtime_service.start()
+        sessions = (source_session_id,) if source_session_id else tuple(
+            value.session_id for value in await runtime_service._authorized_indexed_sessions(user_id)
+        )
+        tasks = BackgroundTasks(runtime_service.runtime)
+        return _success(await _safe(tasks.page(sessions, runtime_service._context(user_id),
+                                               state=state, cursor=cursor, limit=limit)))
+
+    @app.get("/api/v2/tasks/{task_id}")
+    async def background_task(task_id: str, request: Request):
+        await runtime_service.start()
+        return _success(await _safe(BackgroundTasks(runtime_service.runtime).detail(
+            task_id, runtime_service._context(get_desktop_user_id(request)), include_result=True,
+        )))
+
+    @app.get("/api/v2/tasks/{task_id}/events")
+    async def background_task_events(task_id: str, request: Request, after: int = Query(0, ge=0),
+                                     limit: int = Query(100, ge=1, le=500)):
+        await runtime_service.start()
+        return _success(await _safe(BackgroundTasks(runtime_service.runtime).events(
+            task_id, runtime_service._context(get_desktop_user_id(request)), after=after, limit=limit,
+        )))
+
+    @app.post("/api/v2/tasks/{task_id}/instructions")
+    async def background_task_instruction(task_id: str, body: BackgroundTaskInstruction, request: Request):
+        await runtime_service.start()
+        return _success(await _safe(BackgroundTasks(runtime_service.runtime).steer(
+            task_id, body.text, body.request_id, runtime_service._context(get_desktop_user_id(request)),
+        )))
+
+    @app.get("/api/v2/tasks/{task_id}/artifacts/{artifact_id}")
+    async def background_task_artifact(task_id: str, artifact_id: str, request: Request):
+        await runtime_service.start()
+        reference, content = await _safe(BackgroundTasks(runtime_service.runtime).artifact(
+            task_id, artifact_id, runtime_service._context(get_desktop_user_id(request)),
+        ))
+        return StreamingResponse(content, media_type="application/octet-stream",
+                                 headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(reference.name, safe='')}",
+                                          "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
+
+    @app.post("/api/v2/tasks/{task_id}/stop")
+    async def stop_background_task(task_id: str, body: BackgroundTaskStop, request: Request):
+        await runtime_service.start()
+        return _success(await _safe(BackgroundTasks(runtime_service.runtime).stop(
+            task_id, body.request_id, runtime_service._context(get_desktop_user_id(request)),
+        )))
+
+    @app.post("/api/v2/tasks/{task_id}/reply")
+    async def reply_background_task(task_id: str, body: BackgroundTaskReply, request: Request):
+        await runtime_service.start()
+        user_id = get_desktop_user_id(request)
+        await _safe(BackgroundTasks(runtime_service.runtime).detail(task_id, runtime_service._context(user_id)))
+        receipt = await _safe(runtime_service.reply_interaction(
+            task_id, body.expected.interaction_id, body.decision, body.payload, user_id,
+            expected=body.expected.model_dump(mode="json"),
+        ))
+        if receipt.error is not None:
+            raise HTTPException(status_code=409, detail=receipt.error.model_dump(mode="json"))
+        return _success(receipt.model_dump(mode="json"))
 
     @app.get("/api/v2/usage/overview")
     async def usage_overview(

@@ -420,3 +420,18 @@ async def test_existing_ids_follow_cancellation_release_and_legacy_overwrite(sch
     legacy["cancelled"] = ["legacy-id"]
     await first._redis.set(key, json.dumps(legacy))
     assert await reader.existing_work_ids() == {"legacy-id"}
+
+
+@pytest.mark.asyncio
+async def test_background_claims_reserve_foreground_capacity_across_instances(scheduler_pair):
+    first, second = scheduler_pair(max_concurrent_runs=2, max_concurrent_runs_per_tenant=2)
+    background = work("background-one").model_copy(update={"priority": -1, "payload": {"background_delegation": True}})
+    next_background = work("background-two").model_copy(update={"priority": -1, "payload": {"background_delegation": True}})
+    assert sorted(await asyncio.gather(first.submit(background), second.submit(background))) == [False, True]
+    await first.submit(next_background)
+    claimed = await asyncio.gather(claim(first, "worker-a"), claim(second, "worker-b"))
+    assert [lease.work for lease in claimed if lease is not None] == [background]
+    foreground = work("chat")
+    await second.submit(foreground)
+    lease = await claim(first, "foreground")
+    assert lease is not None and lease.work == foreground

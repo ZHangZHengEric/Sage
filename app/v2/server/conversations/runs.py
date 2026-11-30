@@ -254,6 +254,8 @@ class RunService:
     async def approval_expired(self, run, interaction, *, command=None) -> bool:
         if command is None:
             command = await self.application.runtime.session_store.get_start_command(run.run_id)
+        if command.background_of_run_id is not None:
+            command = await self.application.runtime.session_store.get_start_command(command.background_of_run_id)
         _, policy = frozen_execution(command)
         timeout = policy.approval_timeout_seconds
         if self.settings is not None:
@@ -269,6 +271,8 @@ class RunService:
                 category=ErrorCategory.CONFLICT, message="Approval expired; start a new task"))
         if self.keys is not None and decision not in {"deny", "cancel"}:
             command = await self.application.runtime.session_store.get_start_command(run.run_id)
+            if command.background_of_run_id is not None:
+                command = await self.application.runtime.session_store.get_start_command(command.background_of_run_id)
             live = await live_execution_policy(command, users=self.users, keys=self.keys, catalog=self.catalog,
                 settings=self.settings, user_id=context.actor.principal_id,
                 package_authorizer=self.host.agent_management.authorize_package if self.host is not None else None,

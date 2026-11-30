@@ -9,6 +9,7 @@ if TYPE_CHECKING:
 
 from collections.abc import Collection
 from dataclasses import dataclass
+from datetime import datetime
 
 from sagents.v2.contracts.checkpoint import Suspension
 from sagents.v2.contracts.commands import StartRun
@@ -16,7 +17,7 @@ from sagents.v2.contracts.events import RuntimeEvent
 from sagents.v2.contracts.errors import ErrorCategory, NotFoundError, RuntimeErrorInfo
 from sagents.v2.contracts.interactions import InteractionRequest
 from sagents.v2.contracts.principals import ActorRef
-from sagents.v2.contracts.run_state import RunSnapshot, RunState
+from sagents.v2.contracts.run_state import RunSnapshot, RunState, SessionSnapshot
 
 
 @dataclass(frozen=True)
@@ -32,11 +33,15 @@ class RunReadView:
 class SessionReadView:
     owner: ActorRef | None
     runs: tuple[RunReadView, ...]
+    session: SessionSnapshot | None = None
+
+
+MAX_SESSION_VIEW_IDS = 200
 
 
 def validate_view_ids(session_ids, run_ids=None):
     ids = tuple(dict.fromkeys(session_ids))
-    if len(ids) > 200 or (run_ids is not None and len(set(run_ids)) > 200):
+    if len(ids) > MAX_SESSION_VIEW_IDS or (run_ids is not None and len(set(run_ids)) > MAX_SESSION_VIEW_IDS):
         raise ValueError('Session read views accept at most 200 Session and Run IDs')
     return ids
 
@@ -89,7 +94,7 @@ def _missing_reference(code, identity):
         message=f'resource {identity!r} was not found',retryable=False,safe_to_resume=False))
 
 
-def views_from_payload(state, *, include_events=False, run_ids=None, suspended_only=False):
+def views_from_payload(state, *, include_events=False, run_ids=None, suspended_only=False, latest_only=False):
     from sagents.v2.runtime.session.run_metadata import metadata_from_payload
     _, owners = metadata_from_payload(state)
     suspensions = {row['suspension_id']:row for row in state.get('suspensions', ())}
@@ -98,7 +103,11 @@ def views_from_payload(state, *, include_events=False, run_ids=None, suspended_o
     for head in state.get('sessions', ()):
         sid = head['session_id']
         selected = []
-        for row in sorted((r for r in state.get('runs', ()) if r['session_id'] == sid),key=lambda r:(r['created_at'],r['run_id'])):
+        rows = sorted(
+            (run for run in state.get('runs', ()) if run['session_id'] == sid),
+            key=lambda run: (datetime.fromisoformat(run['created_at']), run['run_id']),
+        )
+        for row in rows[-1:] if latest_only else rows:
             if (run_ids is not None and row['run_id'] not in run_ids) or (suspended_only and row['state'] != RunState.SUSPENDED):
                 continue
             run = RunSnapshot.model_validate({key:row[key] for key in RunSnapshot.model_fields if key in row})
@@ -116,12 +125,15 @@ def views_from_payload(state, *, include_events=False, run_ids=None, suspended_o
                 InteractionRequest.model_validate(interaction) if interaction else None,
                 tuple(RuntimeEvent.model_validate(e) for e in state.get('run_events',{}).get(run.run_id,())) if include_events else ()))
         owner = owners.get(sid)
-        result[sid] = SessionReadView(ActorRef.model_validate(owner) if owner is not None else None,tuple(selected))
+        snapshot = SessionSnapshot.model_validate(
+            {key: head[key] for key in SessionSnapshot.model_fields if key in head}
+        ) if latest_only else None
+        result[sid] = SessionReadView(ActorRef.model_validate(owner) if owner is not None else None, tuple(selected), snapshot)
     return result
 
 
 class SessionReadQueries:
-    async def read_session_views(self, session_ids: Collection[str], *, include_events=False, run_ids=None, suspended_only=False):
+    async def read_session_views(self, session_ids: Collection[str], *, include_events=False, run_ids=None, suspended_only=False, latest_only=False):
         store = cast("SessionStoreCoordinator", self)
         ids = validate_view_ids(session_ids,run_ids)
         selected_ids = set(ids)
@@ -137,7 +149,8 @@ class SessionReadQueries:
                     continue
                 owner = session.owner or store._derive_session_owner(sid,runs=store._runs,session_events=store._session_events)
                 selected = []
-                for row in sorted(rows.get(sid,()),key=lambda r:(r.created_at,r.run_id)):
+                ordered = sorted(rows.get(sid,()),key=lambda r:(r.created_at,r.run_id))
+                for row in ordered[-1:] if latest_only else ordered:
                     if (run_ids is not None and row.run_id not in run_ids) or (suspended_only and row.state != RunState.SUSPENDED):
                         continue
                     if suspended_only and row.start_command is None:
@@ -150,5 +163,5 @@ class SessionReadQueries:
                         raise _missing_reference('interaction.not_found',suspension.interaction_id)
                     selected.append(RunReadView(store._run_snapshot(row),row.start_command,suspension,interaction,
                         tuple(store._run_events.get(row.run_id,())) if include_events else ()))
-                result[sid] = SessionReadView(owner,tuple(selected))
+                result[sid] = SessionReadView(owner, tuple(selected), store._session_snapshot(session) if latest_only else None)
             return result

@@ -98,6 +98,8 @@ from sagents.v2.contracts.principals import (
 )
 from sagents.v2.contracts.run_state import RunState
 from sagents.v2.context import ContextBudget, DefaultContextAssembler
+from sagents.v2.runtime import HarnessRuntime
+from sagents.v2.runtime.session import FilesystemSessionStore
 from sagents.v2.testing.runtime import ephemeral_runtime
 from sagents.v2.runtime.session.contracts import EventDraft
 
@@ -245,8 +247,9 @@ async def setup_loop(
     log_sink=None,
     tool_policy=None,
     approval_memory=None,
+    runtime=None,
 ):
-    runtime = ephemeral_runtime()
+    runtime = runtime or ephemeral_runtime()
     handle = await runtime.start_run(
         StartRun(
             agent_id="agent_test",
@@ -319,6 +322,178 @@ async def setup_loop(
     else:
         loop = AgentLoopEngine(**loop_kwargs)
     return runtime, handle, loop, executor
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("changes", "expect_loop"),
+    [
+        ("narration", True), ("result", False), ("arguments", False),
+        ("empty_result", False), ("pending_job", False),
+    ],
+)
+async def test_tool_cycle_uses_settled_evidence_instead_of_narration(changes, expect_loop):
+    # A pending status is also a legitimate repeat for a read-only polling tool.
+    tool = READ_TOOL if changes == "pending_job" else WRITE_TOOL
+    repeat_count = 14 if changes == "pending_job" else 8
+    calls = 0
+
+    async def execute(call, context):
+        nonlocal calls
+        calls += 1
+        if changes == "pending_job":
+            content = (JsonBlock(value={"status": "running", "task_id": "job_1"}),)
+        elif changes == "empty_result":
+            content = ()
+        else:
+            content = (TextBlock(text=f"result {calls}" if changes == "result" else "same evidence"),)
+        return ToolExecutionResult(
+            tool_call_id=call.tool_call_id, operation_id=call.operation_id, content=content,
+        )
+
+    model = ScriptedModelProvider((
+        *(ScriptedModelStep(events=(completed(
+            f"Checking again, attempt {index}" if changes == "narration" else "Checking again",
+            calls=(ModelToolCall(
+                tool_call_id=f"call_{index}", name=tool.name,
+                arguments={"key": "record"} if changes == "pending_job" else {
+                    "key": "record", "value": str(index) if changes == "arguments" else "same",
+                },
+            ),),
+        ),)) for index in range(repeat_count)),
+        ScriptedModelStep(events=(completed("done"),)),
+    ))
+    runtime, handle, loop, _ = await setup_loop(
+        model, tools=(tool,), handlers={tool.name: execute},
+        tool_policy=DefaultToolPolicy(approval_strategy=ApprovalStrategy.AUTO_APPROVE),
+        autonomous_error_recovery=True, max_steps=repeat_count + 4,
+    )
+    result = await loop.execute(handle.run_id, CONTEXT)
+    decisions = [
+        event.data.reason_code
+        for event in await runtime.session_store.read_events(handle.run_id)
+        if isinstance(event.data, ContinuationEventData)
+    ]
+    if expect_loop:
+        assert result.state == RunState.FAILED
+        assert "loop.pattern_correction" in decisions
+        assert decisions[-1] == "loop.repeated_pattern"
+        assert calls == 6
+    else:
+        assert result.state == RunState.COMPLETED
+        assert not any(reason.startswith("loop.") for reason in decisions)
+        assert calls == repeat_count
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("omit_next_checkpoint", "configuration_changes"),
+    [(False, False), (True, False), (False, True)],
+    ids=("both-checkpoints", "reuse-identical-checkpoint", "new-capability-revision"),
+)
+async def test_restart_between_step_checkpoints(
+    tmp_path, monkeypatch, omit_next_checkpoint, configuration_changes,
+):
+    store = FilesystemSessionStore(tmp_path / "sessions")
+    runtime = HarnessRuntime(store)
+    model = ScriptedModelProvider((
+        ScriptedModelStep(events=(completed("checking", calls=(tool_call(),)),)),
+    ))
+    effects = []
+
+    async def execute(call, context):
+        effects.append(call.operation_id)
+        return await tool_handler(call, context)
+
+    _, handle, loop, _ = await setup_loop(
+        model, runtime=runtime, tools=(READ_TOOL,), handlers={READ_TOOL.name: execute},
+    )
+    original_commit = store.commit_run
+    completed_checkpoint = None
+    next_checkpoint = None
+
+    class Configuration:
+        revision = 1
+
+        async def prepare(self, run_id, context):
+            changed = completed_checkpoint is not None and self.revision == 1
+            if changed:
+                self.revision = 2
+            return changed
+
+        async def verify_checkpoint(self, run_id, expected_revision):
+            verified_revisions.append(expected_revision)
+
+    verified_revisions = []
+    configuration = Configuration()
+    if configuration_changes:
+        loop.self_configuration = configuration
+
+    async def checkpoint_probe(**kwargs):
+        nonlocal completed_checkpoint, next_checkpoint
+        kinds = {draft.type for draft in kwargs["drafts"]}
+        if "step.completed" in kinds and kwargs.get("checkpoint") is not None:
+            completed_checkpoint = kwargs["checkpoint"]
+        elif "step.started" in kinds and completed_checkpoint is not None:
+            next_checkpoint = kwargs["checkpoint"]
+            if omit_next_checkpoint:
+                kwargs["checkpoint"] = None
+                kwargs["drafts"] = tuple(
+                    draft for draft in kwargs["drafts"] if draft.type != "checkpoint.committed"
+                )
+        return await original_commit(**kwargs)
+
+    monkeypatch.setattr(store, "commit_run", checkpoint_probe)
+    at_boundary = asyncio.Event()
+    original_stream = loop._stream_model
+
+    async def interrupt_second_request(*args):
+        if next_checkpoint is not None:
+            at_boundary.set()
+            await asyncio.Event().wait()
+        return await original_stream(*args)
+
+    monkeypatch.setattr(loop, "_stream_model", interrupt_second_request)
+    task = asyncio.create_task(loop.execute(handle.run_id, CONTEXT))
+    try:
+        await asyncio.wait_for(at_boundary.wait(), 5)
+        assert next_checkpoint is not None and completed_checkpoint is not None
+        if configuration_changes:
+            assert completed_checkpoint.state["self_configuration_revision"] == 1
+            assert next_checkpoint.state["self_configuration_revision"] == 2
+            assert completed_checkpoint.state["ledger_digest"] == next_checkpoint.state["ledger_digest"]
+        else:
+            assert completed_checkpoint.state == next_checkpoint.state
+        latest = await store.get_latest_checkpoint(handle.run_id)
+        expected = completed_checkpoint if omit_next_checkpoint else next_checkpoint
+        assert latest.checkpoint_id == expected.checkpoint_id
+    finally:
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        await store.close()
+
+    reopened = FilesystemSessionStore(tmp_path / "sessions")
+    recovered_model = ScriptedModelProvider((ScriptedModelStep(events=(completed("done"),)),))
+    recovered = AgentLoopEngine(
+        runtime=HarnessRuntime(reopened), model=recovered_model,
+        tool_catalog=InMemoryToolCatalog((READ_TOOL,)),
+        tool_executor=InMemoryToolExecutor({READ_TOOL.name: READ_TOOL}, {READ_TOOL.name: execute}),
+    )
+    if configuration_changes:
+        recovered.self_configuration = configuration
+    try:
+        result = await recovered.recover_interrupted(handle.run_id, CONTEXT)
+        assert result is not None and result.state == RunState.COMPLETED
+        assert len(effects) == 1
+        assert len(recovered_model.requests) == 1
+        assert verified_revisions == ([2] if configuration_changes else [])
+        assert any(
+            message.role == "tool" and any(isinstance(block, TextBlock) and block.text == "42" for block in message.content)
+            for message in recovered_model.requests[0].messages
+        )
+    finally:
+        await reopened.close()
 
 
 def test_incremental_checkpoint_hash_and_request_size_match_legacy_serialization():
@@ -4570,7 +4745,7 @@ async def _wait_for_tool_event(runtime, run_id, event_type, call_id):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tool_name", ["read_value", "write_value"])
 async def test_parallel_tools_overlap_and_publish_fast_result_before_slow_siblings(
-    tool_name,
+    tool_name, monkeypatch,
 ):
     entered = set()
     all_entered = asyncio.Event()
@@ -4598,10 +4773,25 @@ async def test_parallel_tools_overlap_and_publish_fast_result_before_slow_siblin
         handlers={"read_value": handler, "write_value": handler},
         tool_policy=DefaultToolPolicy(approval_strategy=ApprovalStrategy.AUTO_APPROVE),
     )
+    commit = runtime.session_store.commit_run
+    start_batches = []
+
+    async def record_starts(**kwargs):
+        result = await commit(**kwargs)
+        starts = tuple(
+            event.data.tool_call_id for event in result.events
+            if event.type == "tool.call.started" and isinstance(event.data, ToolEventData)
+        )
+        if starts:
+            start_batches.append(starts)
+        return result
+
+    monkeypatch.setattr(runtime.session_store, "commit_run", record_starts)
     task = asyncio.create_task(loop.execute(handle.run_id, CONTEXT))
     try:
         # A sequential executor cannot reach this barrier: no handler may finish yet.
         await asyncio.wait_for(all_entered.wait(), 2)
+        assert start_batches == [tuple(release)]
         assert len(model.requests) == 1
         release["call_1"].set()
         events = await _wait_for_tool_event(
@@ -5010,6 +5200,7 @@ async def test_responses_stream_failure_recovers_through_real_adapter_and_loop(
         InMemoryConversationSummaryStore,
         PersistentSummaryContextReducer,
     )
+    from sagents.v2.context.session_history import SessionHistoryLedgerBuilder
     from sagents.v2.model import OpenAIResponsesConfig, OpenAIResponsesModelProvider
 
     monkeypatch.setattr(AgentLoopEngine, "_PROVIDER_RETRY_BASE_SECONDS", 0)
@@ -5114,7 +5305,7 @@ async def test_responses_stream_failure_recovers_through_real_adapter_and_loop(
     runtime, handle, loop, _ = await setup_loop(
         model, tools=(), context_assembler=assembler
     )
-    setattr(assembler, 'history', SimpleNamespace(reader=runtime.session_store))
+    assembler.history = SessionHistoryLedgerBuilder(runtime.session_store)
     result = await loop.execute(handle.run_id, CONTEXT)
     assert result.state == (RunState.COMPLETED if recover else RunState.FAILED)
     context_error = upstream_code == "context_length_exceeded"

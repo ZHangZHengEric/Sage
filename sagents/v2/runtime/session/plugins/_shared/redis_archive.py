@@ -15,6 +15,7 @@ from .aggregate import _json
 from .redis_metadata import _read_redis_fields_batched, metadata_index_keys
 
 LOGGER = get_logger(__name__)
+_MAX_COMPACTION_INPUT_BYTES = 8 * 1024 * 1024
 
 
 class RedisArchiveProtocol:
@@ -160,15 +161,16 @@ class RedisArchiveProtocol:
             await self._redis.delete(self._key(f"snapshot:{fields['base_snapshot']}"))
 
     async def _write_archive_snapshot(self, sid, fields):
-        """Write an immutable snapshot while SQL serialization remains held."""
+        """Copy only revisions absent from SQL while its Session guard is held."""
         deleted = fields.get("deleted") == "1"
         if deleted:
             await self._archive.delete_archived_sessions((sid,))
         else:
+            key = self._session_key(sid)
             previous = await self._archive.revision(sid)
             base = None
             if fields.get("base_revision") is None:
-                base = await asyncio.to_thread(json.loads, fields["base"])
+                base = await self._archive_base(key, fields)
                 base_revision = int(base["sessions"][0]["revision"])
             else:
                 base_revision = int(fields["base_revision"])
@@ -180,19 +182,21 @@ class RedisArchiveProtocol:
                 # New sessions have a small initial base. Legacy compact snapshots
                 # need a one-time baseline before their retained journal can append.
                 if base is None:
-                    base = await asyncio.to_thread(json.loads, fields["base"])
+                    base = await self._archive_base(key, fields)
                 attachments = {}
                 for identity in sorted(missing):
                     attachments[identity] = await self._read_archive_attachment(attachment_key, identity)
                 await self._archive.archive_session(base, attachments)
+                missing.clear()
+                del attachments
+                del base
                 previous = base_revision
-            else:
-                for identity in sorted(missing):
-                    content = await self._read_archive_attachment(attachment_key, identity)
-                    await self._archive.archive_attachments(sid, {identity: content})
+            for identity in sorted(missing):
+                content = await self._read_archive_attachment(attachment_key, identity)
+                await self._archive.archive_attachments(sid, {identity: content})
+
             batch, size = [], 0
-            for revision in range(previous + 1, int(fields["revision"]) + 1):
-                encoded = fields[f"d:{revision}"]
+            async for revision, encoded in self._archive_delta_rows(key, sid, previous, int(fields["revision"])):
                 encoded_size = len(encoded.encode("utf-8"))
                 if batch and (
                     len(batch) >= self.archive_batch_rows
@@ -205,6 +209,64 @@ class RedisArchiveProtocol:
                 size += encoded_size
             if batch:
                 await self._archive.archive_batch(sid, batch)
+
+    async def _archive_delta_rows(self, key, sid, previous, last):
+        """Pipeline sizes and read bounded groups of immutable journal fields."""
+        for start in range(previous + 1, last + 1, self.archive_batch_rows):
+            stop = min(start + self.archive_batch_rows, last + 1)
+            async with self._redis.pipeline(transaction=False) as pipe:
+                for revision in range(start, stop):
+                    pipe.hstrlen(key, f"d:{revision}")
+                sizes = await pipe.execute()
+            first, size = start, 0
+            for revision, row_size in zip(range(start, stop), sizes, strict=True):
+                if not row_size:
+                    raise self._storage_error(f"Redis archive revision {revision} is missing for {sid}")
+                if revision > first and size + row_size > self.archive_batch_bytes:
+                    async for row in self._read_archive_delta_batch(key, sid, first, revision):
+                        yield row
+                    first, size = revision, 0
+                size += row_size
+            async for row in self._read_archive_delta_batch(key, sid, first, stop):
+                yield row
+
+    async def _read_archive_delta_batch(self, key, sid, start, stop):
+        revisions = range(start, stop)
+        values = await self._redis.hmget(key, [f"d:{revision}" for revision in revisions])
+        for revision, value in zip(revisions, values, strict=True):
+            if value is None:
+                raise self._storage_error(f"Redis archive revision {revision} is missing for {sid}")
+            yield revision, value
+
+    async def _archive_base(self, key, fields):
+        encoded = await self._read_snapshot_base(key, fields)
+        if encoded is None:
+            raise self._storage_error("Redis archive base changed during capture")
+        return await asyncio.to_thread(json.loads, encoded)
+
+    async def _read_compaction_input(self, key, fields):
+        """Only materialize small Redis aggregates for opportunistic compaction."""
+        if fields.get("deleted") == "1" or "base_revision" not in fields:
+            return None
+        first = int(fields["base_revision"]) + 1
+        last = int(fields["revision"])
+        if last - first + 1 < self.snapshot_interval:
+            return None
+        token = fields.get("base_snapshot")
+        size = (
+            int(fields["base_parts"]) * self.snapshot_chunk_chars * 4
+            if token else await self._redis.hstrlen(key, "base")
+        )
+        if size > _MAX_COMPACTION_INPUT_BYTES:
+            return None
+        for start in range(first, last + 1, 128):
+            async with self._redis.pipeline(transaction=False) as pipe:
+                for revision in range(start, min(start + 128, last + 1)):
+                    pipe.hstrlen(key, f"d:{revision}")
+                size += sum(await pipe.execute())
+            if size > _MAX_COMPACTION_INPUT_BYTES:
+                return None
+        return await self._read_hot(key)
 
     async def _read_archive_attachment(self, key, identity):
         value = await self._redis.hget(key, identity)
@@ -246,7 +308,10 @@ class RedisArchiveProtocol:
                     if parent is not None:
                         pipe.zrem(self._key("child-edges:v2"), parent + "\0" + sid)
                 else:
-                    pipe.hset(key, "archived_revision", fields["revision"])
+                    pipe.hset(key, mapping={
+                        "archived_revision": fields["revision"],
+                        "archived_prefix": f'{fields["revision"]}:{fields["last_sequence"]}',
+                    })
                 if deleted or quiescent == "1":
                     pipe.srem(self._key("resident"), sid)
                     pipe.srem(self._key("dispatch_sessions"), sid)

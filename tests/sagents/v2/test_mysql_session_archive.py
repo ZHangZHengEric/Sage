@@ -50,6 +50,27 @@ async def test_archive_revision_prefetch_uses_bounded_sql_batches():
 
 
 @pytest.mark.asyncio
+async def test_archive_retries_mysql_deadlock_after_rollback():
+    from pymysql.err import OperationalError
+
+    value, connection, cursor = archive()
+    attempts = 0
+
+    async def execute(statement, *_):
+        nonlocal attempts
+        if "FOR UPDATE" in statement:
+            attempts += 1
+            if attempts == 1:
+                raise OperationalError(1213, "simulated deadlock")
+
+    cursor.execute.side_effect = execute
+    await value.archive_session(await payload(), {})
+    assert attempts == 2
+    connection.rollback.assert_awaited_once()
+    connection.commit.assert_awaited_once()
+
+
+@pytest.mark.asyncio
 async def test_archive_publishes_complete_recoverable_state_in_one_transaction():
     state = await payload()
     value, connection, cursor = archive()

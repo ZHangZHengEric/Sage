@@ -32,6 +32,7 @@ import 'workspace_panels/workspace_panel_plugin.dart';
 import 'workspace_panels/desktop_plugin_panel.dart';
 
 part 'workspace/thread.dart';
+part 'workspace/background_tasks.dart';
 part 'workspace/replay.dart';
 part 'workspace/plan_preview.dart';
 part 'workspace/plan_decision_composer.dart';
@@ -91,6 +92,9 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
   bool get _isCustomPluginActive =>
       _panelDockController.activePlugin is DesktopPluginPanel ||
       _panelDockController.activePlugin is _DesktopPluginCollectionPanel;
+  bool get _canExpandToFit =>
+      _isCustomPluginActive ||
+      _panelDockController.activePluginId == _BackgroundTasksPanelPlugin.panelId;
 
   void _restorePluginDock() {
     if (_workspaceExpanded) {
@@ -188,6 +192,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
       _panelDockController.activePluginId == _DesktopPluginCollectionPanel.panelId;
 
   WorkspacePanelInstance? _openDockPanel(String id) {
+    if (id == _BackgroundTasksPanelPlugin.panelId) return _openTaskPanel();
     if (id == _DesktopPluginCollectionPanel.panelId) {
       _pluginReturnFocus = FocusManager.instance.primaryFocus;
       setState(() {
@@ -197,6 +202,21 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
       });
     }
     return _panelDockController.open(id);
+  }
+
+  WorkspacePanelInstance? _openTaskPanel() {
+    if (_workspaceCollapsed) setState(() => _workspaceCollapsed = false);
+    return _panelDockController.open(_BackgroundTasksPanelPlugin.panelId);
+  }
+
+  void _openTaskList() {
+    _backgroundTaskFeed.select(null);
+    _openTaskPanel();
+  }
+
+  void _openTaskDetails(BackgroundTask task) {
+    _backgroundTaskFeed.select(task);
+    _openTaskPanel();
   }
 
   void _pluginMounted(String id) {
@@ -287,10 +307,12 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
   late WorkspacePanelRegistry _panelRegistry;
   late WorkspacePanelDockController _panelDockController;
   late bool _ownsPanelDockController;
+  late _BackgroundTaskFeed _backgroundTaskFeed;
 
   WorkspacePanelServices get _panelServices => WorkspacePanelServices({
     WorkspaceController: widget.controller,
     _PlanPreviewState: _planPreview,
+    _BackgroundTaskFeed: _backgroundTaskFeed,
     ValueNotifier<ReplayHtmlFrame?>: _replayFrame,
     TerminalService: widget.controller.terminalService,
     WorkspacePanelSelection: WorkspacePanelSelection(
@@ -309,6 +331,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     _panelDockController =
         widget.panelDockController ?? WorkspacePanelDockController();
     _ownsPanelDockController = widget.panelDockController == null;
+    _backgroundTaskFeed = _BackgroundTaskFeed(widget.controller, _openTaskPanel);
     _rebuildPanelRegistry();
     _panelDockController.addListener(_onStudioDockChanged);
     widget.controller.addListener(_onStudioSelectionChanged);
@@ -320,6 +343,8 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
   void didUpdateWidget(covariant WorkspaceScreen oldWidget) {
     super.didUpdateWidget(oldWidget);
     if (oldWidget.controller != widget.controller) {
+      _backgroundTaskFeed.dispose();
+      _backgroundTaskFeed = _BackgroundTaskFeed(widget.controller, _openTaskPanel);
       oldWidget.controller.removeListener(_onStudioSelectionChanged);
       oldWidget.controller.removeListener(_onOpenUiSelectionChanged);
       oldWidget.controller.desktopPlugins.removeListener(
@@ -346,6 +371,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
 
   @override
   void dispose() {
+    _backgroundTaskFeed.dispose();
     _panelDockController.removeListener(_onStudioDockChanged);
     widget.controller.removeListener(_onStudioSelectionChanged);
     widget.controller.removeListener(_onOpenUiSelectionChanged);
@@ -360,6 +386,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
     _panelRegistry = WorkspacePanelRegistry([
       const _FileWorkspacePanelPlugin(),
       const TerminalWorkspacePanelPlugin(),
+      const _BackgroundTasksPanelPlugin(),
       ...widget.panelPlugins,
       _DesktopPluginCollectionPanel(
         widget.controller,
@@ -512,6 +539,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                       controller: widget.controller,
                       onNavigateConversation: () =>
                           _restoreDockForConversation(canDockPlugin: false),
+                      onOpenTasks: _openTaskList,
                       onOpenPlugin: _openDesktopPlugin,
                       onOpenPluginCollection: _openDesktopPluginCollection,
                       pluginCollectionSelected: _pluginCollectionSelected,
@@ -553,6 +581,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                               if (mounted) _replayFrame.value = frame;
                             },
                             onOpenPlan: _openPlanPreview,
+                            onOpenBackgroundTask: _openTaskDetails,
                             controller: widget.controller,
                             compact: true,
                             railCollapsed: _railCollapsed,
@@ -615,7 +644,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
             _workspaceExpanded ||
             (!_workspaceCollapsed &&
                 !showSplitWorkspace &&
-                _isCustomPluginActive);
+                _canExpandToFit);
         _pluginAutoExpanded = expanded && !_workspaceExpanded;
         final showWorkspace =
             !_workspaceCollapsed && (showSplitWorkspace || expanded);
@@ -640,6 +669,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                             _restoreDockForConversation(
                               canDockPlugin: showSplitWorkspace,
                             ),
+                        onOpenTasks: _openTaskList,
                         onOpenPlugin: _openDesktopPlugin,
                         onOpenPluginCollection: _openDesktopPluginCollection,
                         pluginCollectionSelected: _pluginCollectionSelected,
@@ -690,6 +720,7 @@ class _WorkspaceScreenState extends State<WorkspaceScreen> {
                                 if (mounted) _replayFrame.value = frame;
                               },
                               onOpenPlan: _openPlanPreview,
+                              onOpenBackgroundTask: _openTaskDetails,
                               controller: widget.controller,
                               railCollapsed: _railCollapsed,
                               workspaceCollapsed:
@@ -812,6 +843,7 @@ class _ProjectRail extends StatefulWidget {
     required this.controller,
     required this.onNavigateConversation,
     required this.onOpenSettings,
+    required this.onOpenTasks,
     required this.onOpenPlugin,
     required this.onOpenPluginCollection,
     required this.pluginCollectionSelected,
@@ -822,6 +854,7 @@ class _ProjectRail extends StatefulWidget {
   final WorkspaceController controller;
   final VoidCallback onNavigateConversation;
   final VoidCallback onOpenSettings;
+  final VoidCallback onOpenTasks;
   final ValueChanged<String> onOpenPlugin;
   final VoidCallback onOpenPluginCollection;
   final bool pluginCollectionSelected;
@@ -899,11 +932,12 @@ class _ProjectRailState extends State<_ProjectRail> {
         onDelete: () => _deleteConversation(context, groupId, conversation),
       ),
       if (hasChildren && expanded)
-        ..._subSessionTiles(conversation, conversation.sessionId, depth: 0),
+        ..._subSessionTiles(groupId, conversation, conversation.sessionId, depth: 0),
     ];
   }
 
   List<Widget> _subSessionTiles(
+    String groupId,
     Conversation root,
     String? parentSessionId, {
     required int depth,
@@ -921,10 +955,12 @@ class _ProjectRailState extends State<_ProjectRail> {
               widget.controller.selectedSubSessionId == child.sessionId,
           onTap: () {
             widget.onNavigateConversation();
-            widget.controller.selectSubSession(root.id, child.sessionId ?? '');
+            widget.controller.selectSubSession(
+              root.id, child.sessionId ?? '', groupId: groupId,
+            );
           },
         ),
-        ..._subSessionTiles(root, child.sessionId, depth: depth + 1),
+        ..._subSessionTiles(groupId, root, child.sessionId, depth: depth + 1),
       ],
     ];
   }
@@ -950,6 +986,11 @@ class _ProjectRailState extends State<_ProjectRail> {
                   icon: CupertinoIcons.gear,
                   onTap: widget.onOpenSettings,
                 ),
+              ),
+              _SidebarIconButton(
+                tooltip: context.l10n.text('tasks.title'),
+                icon: CupertinoIcons.list_bullet,
+                onTap: widget.onOpenTasks,
               ),
               const SizedBox(width: 8),
               SizedBox(
@@ -1138,10 +1179,25 @@ class _ProjectRailState extends State<_ProjectRail> {
                 ],
               ),
             ),
-            _SidebarFooterAction(
-              icon: CupertinoIcons.gear,
-              label: context.l10n.text('workspace.settings'),
-              onTap: widget.onOpenSettings,
+            Row(
+              children: [
+                Expanded(
+                  child: _SidebarFooterAction(
+                    icon: CupertinoIcons.gear,
+                    label: context.l10n.text('workspace.settings'),
+                    onTap: widget.onOpenSettings,
+                  ),
+                ),
+                Padding(
+                  padding: const EdgeInsets.only(right: 14, bottom: 6),
+                  child: _SidebarIconButton(
+                    tooltip: context.l10n.text('tasks.title'),
+                    icon: CupertinoIcons.list_bullet,
+                    onTap: widget.onOpenTasks,
+                    keyValue: 'background-tasks-button',
+                  ),
+                ),
+              ],
             ),
           ],
         ),
@@ -1582,6 +1638,7 @@ class _SubSessionTile extends StatelessWidget {
   @override
   Widget build(BuildContext context) {
     final colors = Theme.of(context).colorScheme;
+    final backgroundState = conversation.backgroundTaskState;
     return InkWell(
       key: ValueKey('sub-session-tile:${conversation.sessionId}'),
       borderRadius: BorderRadius.circular(8),
@@ -1606,6 +1663,7 @@ class _SubSessionTile extends StatelessWidget {
             ),
             const SizedBox(width: 6),
             Expanded(
+              flex: 3,
               child: Text(
                 conversation.title,
                 maxLines: 1,
@@ -1616,7 +1674,24 @@ class _SubSessionTile extends StatelessWidget {
                 ),
               ),
             ),
-            if (conversation.pendingInteraction != null)
+            if (backgroundState != null)
+              Flexible(
+                flex: 2,
+                child: Tooltip(
+                  message: context.l10n.text('tasks.$backgroundState'),
+                  child: Text(
+                    context.l10n.text('tasks.$backgroundState'),
+                    maxLines: 1,
+                    overflow: TextOverflow.ellipsis,
+                    style: Theme.of(context).textTheme.labelSmall?.copyWith(
+                      color: backgroundState == 'waiting_for_user'
+                          ? colors.tertiary
+                          : colors.onSurfaceVariant,
+                    ),
+                  ),
+                ),
+              )
+            else if (conversation.pendingInteraction != null)
               Icon(
                 CupertinoIcons.exclamationmark_circle_fill,
                 size: 13,

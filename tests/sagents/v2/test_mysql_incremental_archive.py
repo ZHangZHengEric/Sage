@@ -13,6 +13,7 @@ from sagents.v2.contracts.commands import InputItem
 from sagents.v2.contracts.items import TextBlock
 from sagents.v2.contracts.run_state import RunState
 from sagents.v2.runtime.session.contracts import EventDraft
+from sagents.v2.runtime.session.journal import expand_command_event_references
 from sagents.v2.runtime.session.plugins.mysql.distributed_archive import DistributedMysqlSessionArchive as MysqlSessionArchive
 from sagents.v2.runtime.session.plugins.mysql.state import _SCHEMA_TABLES
 from sagents.v2.runtime.session.plugins._shared.aggregate import _decode_json
@@ -100,7 +101,8 @@ async def test_incremental_archive_retries_after_a_committed_prefix_without_dupl
         assert not await redis.sismember(value._key("pending"), sid)
         actual = await mysql_archive._fetch_session(sid)
         actual.pop("_mutation_count")
-        assert actual == expected
+        assert any("event_sequences" in receipt["result"] for receipt in actual["command_results"])
+        assert expand_command_event_references(actual) == expected
         assert len(batches) >= 3
         for batch in batches:
             assert len(batch) <= value.archive_batch_rows
@@ -112,6 +114,16 @@ async def test_incremental_archive_retries_after_a_committed_prefix_without_dupl
                     f"FROM {mysql_archive._table('run_events')} WHERE session_id = %s AND run_id = %s", (sid, rid))
                 total, distinct = await cursor.fetchone()
         assert total == distinct == len(expected["run_events"][rid])
+
+        revision = expected["sessions"][0]["revision"]
+        async with mysql_archive._writer_connection() as connection:
+            async with connection.cursor() as cursor:
+                compact = await mysql_archive._compact_archive_metadata(cursor, sid, revision, revision - 1)
+                assert compact["sessions"][0]["revision"] == revision - 1
+            await connection.commit()
+        tail = await mysql_archive._fetch_session(sid)
+        assert tail.pop("_mutation_count") == 1
+        assert expand_command_event_references(tail) == expected
     finally:
         mysql_archive.archive_batch = original
         await value.close()

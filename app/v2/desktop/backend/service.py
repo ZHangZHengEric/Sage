@@ -563,6 +563,7 @@ class DesktopV2Service(
                     "run": run.model_dump(mode="json"),
                     "agent_id": catalog_agent_id(command),
                     "parent_run_id": command.parent_run_id
+                    or command.background_of_run_id
                     or metadata.get("fork_source_run_id"),
                     "parent_tool_call_id": str(
                         metadata.get("parent_tool_call_id") or ""
@@ -591,7 +592,7 @@ class DesktopV2Service(
         assert self.session_access is not None
         context = self._context(user_id)
         async for observation in self.session_access.subscribe_session_tree(
-            session_id, context, include_root=False
+            session_id, context, include_root=False, include_background_events=False,
         ):
             command = observation.start_command
             metadata = command.config.metadata
@@ -602,6 +603,7 @@ class DesktopV2Service(
                     "run": observation.run.model_dump(mode="json"),
                     "agent_id": catalog_agent_id(command),
                     "parent_run_id": command.parent_run_id
+                    or command.background_of_run_id
                     or metadata.get("fork_source_run_id"),
                     "parent_tool_call_id": str(
                         metadata.get("parent_tool_call_id") or ""

@@ -60,6 +60,7 @@ String toolPresentationCategory(String rawName) {
   if (const {
     'sys_spawn_agent',
     'sys_delegate_task',
+    'sys_submit_background_tasks',
     'sys_team_delegate_task',
   }.contains(name)) {
     return 'agent';
@@ -244,6 +245,7 @@ ToolArgumentPresentation toolArgumentPresentation(
         _firstText(arguments, const ['description']),
       ]);
     case 'sys_delegate_task':
+    case 'sys_submit_background_tasks':
     case 'sys_team_delegate_task':
       return _delegationPresentation(arguments, language);
     case 'browser_navigate':
@@ -1389,6 +1391,7 @@ const _toolArgumentOrder = <String, List<String>>{
   'load_skill': ['name', 'skill_name'],
   'sys_spawn_agent': ['role', 'task', 'prompt'],
   'sys_delegate_task': ['tasks', 'task', 'prompt'],
+  'sys_submit_background_tasks': ['tasks', 'task', 'prompt'],
   'sys_team_delegate_task': ['tasks', 'task', 'prompt'],
   'goal_complete': ['summary'],
   'questionnaire_async': ['questions'],

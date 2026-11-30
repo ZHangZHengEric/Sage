@@ -22,8 +22,9 @@ from sagents.v2.runtime.execution.ownership import (
     is_lease_loss,
     require_execution_ownership,
 )
+from sagents.v2.runtime.observability.timing import measure_framework_phase
 from sagents.v2.contracts.conversation import order_tool_context
-from sagents.v2.agent.progress import inspection_progress, repeated_cycles
+from sagents.v2.agent.progress import inspection_progress, repeated_cycles, tool_cycle_fingerprint
 from sagents.v2.agent.state import AgentLoopCheckpointCodec, AgentLoopCheckpointState
 from sagents.v2.agent.stream_batcher import StreamEventBatcher
 from sagents.v2.agent.model_recovery import (
@@ -37,6 +38,7 @@ from sagents.v2.model.contracts import (
     ModelResponse,
     ModelToolCall,
 )
+from sagents.v2.model.delivery_text import clean_delivery_text
 from sagents.v2.contracts.model_recovery import ModelRecoveryAction, ModelRecoveryState, ModelFailure, ModelFailureKind
 from sagents.v2.model.recovery_policy import (
     ModelRecoveryPolicy, checked_response, reserve_recovery, failure_from_error,
@@ -50,8 +52,10 @@ from sagents.v2.agent.step_request import (
 )
 from sagents.v2.context import ContextAssembler, DefaultContextAssembler
 from sagents.v2.context.system_context import with_session_context
+from sagents.v2.context.summary import reuse_summary_validation
 from sagents.v2.context.session_history import (
     RunLedgerRebuilder,
+    SessionEventModelProjector,
     SessionHistoryLedgerBuilder,
 )
 from sagents.v2.memory import (
@@ -59,6 +63,7 @@ from sagents.v2.memory import (
     MemoryRecallQueryGenerator,
 )
 from sagents.v2.model.provider import ModelProvider
+from sagents.v2.model.inline_images import reuse_inline_image_checks
 from sagents.v2.agent.policy.plugins.continuation import CompositeContinuationPolicy
 from sagents.v2.agent.policy.continuation import (
     ContinuationAction,
@@ -232,6 +237,31 @@ class _LedgerDigest:
 _ACTIVE_LEDGER_DIGEST: ContextVar[_LedgerDigest | None] = ContextVar("agent_ledger_digest", default=None)
 
 
+@dataclass
+class _DriveReads:
+    run_id: str
+    store: object
+    command: StartRun | None
+    resolved_effects_through: int = 0
+    # One already-built response, handed back to the same step after commit.
+    response_checkpoint: tuple[ModelResponse, AgentLoopCheckpointState] | None = None
+
+
+_ACTIVE_DRIVE_READS: ContextVar[_DriveReads | None] = ContextVar("agent_drive_reads", default=None)
+
+
+async def _driving_command(store, run_id: str) -> StartRun:
+    reads = _ACTIVE_DRIVE_READS.get()
+    if (
+        reads is not None
+        and reads.store is store
+        and reads.run_id == run_id
+        and reads.command is not None
+    ):
+        return reads.command
+    return await store.get_start_command(run_id)
+
+
 class AgentLoopEngine:
     # Retry only the uncommitted model request, before Tool dispatch. Partial
     # Items are cancelled and never enter canonical model history.
@@ -266,9 +296,11 @@ class AgentLoopEngine:
         self_configuration=None,
         skill_loader=None,
         preload_skills: tuple[str, ...] = (),
+        stream_conversation_replies: bool = False,
         clock: Callable = utc_now,
     ) -> None:
         self.self_configuration = self_configuration
+        self.stream_conversation_replies = stream_conversation_replies
         if self_configuration is not None:
             if step_request_builder is not None:
                 raise ValueError(
@@ -358,9 +390,17 @@ class AgentLoopEngine:
                 model=model,
             )
         )
-        self.ledger_rebuilder = ledger_rebuilder or SessionHistoryLedgerBuilder(
-            runtime.session_store
-        )
+        history = self.context_assembler.history if type(self.context_assembler) is DefaultContextAssembler else None
+        if (
+            ledger_rebuilder is None
+            and history is not None
+            and history.reader is runtime.session_store
+            and type(history.projector) is SessionEventModelProjector
+        ):
+            ledger_rebuilder = history
+        self.ledger_rebuilder = ledger_rebuilder or SessionHistoryLedgerBuilder(runtime.session_store)
+        if history is not None and self.ledger_rebuilder is not history:
+            history.storage_window = False
         self.automatic_memory_recall = automatic_memory_recall
         self.memory_recall_limit = max(1, min(int(memory_recall_limit), 100))
         self.memory_recall_query_generator = (
@@ -404,10 +444,12 @@ class AgentLoopEngine:
         messages = await self.context_assembler.initial_ledger(
             command, run_id=run.run_id
         )
+        get_storage_base = getattr(self.context_assembler, "storage_history_base", None)
         state = AgentLoopCheckpointState(
             turn_id=turn_id,
             step_number=1,
             messages=messages,
+            storage_history_base=get_storage_base(run_id) if callable(get_storage_base) else None,
             pending_flow_boundary=command.config.flow_boundary,
         )
         run = await self._commit_running(
@@ -782,18 +824,56 @@ class AgentLoopEngine:
         Legacy Runs without one retain the conservative tool-barrier recovery.
         """
 
-        run = await self.runtime.get_run(run_id)
+        store = self.runtime.session_store
+        read_state = getattr(store, "read_interrupted_run_recovery_state", None)
+        recovered = await read_state(run_id) if callable(read_state) else None
+        run = recovered.run if recovered is not None else await self.runtime.get_run(run_id)
         self._assert_resolved_spec_compatible(run.resolved_spec_hash)
         if run.state not in {RunState.RUNNING, RunState.SUSPEND_REQUESTED}:
             return run
-        command = await self.runtime.session_store.get_start_command(run_id)
+        command = recovered.command if recovered is not None else await store.get_start_command(run_id)
+        if command is None:
+            raise self._conflict("run.header_not_found", "interrupted Run has no Start command")
+        start_command = command
         command = with_session_context(command, run.session_id)
         context = self._context_for_command(context, command)
-        events = await self.runtime.session_store.read_events(run_id)
+        read_indexed_events = getattr(store, "read_indexed_run_events", None)
+        async def read_current_events(after=0):
+            remaining = run.last_run_sequence - after
+            if remaining <= 0:
+                return ()
+            if recovered is not None and callable(read_indexed_events):
+                return await read_indexed_events(
+                    run_id, run.session_id, after_sequence=after, limit=remaining,
+                )
+            return await store.read_events(run_id, after_sequence=after, limit=remaining)
+
+        checkpoint = None
+        saved_state = None
+        delta_only = False
         if run.checkpoint_id is not None:
-            checkpoint = await self.runtime.session_store.get_checkpoint(
-                run.checkpoint_id
-            )
+            checkpoint = recovered.checkpoint if recovered is not None else await store.get_checkpoint(run.checkpoint_id)
+            if checkpoint is None:
+                raise self._conflict("checkpoint.not_found_for_run", "interrupted Run checkpoint is missing")
+            if (checkpoint.checkpoint_codec_version == AgentLoopCheckpointCodec.version
+                    and checkpoint.state.get("execution_checkpoint") is True
+                    and "recovery_run_prefix" in checkpoint.state
+                    and checkpoint.run_sequence <= run.last_run_sequence):
+                saved_state = AgentLoopCheckpointCodec.decode(checkpoint.state)
+                events = await read_current_events(checkpoint.run_sequence)
+                delta_only = (
+                    saved_state.storage_history_base is not None
+                    and saved_state.recovery_run_prefix is not None
+                    and len(events) == run.last_run_sequence - checkpoint.run_sequence
+                    and all(
+                        (event.run_id, event.session_id, event.run_sequence) == (run_id, run.session_id, sequence)
+                        for sequence, event in enumerate(events, checkpoint.run_sequence + 1)
+                    )
+                    and self._can_apply_recovery_delta(events)
+                )
+        if not delta_only:
+            events = await read_current_events()
+        if checkpoint is not None:
             resumed_after_checkpoint = any(
                 event.type == "run.resumed"
                 and event.run_sequence > checkpoint.run_sequence
@@ -819,13 +899,27 @@ class AgentLoopEngine:
                     run.resolved_spec_hash,
                     checkpoint_hash=checkpoint.resolved_spec_hash,
                 )
-                state = AgentLoopCheckpointCodec.decode(checkpoint.state)
-                prefix = await self.ledger_rebuilder.rebuild(
-                    command,
-                    run_id=run_id,
-                    through_run_sequence=checkpoint.run_sequence,
-                )
-                if state.ledger_digest != self._ledger_digest(prefix):
+                state = saved_state or AgentLoopCheckpointCodec.decode(checkpoint.state)
+                if delta_only:
+                    self.ledger_rebuilder.restore_storage_base(run_id, state.storage_history_base)
+                    prefix = (*state.storage_history_base, *state.recovery_run_prefix)
+                elif state.storage_history_base is not None:
+                    async def rebuild(command, *, run_id, through_run_sequence=None):
+                        return await self.ledger_rebuilder.rebuild_from_storage_base(
+                            command, run_id=run_id, base=state.storage_history_base,
+                            through_run_sequence=through_run_sequence, events=events,
+                        )
+                else:
+                    rebuild = self.ledger_rebuilder.rebuild
+                    prepare = getattr(self.ledger_rebuilder, "prepare_rebuild", None)
+                    if callable(prepare):
+                        rebuild = await prepare(run_id)
+                if not delta_only:
+                    prefix = await rebuild(
+                        command, run_id=run_id, through_run_sequence=checkpoint.run_sequence,
+                    )
+                verified_ledger = _LedgerDigest()
+                if state.ledger_digest != verified_ledger.calculate(prefix):
                     raise SageV2Error(
                         RuntimeErrorInfo(
                             code="loop.checkpoint_ledger_mismatch",
@@ -834,7 +928,8 @@ class AgentLoopEngine:
                             safe_to_resume=False,
                         )
                     )
-                messages = await self.ledger_rebuilder.rebuild(command, run_id=run_id)
+                messages = prefix if delta_only else await rebuild(command, run_id=run_id)
+                del prefix
                 await self._restore_skill_state(
                     run_id, checkpoint_state=state.skill_state, legacy=True
                 )
@@ -889,12 +984,12 @@ class AgentLoopEngine:
                         "expanded_tool_names": self.tool_selection_policy.expanded_tools(
                             run_id
                         ),
-                        "total_input_tokens": sum(
+                        "total_input_tokens": (state.total_input_tokens if delta_only else 0) + sum(
                             e.data.usage.input_tokens
                             for e in events
                             if isinstance(e.data, UsageEventData)
                         ),
-                        "total_output_tokens": sum(
+                        "total_output_tokens": (state.total_output_tokens if delta_only else 0) + sum(
                             e.data.usage.output_tokens
                             for e in events
                             if isinstance(e.data, UsageEventData)
@@ -924,7 +1019,9 @@ class AgentLoopEngine:
                         return await self._continue_resolved_checkpoint(
                             run, state, resolution, interaction_id, command, context
                         )
-                return await self._drive(run, state, context)
+                return await self._drive(
+                    run, state, context, ledger_hasher=verified_ledger, start_command=start_command,
+                )
         await self._restore_skill_state(run_id, legacy=True)
         if any(
             event.type in {"tool.call.succeeded", "tool.call.reconciled"}
@@ -1141,6 +1238,15 @@ class AgentLoopEngine:
             ),
         )
 
+    @staticmethod
+    def _can_apply_recovery_delta(events) -> bool:
+        # These events cannot change the model ledger or settle a tool. A
+        # response, interaction, or tool boundary needs canonical replay.
+        return all(
+            event.type in {"run.started", "step.started"} or isinstance(event.data, UsageEventData)
+            for event in events
+        )
+
     def _recovered_questionnaire_completed(self, run, state, events) -> bool:
         items = {
             event.item_id: event.data.item
@@ -1236,11 +1342,18 @@ class AgentLoopEngine:
         command = with_session_context(command, run.session_id)
         context = self._context_for_command(context, command)
         await self._prepare_self_configuration(run_id, context)
-        rebuilt_messages = await self.ledger_rebuilder.rebuild(
-            command,
-            run_id=run_id,
-            through_run_sequence=checkpoint.run_sequence,
-        )
+        if state.storage_history_base is not None and state.recovery_run_prefix is not None:
+            self.ledger_rebuilder.restore_storage_base(run_id, state.storage_history_base)
+            rebuilt_messages = (*state.storage_history_base, *state.recovery_run_prefix)
+        elif state.storage_history_base is None:
+            rebuilt_messages = await self.ledger_rebuilder.rebuild(
+                command, run_id=run_id, through_run_sequence=checkpoint.run_sequence,
+            )
+        else:
+            rebuilt_messages = await self.ledger_rebuilder.rebuild_from_storage_base(
+                command, run_id=run_id, base=state.storage_history_base,
+                through_run_sequence=checkpoint.run_sequence,
+            )
         rebuilt_digest = self._ledger_digest(rebuilt_messages)
         if state.ledger_digest is not None and state.ledger_digest != rebuilt_digest:
             raise SageV2Error(
@@ -1628,6 +1741,9 @@ class AgentLoopEngine:
         run: RunSnapshot,
         state: AgentLoopCheckpointState,
         context: RequestContext,
+        *,
+        ledger_hasher: _LedgerDigest | None = None,
+        start_command: StartRun | None = None,
     ) -> RunSnapshot:
         """Run Steps until completion, failure, or a durable suspension.
 
@@ -1638,8 +1754,10 @@ class AgentLoopEngine:
         """
 
 
-        command = await self.runtime.session_store.get_start_command(run.run_id)
-        command = with_session_context(command, run.session_id)
+        store = self.runtime.session_store
+        if start_command is None:
+            start_command = await store.get_start_command(run.run_id)
+        command = with_session_context(start_command, run.session_id)
         context = self._context_for_command(context, command)
         max_steps = command.config.max_steps or 24
         empty_response_retries = 0
@@ -1648,10 +1766,17 @@ class AgentLoopEngine:
         from sagents.v2.model.recovery_scope import recovery_scope
         from sagents.v2.runtime.artifact.workspace_images import bind_image_workspace
         scope = await self._create_recovery_scope(run, state, command, context)
-        ledger = _LedgerDigest()
+        ledger = ledger_hasher if ledger_hasher is not None else _LedgerDigest()
         token = _ACTIVE_LEDGER_DIGEST.set(ledger)
+        reads = _DriveReads(run.run_id, store, start_command)
+        reads_token = _ACTIVE_DRIVE_READS.set(reads)
         try:
-            with recovery_scope(scope), bind_image_workspace(self.tool_result_runtime):
+            with (
+                recovery_scope(scope),
+                bind_image_workspace(self.tool_result_runtime),
+                reuse_summary_validation(run.run_id),
+                reuse_inline_image_checks(),
+            ):
                 while run.state in {RunState.RUNNING, RunState.SUSPEND_REQUESTED}:
                     scope.step_key = state.model_recovery.logical_call_id or f"{run.run_id}:{state.stage_number}:{state.step_number}"
                     scope.primary_recovery = bool(state.model_recovery.logical_call_id)
@@ -1667,7 +1792,11 @@ class AgentLoopEngine:
                         return run
         finally:
             ledger.messages = ()
+            reads.store = None
+            reads.command = None
+            reads.response_checkpoint = None
             _ACTIVE_LEDGER_DIGEST.reset(token)
+            _ACTIVE_DRIVE_READS.reset(reads_token)
         return run
 
     async def _drive_step(
@@ -1749,14 +1878,23 @@ class AgentLoopEngine:
             state = state.model_copy(update={"messages": ordered_messages})
         # Phase 1: observe control-plane state only at a safe boundary. A
         # pause never snapshots the middle of arbitrary Python mutation.
-        current = await self.runtime.get_run(run.run_id)
+        replaying_response = state.pending_response_step_id is not None
+        store = self.runtime.session_store
+        claimed = None
+        if not replaying_response and getattr(store, "supports_steer_revision_snapshot", False) is True:
+            claimed = await store.claim_steers(
+                run_id=run.run_id,
+                expected_revision=None,
+                turn_id=state.turn_id,
+                context=context,
+            )
+        current = claimed.run if claimed is not None else await self.runtime.get_run(run.run_id)
         if current.state == RunState.SUSPEND_REQUESTED:
             return _DriveIteration(await self._suspend_at_safe_point(current, state, context), state, empty_response_retries, context_overflow_retries, stop=True)
         if current.state in TERMINAL_RUN_STATES:
             await self._release_run_resources(run.run_id)
             return _DriveIteration(current, state, empty_response_retries, context_overflow_retries, stop=True)
         run = current
-        replaying_response = state.pending_response_step_id is not None
         if replaying_response:
             step_id = state.pending_response_step_id
             response = self._pending_response(state)
@@ -1766,12 +1904,13 @@ class AgentLoopEngine:
                 for tool in await self.tool_catalog.list_tools(run_id=run.run_id)
             )
         else:
-            claimed = await self.runtime.session_store.claim_steers(
-                run_id=run.run_id,
-                expected_revision=run.revision,
-                turn_id=state.turn_id,
-                context=context,
-            )
+            if claimed is None:
+                claimed = await store.claim_steers(
+                    run_id=run.run_id,
+                    expected_revision=run.revision,
+                    turn_id=state.turn_id,
+                    context=context,
+                )
             if claimed.entries:
                 # Steering is appended to the model ledger in durable inbox
                 # order. It is not an Interaction reply and does not resume a
@@ -1847,10 +1986,11 @@ class AgentLoopEngine:
             except Exception as exc:
                 return _DriveIteration(await self._fail(run, state, step_id, RuntimeErrorInfo(code='loop.request_preparation_failed', category=ErrorCategory.PROVIDER_PERMANENT, message=exception_diagnostic_message(exc), safe_to_resume=True), context), state, empty_response_retries, context_overflow_retries, stop=True)
             request = prepared_step.request
-            budget = await evaluate_run_budget(
-                self.runtime.session_store, run, self.clock(),
-                usage_cache=self._budget_usage_cache, run_command=command,
-            )
+            with measure_framework_phase("model_budget_check"):
+                budget = await evaluate_run_budget(
+                    self.runtime.session_store, run, self.clock(),
+                    usage_cache=self._budget_usage_cache, run_command=command,
+                )
             if budget.error is not None:
                 return _DriveIteration(await self._fail(run, state, step_id, budget.error, context), state, empty_response_retries, context_overflow_retries, stop=True)
             if budget.remaining_tokens is not None:
@@ -1858,11 +1998,14 @@ class AgentLoopEngine:
                     request.max_output_tokens or budget.remaining_tokens,
                     budget.remaining_tokens,
                 )})
-            run = await self.runtime.get_run(run.run_id)
+            with measure_framework_phase("model_dispatch_control_read"):
+                run = await self.runtime.get_run(run.run_id)
             tools = prepared_step.tools
             system_requirements = self._system_requirements(request.messages)
             available_tools = tuple(tool.name for tool in tools)
             request_size = None
+            reads = _ACTIVE_DRIVE_READS.get()
+            response_checkpoint = None
             try:
                 # Phase 3: deltas are emitted as replay-buffered events, followed
                 # by completed Items that are authoritative for final content.
@@ -1895,6 +2038,10 @@ class AgentLoopEngine:
                     stop=not recovered or can_defer_run(run.run_id))
             except Exception as exc:
                 return _DriveIteration(await self._fail(run, state, step_id, RuntimeErrorInfo(code='model.provider_error', category=ErrorCategory.PROVIDER_PERMANENT, message=str(exc), safe_to_resume=True), context), state, empty_response_retries, context_overflow_retries, stop=True)
+            finally:
+                if reads is not None and reads.store is store and reads.run_id == run.run_id:
+                    response_checkpoint = reads.response_checkpoint
+                    reads.response_checkpoint = None
             if partial_suspension is not None:
                 return _DriveIteration(partial_suspension, state, empty_response_retries, context_overflow_retries, stop=True)
             assert response is not None
@@ -1905,13 +2052,27 @@ class AgentLoopEngine:
                 observe_response(request, response)
             empty_response_retries = 0
             context_overflow_retries = 0
-            state = state.model_copy(update={
+            next_call = {
                 "model_recovery": state.model_recovery.next_call(),
-                "provider_retry_attempts": 0, "rejected_input_characters": None,
-            })
-            state = self._state_after_model_response(
-                state, response, step_id, system_requirements, available_tools
-            )
+                "provider_retry_attempts": 0,
+                "rejected_input_characters": None,
+            }
+            if (
+                response_checkpoint is not None
+                and response_checkpoint[0] is response
+                and response_checkpoint[1].pending_response_step_id == step_id
+            ):
+                state = response_checkpoint[1].model_copy(update={
+                    **next_call,
+                    "pending_response_system_requirements": system_requirements,
+                    "pending_response_tool_names": available_tools,
+                })
+            else:
+                state = self._state_after_model_response(
+                    state.model_copy(update=next_call), response, step_id,
+                    system_requirements, available_tools,
+                )
+            response_checkpoint = None
 
         questionnaire_completed = state.pending_questionnaire_completed
         completed_tool_results: list[ToolExecutionResult] = []
@@ -2014,10 +2175,11 @@ class AgentLoopEngine:
                     owner_agent_id=command.agent_id,
                     owner_session_id=run.session_id,
                 )
-                run, policy, authorization_drafts = await self._authorize_tool_call(
-                    run, tool_call, definition, context, state.turn_id, step_id,
-                    command.invocation_mode, immediate_dispatch=immediate_dispatch,
-                )
+                with measure_framework_phase("tool_policy_wall"):
+                    run, policy, authorization_drafts = await self._authorize_tool_call(
+                        run, tool_call, definition, context, state.turn_id, step_id,
+                        command.invocation_mode, immediate_dispatch=immediate_dispatch,
+                    )
                 if policy.action == ToolPolicyAction.DENY:
                     denied = localize_error(
                         RuntimeErrorInfo(
@@ -2155,6 +2317,13 @@ class AgentLoopEngine:
         state = inspection_progress(
             state, response, completed_tool_results, read_tools
         )
+        if response.tool_calls:
+            signature = tool_cycle_fingerprint(response, self._pending_response_results(state))
+            state = state.model_copy(update={
+                "response_fingerprints": (
+                    (*state.response_fingerprints, signature)[-48:] if signature else ()
+                ),
+            })
         repeated = repeated_cycles(state.response_fingerprints)
         budget = await evaluate_run_budget(
             self.runtime.session_store, run, self.clock(),
@@ -2207,7 +2376,9 @@ class AgentLoopEngine:
         ):
             await scope.finish_episode()
             scope.primary_recovery = False
-            run = await self.runtime.get_run(run.run_id)
+            if questionnaire_completed:
+                # The policy path refreshes the Run after the decision.
+                run = await self.runtime.get_run(run.run_id)
         if invalid_tool_results:
             decision = ContinuationDecision(action=ContinuationAction.CONTINUE_STEP,
                 reason_code="tool.validation_retry", reason="Correct the failed calls using the available tool schemas and recorded validation feedback. Reuse successful sibling results; do not repeat completed operations.")
@@ -2331,11 +2502,7 @@ class AgentLoopEngine:
                 ContinuationAction.COMPLETE_TURN,
                 ContinuationAction.HANDOFF,
             }:
-                from sagents.v2.agent.autonomous_recovery import unresolved_effects
-
-                if unresolved_effects(
-                    await self.runtime.session_store.read_events(run.run_id)
-                ):
+                if await self._unresolved_tool_effects(run):
                     decision = decision.model_copy(
                         update={
                             "action": ContinuationAction.FAIL,
@@ -2356,8 +2523,20 @@ class AgentLoopEngine:
         )
         if decision.reason_code in {"flow.node_complete", "flow.node_continue"}:
             state = state.model_copy(update={"pending_flow_boundary": None})
-        if decision.action == ContinuationAction.COMPLETE_RUN:
-            return _DriveIteration(await self._complete(run, state, step_id, context), state, empty_response_retries, context_overflow_retries, stop=True)
+        if decision.action in {ContinuationAction.COMPLETE_RUN, ContinuationAction.COMPLETE_TURN, ContinuationAction.HANDOFF}:
+            try:
+                completed = await self._complete(run, state, step_id, context)
+            except SageV2Error as exc:
+                if exc.info.code != "background.instructions_pending":
+                    raise
+                decision = decision.model_copy(update={
+                    "action": ContinuationAction.CONTINUE_STEP,
+                    "reason_code": "background.instructions_pending",
+                    "reason": "The user added instructions while this task was responding.",
+                })
+                decision_drafts = self._continuation_drafts(decision, state.turn_id, step_id)
+            else:
+                return _DriveIteration(completed, state, empty_response_retries, context_overflow_retries, stop=True)
         if decision.action == ContinuationAction.FAIL:
             return _DriveIteration(await self._fail(run, state, step_id, decision.error or RuntimeErrorInfo(code=decision.reason_code, category=ErrorCategory.VALIDATION, message=decision.reason, safe_to_resume=True), context), state, empty_response_retries, context_overflow_retries, stop=True)
         if advance_stage:
@@ -2386,11 +2565,6 @@ class AgentLoopEngine:
             return _DriveIteration(run, state, empty_response_retries, context_overflow_retries)
         if decision.action == ContinuationAction.REQUEST_INTERACTION:
             return _DriveIteration(await self._suspend_for_continuation_interaction(run, state, decision, context, step_id), state, empty_response_retries, context_overflow_retries, stop=True)
-        if decision.action in {
-            ContinuationAction.COMPLETE_TURN,
-            ContinuationAction.HANDOFF,
-        }:
-            return _DriveIteration(await self._complete(run, state, step_id, context), state, empty_response_retries, context_overflow_retries, stop=True)
         continuation_reason = None
         if (
             decision.action == ContinuationAction.CONTINUE_STEP
@@ -2497,9 +2671,11 @@ class AgentLoopEngine:
                 "total_output_tokens": state.total_output_tokens
                 + response.usage.output_tokens,
                 "response_fingerprints": (
-                    *state.response_fingerprints,
-                    self._response_fingerprint(response),
-                )[-48:],
+                    state.response_fingerprints if response.tool_calls else (
+                        *state.response_fingerprints,
+                        self._response_fingerprint(response),
+                    )[-48:]
+                ),
                 "retry_model_step": False,
                 "provider_retry_attempts": 0,
                 "provider_retry_at": None,
@@ -2827,8 +3003,14 @@ class AgentLoopEngine:
         response = None
         from sagents.v2.model.stream_errors import normalized_model_stream
         stream = normalized_model_stream(self.model, request)
-        command = await self.runtime.session_store.get_start_command(run.run_id)
+        command = await _driving_command(self.runtime.session_store, run.run_id)
         command = with_session_context(command, run.session_id)
+        show_reply = True if (
+            self.stream_conversation_replies
+            and command.parent_run_id is None
+            and command.background_of_run_id is None
+            and command.background_delivery_of is None
+        ) else None
         controlled_events = self._control_aware_model_events(stream, run, command, state.model_recovery.deadline)
 
         async def commit_delta_batch(batch_run, drafts):
@@ -2899,6 +3081,9 @@ class AgentLoopEngine:
                 if model_event is None:
                     continue
                 if model_event.kind == ModelEventKind.TEXT_DELTA:
+                    text += model_event.delta or ""
+                    if command.background_delivery_of is not None:
+                        continue
                     drafts = []
                     if not text_started:
                         drafts.append(
@@ -2911,7 +3096,6 @@ class AgentLoopEngine:
                             )
                         )
                         text_started = True
-                    text += model_event.delta or ""
                     drafts.append(
                         EventDraft(
                             type="message.delta",
@@ -2919,7 +3103,8 @@ class AgentLoopEngine:
                             step_id=step_id,
                             item_id=text_item_id,
                             data=ItemEventData(
-                                operation="delta", delta=model_event.delta
+                                operation="delta", delta=model_event.delta,
+                                display_in_conversation=show_reply,
                             ),
                         )
                     )
@@ -2968,6 +3153,17 @@ class AgentLoopEngine:
                     )
                 )
             if response is not None:
+                if command.background_delivery_of is not None:
+                    original = response.text or text
+                    text = clean_delivery_text(original)
+                    if response.text:
+                        response = response.model_copy(update={"text": text})
+                    if original.strip() and not text.strip():
+                        raise SageV2Error(RuntimeErrorInfo(
+                            code="model.delivery_protocol_output",
+                            category=ErrorCategory.PROVIDER_PERMANENT,
+                            message="The model returned tool protocol instead of a delivery.",
+                        ))
                 if text and not response.text:
                     response = ModelResponse.model_validate({
                         **response.model_dump(), "text": text, "termination": None,
@@ -2977,7 +3173,10 @@ class AgentLoopEngine:
             # Some protocols send content only in the terminal envelope. Keep
             # that evidence as interrupted output even when validation rejects it.
             if response is not None:
-                text = text or response.text
+                if command.background_delivery_of is None:
+                    text = text or response.text
+                else:
+                    text = ""
                 reasoning = reasoning or response.reasoning
                 text_started = text_started or bool(text)
                 reasoning_started = reasoning_started or bool(reasoning)
@@ -3030,19 +3229,21 @@ class AgentLoopEngine:
             raise
         finally:
             try:
-                run = await batcher.flush()
+                with measure_framework_phase("model_stream_final_flush"):
+                    run = await batcher.flush()
             finally:
-                try:
-                    # Stop the pending `anext` task before asking its source
-                    # stream to close; Python async generators reject aclose
-                    # while an iteration task is still running.
-                    await controlled_events.aclose()
-                finally:
-                    # Provider streams may own sockets/tasks. A persistence
-                    # error while flushing must not bypass their cleanup.
-                    closer = getattr(stream, "aclose", None)
-                    if closer is not None:
-                        await closer()
+                with measure_framework_phase("model_stream_close"):
+                    try:
+                        # Stop the pending `anext` task before asking its source
+                        # stream to close; Python async generators reject aclose
+                        # while an iteration task is still running.
+                        await controlled_events.aclose()
+                    finally:
+                        # Provider streams may own sockets/tasks. A persistence
+                        # error while flushing must not bypass their cleanup.
+                        closer = getattr(stream, "aclose", None)
+                        if closer is not None:
+                            await closer()
         assert response is not None
         # Some providers leave the final text empty and deliver it only as
         # deltas. The response checkpoint must describe the exact committed Item.
@@ -3086,7 +3287,10 @@ class AgentLoopEngine:
                     turn_id=state.turn_id,
                     step_id=step_id,
                     item_id=text_item_id,
-                    data=ItemEventData(operation="completed", item=item),
+                    data=ItemEventData(
+                        operation="completed", item=item,
+                        display_in_conversation=show_reply,
+                    ),
                 )
             )
         for model_call in response.tool_calls:
@@ -3119,13 +3323,22 @@ class AgentLoopEngine:
                 data=UsageEventData(usage=response.usage),
             )
         )
-        recovery_state = self._state_after_model_response(
-            state, response, step_id, self._system_requirements(request.messages),
-            tuple(tool.name for tool in request.tools),
-        )
-        run = await self._commit_running(
-            run, context, tuple(drafts), recovery_state=recovery_state
-        )
+        with measure_framework_phase("model_response_checkpoint_wall"):
+            recovery_state = self._state_after_model_response(
+                state, response, step_id, self._system_requirements(request.messages),
+                tuple(tool.name for tool in request.tools),
+            )
+            run = await self._commit_running(
+                run, context, tuple(drafts), recovery_state=recovery_state
+            )
+        reads = _ACTIVE_DRIVE_READS.get()
+        if (
+            self._builtin_step_request_builder
+            and reads is not None
+            and reads.store is self.runtime.session_store
+            and reads.run_id == run.run_id
+        ):
+            reads.response_checkpoint = response, recovery_state
         return run, response, None
 
     async def _authorize_tool_call(
@@ -3310,17 +3523,20 @@ class AgentLoopEngine:
 
         from sagents.v2.runtime.execution.budgets import evaluate_run_budget
 
-        budget = await evaluate_run_budget(self.runtime.session_store, run, self.clock(), check_tokens=False)
+        store = self.runtime.session_store
+        command = await _driving_command(store, run.run_id)
+        budget = await evaluate_run_budget(
+            store, run, self.clock(), check_tokens=False, run_command=command
+        )
         if call.tool_name == "search_memory" and state is not None and state.pending_response_step_id is not None:
             restore_history_search = getattr(self.context_assembler, "restore_history_search", None)
             if restore_history_search is not None:
-                command = await self.runtime.session_store.get_start_command(run.run_id)
-                command = with_session_context(command, run.session_id)
-                await restore_history_search(command, state.messages, run_id=run.run_id)
+                await restore_history_search(
+                    with_session_context(command, run.session_id), state.messages, run_id=run.run_id
+                )
         if call.tool_name == "analyze_audio":
             from sagents.v2.tool.contracts import remote_audio_input
 
-            command = await self.runtime.session_store.get_start_command(run.run_id)
             capabilities = await media_capabilities(
                 self.model, command.config.model_bindings.get("primary", "primary")
             )
@@ -3345,7 +3561,8 @@ class AgentLoopEngine:
                     return run, await execution
                 done, _ = await asyncio.wait({execution}, timeout=0.1)
                 if done:
-                    return await self.runtime.get_run(run.run_id), execution.result()
+                    # The owner refreshes once before settling the result.
+                    return run, execution.result()
                 current = await self.runtime.get_run(run.run_id)
                 deadline_expired = (
                     budget.deadline is not None and self.clock() >= budget.deadline
@@ -3495,19 +3712,25 @@ class AgentLoopEngine:
         """
         if len(calls) <= 1:
             return run, state, {}
-        command = await self.runtime.session_store.get_start_command(run.run_id)
+        command = await _driving_command(self.runtime.session_store, run.run_id)
         if command.config.autonomous_error_recovery:
-            from sagents.v2.agent.autonomous_recovery import unresolved_effects
-
-            if unresolved_effects(
-                await self.runtime.session_store.read_events(run.run_id)
-            ):
+            if await self._unresolved_tool_effects(run):
                 return run, state, {}
         turn_id = state.turn_id
         results = {}
         fresh = [call for call in calls if call.tool_call_id not in crossed]
-        for call in fresh:
-            run = await self._start_tool_execution(run, call, context, turn_id, step_id)
+        if fresh:
+            # No sibling can start until the entire batch has crossed the
+            # durable barrier, so one commit can publish every start in order.
+            run = await self._commit_running(
+                run,
+                context,
+                tuple(
+                    draft
+                    for call in fresh
+                    for draft in self._tool_execution_start_drafts(call, turn_id, step_id)
+                ),
+            )
 
         async def execute(call):
             _, result = await self._capture_tool_execution(
@@ -3593,43 +3816,58 @@ class AgentLoopEngine:
                         run = await self._record_cancelled_execution(
                             run, call, context, turn_id, step_id
                         )
-        return await self.runtime.get_run(run.run_id), state, results
+        return run, state, results
 
     async def _start_tool_execution(
         self, run, call, context, turn_id, step_id, *, authorization_drafts=()
     ) -> RunSnapshot:
-        run = await self._commit_running(
+        return await self._commit_running(
             run,
             context,
-            (
-                *authorization_drafts,
-                EventDraft(
-                    type="tool.call.dispatching",
-                    turn_id=turn_id,
-                    step_id=step_id,
-                    data=ToolEventData(
-                        tool_call_id=call.tool_call_id,
-                        tool_name=call.tool_name,
-                        state="dispatching",
-                        operation_id=call.operation_id,
-                        idempotency_key=call.idempotency_key,
-                    ),
-                ),
-                EventDraft(
-                    type="tool.call.started",
-                    turn_id=turn_id,
-                    step_id=step_id,
-                    data=ToolEventData(
-                        tool_call_id=call.tool_call_id,
-                        tool_name=call.tool_name,
-                        state="running",
-                        operation_id=call.operation_id,
-                        idempotency_key=call.idempotency_key,
-                    ),
-                ),
-            ),
+            (*authorization_drafts, *self._tool_execution_start_drafts(call, turn_id, step_id)),
         )
-        return run
+
+    @staticmethod
+    def _tool_execution_start_drafts(call, turn_id, step_id) -> tuple[EventDraft, ...]:
+        return tuple(
+            EventDraft(
+                type=event_type,
+                turn_id=turn_id,
+                step_id=step_id,
+                data=ToolEventData(
+                    tool_call_id=call.tool_call_id,
+                    tool_name=call.tool_name,
+                    state=state,
+                    operation_id=call.operation_id,
+                    idempotency_key=call.idempotency_key,
+                ),
+            )
+            for event_type, state in (
+                ("tool.call.dispatching", "dispatching"),
+                ("tool.call.started", "running"),
+            )
+        )
+
+    async def _unresolved_tool_effects(self, run):
+        from sagents.v2.agent.autonomous_recovery import unresolved_effects
+
+        store = self.runtime.session_store
+        reads = _ACTIVE_DRIVE_READS.get()
+        if reads is None or reads.store is not store or reads.run_id != run.run_id:
+            return unresolved_effects(await store.read_events(run.run_id))
+        after = reads.resolved_effects_through
+        if after > run.last_run_sequence:
+            # A recovered snapshot can predate an earlier read.
+            reads.resolved_effects_through = 0
+            after = 0
+        events = await store.read_events(run.run_id, after_sequence=after)
+        if after and any(event.type == "tool.call.unknown" for event in events):
+            # A new unknown outcome can refer to a proposal from an older step.
+            events = await store.read_events(run.run_id)
+        pending = unresolved_effects(events)
+        if not pending and events:
+            reads.resolved_effects_through = max(after, events[-1].run_sequence)
+        return pending
 
     async def _guard_unresolved_effect(
         self,
@@ -3643,17 +3881,13 @@ class AgentLoopEngine:
         *,
         authorization_drafts: tuple[EventDraft, ...] = (),
     ) -> tuple[RunSnapshot, ToolExecutionResult | None] | None:
-        command = await self.runtime.session_store.get_start_command(run.run_id)
+        if definition.side_effect_level in {SideEffectLevel.NONE, SideEffectLevel.READ}:
+            return None
+        command = await _driving_command(self.runtime.session_store, run.run_id)
         if not command.config.autonomous_error_recovery:
             return None
-        from sagents.v2.agent.autonomous_recovery import unresolved_effects
-
-        pending = unresolved_effects(
-            await self.runtime.session_store.read_events(run.run_id)
-        )
+        pending = await self._unresolved_tool_effects(run)
         if not pending:
-            return None
-        if definition.side_effect_level in {SideEffectLevel.NONE, SideEffectLevel.READ}:
             return None
         if authorization_drafts:
             run = await self._commit_running(run, context, authorization_drafts)
@@ -3811,7 +4045,10 @@ class AgentLoopEngine:
 
         # An uncommitted authorization is only passed for a single fresh call
         # in a new step. The durable start still precedes the external tool.
-        previous = {} if authorization_drafts else await self._crossed_tool_calls(run, step_id)
+        previous = {}
+        if not authorization_drafts:
+            with measure_framework_phase("tool_dispatch_replay_lookup"):
+                previous = await self._crossed_tool_calls(run, step_id)
         if call.tool_call_id in previous:
             # Reuse the original operation identity, including after process loss.
             call = previous[call.tool_call_id]
@@ -3843,17 +4080,19 @@ class AgentLoopEngine:
                 )
             result = receipt
         else:
-            if definition is None:
-                definition = await self.tool_catalog.get_tool(call.tool_name, run_id=run.run_id)
-            guarded = await self._guard_unresolved_effect(
-                run, call, context, turn_id, step_id, state, definition,
-                authorization_drafts=authorization_drafts,
-            )
+            with measure_framework_phase("tool_dispatch_preflight_wall"):
+                if definition is None:
+                    definition = await self.tool_catalog.get_tool(call.tool_name, run_id=run.run_id)
+                guarded = await self._guard_unresolved_effect(
+                    run, call, context, turn_id, step_id, state, definition,
+                    authorization_drafts=authorization_drafts,
+                )
             if guarded is not None:
                 return guarded
-            run = await self._start_tool_execution(
-                run, call, context, turn_id, step_id, authorization_drafts=authorization_drafts,
-            )
+            with measure_framework_phase("tool_dispatch_commit_wall"):
+                run = await self._start_tool_execution(
+                    run, call, context, turn_id, step_id, authorization_drafts=authorization_drafts,
+                )
             try:
                 run, result = await self._capture_tool_execution(
                     run, call, context, turn_id, step_id, state=state,
@@ -3873,6 +4112,10 @@ class AgentLoopEngine:
             if result is None:
                 await self._release_run_resources(run.run_id)
                 return run, None
+        run = await self.runtime.get_run(run.run_id)
+        if run.state in TERMINAL_RUN_STATES:
+            await self._release_run_resources(run.run_id)
+            return run, None
         if result.error is not None:
             localized = localize_error(result.error, context.language)
             if await self._tool_failure_is_uncertain(run, call, localized, definition):
@@ -3930,11 +4173,6 @@ class AgentLoopEngine:
                 ),
                 None,
             )
-        current = await self.runtime.get_run(run.run_id)
-        if current.state in TERMINAL_RUN_STATES:
-            await self._release_run_resources(run.run_id)
-            return current, None
-        run = current
         if run.state == RunState.SUSPEND_REQUESTED:
             run, result = await self._commit_tool_result(
                 run,
@@ -5306,6 +5544,11 @@ class AgentLoopEngine:
                 recovery_state = recovery_state.model_copy(
                     update={"skill_state": snapshot}
                 )
+            with measure_framework_phase("agent_checkpoint_encode"):
+                encoded = AgentLoopCheckpointCodec.encode(
+                    recovery_state.model_copy(update={"execution_checkpoint": True}),
+                    ledger_digest=ledger_digest or self._ledger_digest(recovery_state.messages),
+                )
             checkpoint = Checkpoint(
                 checkpoint_id=new_id("checkpoint"),
                 checkpoint_codec_version=AgentLoopCheckpointCodec.version,
@@ -5313,10 +5556,7 @@ class AgentLoopEngine:
                 run_id=run.run_id,
                 run_sequence=run.last_run_sequence + len(drafts) + 1,
                 session_revision=run.accepted_session_revision,
-                state=AgentLoopCheckpointCodec.encode(
-                    recovery_state.model_copy(update={"execution_checkpoint": True}),
-                    ledger_digest=ledger_digest or self._ledger_digest(recovery_state.messages),
-                ),
+                state=encoded,
                 resolved_spec_hash=run.resolved_spec_hash,
                 created_at=self.clock(),
             )
@@ -5534,10 +5774,7 @@ class AgentLoopEngine:
     def _response_fingerprint(response) -> str:
         payload = {
             "text": response.text,
-            "tools": [
-                {"name": call.name, "arguments": call.arguments}
-                for call in response.tool_calls
-            ],
+            "tools": [],  # Retain compatibility with persisted text-only fingerprints.
         }
         encoded = json.dumps(
             payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False

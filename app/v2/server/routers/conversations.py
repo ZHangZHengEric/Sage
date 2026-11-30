@@ -46,10 +46,12 @@ from app.v2.server.routers.schemas.conversations import (
 )
 from app.v2.server.storage.downloads import SnapshotChangedError, prepare_download, prepare_session_export, workspace_version
 from app.v2.server.storage.external_workspaces import (
+    MAX_AUDIO_FILE_BYTES,
     MAX_BINARY_BYTES,
     delete_workspace_path,
     import_workspace_file,
     import_workspace_files,
+    replace_workspace_files,
     workspace_parts,
 )
 from app.v2.server.storage.user_preferences import MAX_USER_PREFERENCES_BYTES, user_preferences
@@ -58,10 +60,12 @@ from app.v2.server.storage.workspace_metadata import (
     list_workspace_files, stat_workspace_files,
 )
 from sagents.v2.agent.management import AgentPackageBundle
+from sagents.v2.agent.multi_agent.background import BackgroundTaskInstruction, BackgroundTaskReply, BackgroundTaskStop, BackgroundTasks
 from sagents.v2.contracts.common import utc_now
 from sagents.v2.contracts.run_state import TERMINAL_RUN_STATES
 from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
 from sagents.v2.runtime.observability.contracts import DiagnosticEvidenceSource
+from urllib.parse import quote
 
 agent_router = APIRouter(prefix="/api", tags=["agent"], responses=AUTH_ERRORS)
 thread_router = APIRouter(
@@ -148,6 +152,80 @@ async def list_threads(user: ReadUser, service: ConversationDep,
                        search: str = Query("", max_length=512), agent_id: str = Query("", max_length=191)):
     page = await service.list_threads(user.user_id, limit=limit, cursor=cursor, search=search, agent_id=agent_id)
     return success(page.model_dump(mode="json"))
+
+
+@agent_router.get("/tasks")
+async def list_background_tasks(user: ReadUser, service: ConversationDep, source_session_id: str | None = None,
+                                state: str | None = None, cursor: str | None = None,
+                                limit: int = Query(50, ge=1, le=100)):
+    sessions = []
+    if source_session_id:
+        record = require_owned_thread(await service.threads.find(source_session_id), user.user_id)
+        sessions.append(record.thread_id)
+    else:
+        thread_cursor = None
+        while True:
+            page = await service.threads.scan(user_id=user.user_id, limit=100, cursor=thread_cursor)
+            sessions.extend(item.thread_id for item in page.items)
+            thread_cursor = page.next_cursor
+            if not thread_cursor:
+                break
+    return success(await BackgroundTasks(service.application.runtime).page(
+        sessions, service.context_for(user.user_id), state=state, cursor=cursor, limit=limit,
+    ))
+
+
+@agent_router.get("/tasks/{task_id}")
+async def background_task(task_id: str, user: ReadUser, service: ConversationDep):
+    return success(await BackgroundTasks(service.application.runtime).detail(
+        task_id, service.context_for(user.user_id), include_result=True,
+    ))
+
+
+@agent_router.get("/tasks/{task_id}/events")
+async def background_task_events(task_id: str, user: ReadUser, service: ConversationDep,
+                                 after: int = Query(0, ge=0), limit: int = Query(100, ge=1, le=500)):
+    return success(await BackgroundTasks(service.application.runtime).events(
+        task_id, service.context_for(user.user_id), after=after, limit=limit,
+    ))
+
+
+@agent_router.post("/tasks/{task_id}/instructions")
+async def background_task_instruction(task_id: str, body: BackgroundTaskInstruction, user: CurrentUser,
+                                      service: ConversationDep):
+    return success(await BackgroundTasks(service.application.runtime).steer(
+        task_id, body.text, body.request_id, service.context_for(user.user_id),
+    ))
+
+
+@agent_router.get("/tasks/{task_id}/artifacts/{artifact_id}")
+async def background_task_artifact(task_id: str, artifact_id: str, user: ReadUser, service: ConversationDep):
+    reference, content = await BackgroundTasks(service.application.runtime).artifact(
+        task_id, artifact_id, service.context_for(user.user_id),
+    )
+    return StreamingResponse(content, media_type="application/octet-stream",
+                             headers={"Content-Disposition": f"attachment; filename*=UTF-8''{quote(reference.name, safe='')}",
+                                      "Cache-Control": "private, no-store", "X-Content-Type-Options": "nosniff"})
+
+
+@agent_router.post("/tasks/{task_id}/stop")
+async def stop_background_task(task_id: str, body: BackgroundTaskStop, user: CurrentUser, service: ConversationDep):
+    return success(await BackgroundTasks(service.application.runtime).stop(
+        task_id, body.request_id, service.context_for(user.user_id),
+    ))
+
+
+@agent_router.post("/tasks/{task_id}/reply")
+async def reply_background_task(task_id: str, body: BackgroundTaskReply, user: CurrentUser, service: ConversationDep):
+    context = service.context_for(user.user_id)
+    task = await BackgroundTasks(service.application.runtime).detail(task_id, context)
+    await service.runs.resume_detached_run(
+        task_id, context, user_id=user.user_id, session_id=task["session_id"],
+        label="background-delegation", expected=body.expected.model_dump(mode="json"),
+        decide=lambda interaction: (body.decision, body.payload)
+        if body.decision in interaction.allowed_decisions else None,
+    )
+    return success({"task_id": task_id, "accepted": True})
 
 
 @thread_router.get("/{thread_id}", response_model=ApiResponse[ThreadPublic])
@@ -440,6 +518,8 @@ WorkspaceCallerDep = Annotated[Caller, Depends(workspace_file_caller)]
 class WorkspaceImport(BaseModel):
     directory: str = Field(min_length=1, max_length=4096)
     files: dict[str, str] = Field(default_factory=dict)
+    overwrite: bool = False
+    validate_paths: list[str] | None = Field(default=None, min_length=1, max_length=MAX_STAT_PATHS)
 
 
 class WorkspaceFileInfo(BaseModel):
@@ -526,6 +606,21 @@ async def put_user_preferences(body: UserPreferencesBody, caller: CallerDep, hos
 async def put_workspace_files(body: WorkspaceImport, caller: CallerDep, host: HostDep, service: ConversationDep):
     try:
         async with service.runs.workspace_guard(caller.tenant_id, caller.agent_id):
+            paths = body.validate_paths
+            validate_only = paths is not None
+            if validate_only and (not body.overwrite or body.files):
+                raise ValueError("validation requires paths without file contents")
+            if body.overwrite:
+                if host.workspace_storage is not None:
+                    raise ValueError("workspace replacement is unavailable for this provider")
+                count = await finish_file_operation(
+                    replace_workspace_files, host.paths, caller.tenant_id, caller.agent_id,
+                    body.directory, dict.fromkeys(paths, "") if paths is not None else body.files,
+                    validate_only=validate_only,
+                )
+                return success({"directory": body.directory, "file_count": count,
+                                "overwrite": True, "validated": validate_only,
+                                "audio_file_limit": MAX_AUDIO_FILE_BYTES})
             if host.workspace_storage is not None:
                 count = await finish_file_operation(host.workspace_storage.import_files,
                     caller.tenant_id, caller.agent_id, body.directory, body.files)

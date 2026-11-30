@@ -117,6 +117,8 @@ class WorkspaceController extends ChangeNotifier {
   Timer? _agentStatusTimer;
   bool _agentStatusPolling = false;
   Timer? _streamingTextRevealTimer;
+  Timer? _runtimeActivitySaveTimer;
+  bool _runtimeActivitySavePending = false;
   Future<void> _agentPatchTail = Future<void>.value();
   int _agentPatchRevision = 0;
   final Map<String, AgentConfiguration> _confirmedAgents = {};
@@ -534,7 +536,8 @@ class WorkspaceController extends ChangeNotifier {
       _adoptConversationAgent();
       _studioSweepClock.reset();
       for (final studio in studios) {
-        if (_hostStudios.contains(studio.id) || _studioNeedsFastPolling(studio)) {
+        if (_hostStudios.contains(studio.id) ||
+            _studioNeedsFastPolling(studio)) {
           unawaited(recoverStudio(studio, background: true));
         }
       }
@@ -704,9 +707,13 @@ class WorkspaceController extends ChangeNotifier {
     await Future.wait([refreshSkills(), refreshFiles()]);
   }
 
-  void selectSubSession(String conversationId, String sessionId) {
+  void selectSubSession(String conversationId, String sessionId, {String? groupId}) {
+    if (groupId != null) selectedGroupId = groupId;
+    selectedStudioId = '';
+    selectedStudioMemberId = '';
     selectedConversationId = conversationId;
     selectedSubSessionId = sessionId;
+    _adoptConversationAgent();
     notifyListeners();
     unawaited(_hydrateSelectedConversation());
   }
@@ -1541,8 +1548,12 @@ class WorkspaceController extends ChangeNotifier {
     ];
   }
 
-  Future<AgentConfiguration> createAgent(String name) =>
-      _createAgent(() => _api.createAgent(name));
+  Future<AgentConfiguration> createAgent(String name, {String? preset}) =>
+      _createAgent(
+        () => preset == null
+            ? _api.createAgent(name)
+            : _api.createAgentFromPreset(name, preset),
+      );
 
   Future<AgentConfiguration> cloneAgent(String sourceId, String name) =>
       _createAgent(() async {
@@ -1738,7 +1749,9 @@ class WorkspaceController extends ChangeNotifier {
 
   bool _treeHasActiveRun(Conversation root) =>
       _isControllable(root.status) ||
-      root.subSessions.any((value) => _isControllable(value.status));
+      root.subSessions.any(
+        (value) => value.backgroundTaskState == null && _isControllable(value.status),
+      );
 
   bool _isControllable(RunStatus status) => {
     RunStatus.starting,
@@ -2333,6 +2346,213 @@ class WorkspaceController extends ChangeNotifier {
       message.openUiSurfaces.add(surface);
     }
     message.processOnly = false;
+  }
+
+  Future<BackgroundTaskPage> backgroundTasks({
+    String? sessionId,
+    String? cursor,
+  }) => _api.listBackgroundTasks(sessionId: sessionId, cursor: cursor);
+
+  Future<BackgroundTask> backgroundTask(String id) =>
+      _api.getBackgroundTask(id);
+
+  final _loadingWorkerEvents = <Conversation>{};
+
+  Conversation? _observeBackgroundTaskRow(Conversation root, BackgroundTask task) {
+    final sessionId = task.sessionId;
+    if (sessionId == null || sessionId.isEmpty) return null;
+    final child = _upsertSubSession(root, {
+      'session': {'session_id': sessionId, 'parent_session_id': root.sessionId},
+      'run': {'run_id': task.id, 'state': task.state},
+      'invocation_mode': 'background_delegation',
+      'parent_run_id': task.sourceRunId,
+      'parent_tool_call_id': task.toolCallId,
+      'task_name': task.title,
+    });
+    return child;
+  }
+
+  bool openBackgroundTaskSession(BackgroundTask task) {
+    for (final entry in _conversations.entries) {
+      for (final root in entry.value) {
+        if (root.archived || root.sessionId != task.sourceSessionId) continue;
+        final child = _observeBackgroundTaskRow(root, task);
+        if (child == null) return false;
+        selectSubSession(root.id, child.sessionId!, groupId: entry.key);
+        return true;
+      }
+    }
+    return false;
+  }
+
+  Future<void> loadBackgroundSessionEvents(
+    Conversation child,
+    BackgroundTask task,
+  ) async {
+    final sessionId = child.sessionId;
+    if (sessionId == null ||
+        !identical(selectedDisplayConversation, child) ||
+        !_loadingWorkerEvents.add(child)) {
+      return;
+    }
+    try {
+      if (child.messages.isEmpty) {
+        _syncSubSessionRunPresentation(
+          child,
+          {'run_id': child.runId},
+          prompt: task.brief.isNotEmpty ? task.brief : task.title,
+          status: child.status,
+        );
+      }
+      const pageSize = 100;
+      while (!_disposed &&
+          identical(selectedDisplayConversation, child) &&
+          (child.backgroundEventCursor == 0 || child.runSequence < task.cursor)) {
+        final cursor = child.backgroundEventCursor;
+        final page = await _api.getWorkerSessionEvents(
+          sessionId,
+          afterSequence: cursor,
+          limit: pageSize,
+        );
+        if (_disposed || !identical(selectedDisplayConversation, child)) return;
+        for (final event in page) {
+          final sequence = (event['session_sequence'] as num?)?.toInt() ?? 0;
+          if (sequence > child.backgroundEventCursor) {
+            child.backgroundEventCursor = sequence;
+          }
+          if (event['run_id'] == child.runId) {
+            _applyEvent(child, event, inspectingWorker: true);
+          }
+        }
+        if (page.length < pageSize || child.backgroundEventCursor == cursor) break;
+        notifyListeners();
+      }
+      // Approval data must come from the task record, including its revision.
+      child.pendingInteraction = task.interaction;
+      if (task.cursor >= child.runSequence) {
+        child.backgroundTaskState = task.state;
+        child.status = _backgroundRunStatus(task.state);
+      }
+      notifyListeners();
+    } finally {
+      _loadingWorkerEvents.remove(child);
+    }
+  }
+
+  Future<void> updateBackgroundTask(String id, String text) =>
+      _api.updateBackgroundTask(id, _newSessionId(), text);
+
+  Future<void> stopBackgroundTask(String id) =>
+      _api.stopBackgroundTask(id, _newSessionId());
+
+  Future<void> replyBackgroundTask(
+    BackgroundTask task,
+    String decision, {
+    String text = '',
+    Map<String, Object?> payload = const {},
+  }) => _api.replyBackgroundTask(
+    task.id,
+    decision,
+    expected: task.interactionExpected,
+    payload: {...payload, if (text.isNotEmpty) 'text': text},
+  );
+
+  Future<void> saveBackgroundArtifact(
+    String taskId,
+    String id,
+    String name,
+  ) async {
+    final path = name.replaceAll('\\', '/').split('/').last;
+    final location = await file_selector.getSaveLocation(suggestedName: path);
+    if (location == null) return;
+    final bytes = await _api.downloadBackgroundArtifact(taskId, id);
+    await file_selector.XFile.fromData(bytes, name: path).saveTo(location.path);
+  }
+
+  void observeBackgroundDeliveries(
+    Conversation conversation,
+    List<BackgroundTask> tasks,
+  ) {
+    if (_disposed) return;
+    final known = {for (final message in conversation.messages) message.id: message};
+    var changed = false;
+    for (final task in tasks) {
+      final existing = conversation.subSessions.where(
+        (child) => child.sessionId == task.sessionId,
+      ).firstOrNull;
+      if (task.sessionId != null &&
+          (existing?.backgroundTaskState != task.state || existing?.title != task.title)) {
+        changed = _observeBackgroundTaskRow(conversation, task) != null || changed;
+        if (task.state == 'completed' && existing?.backgroundTaskState != task.state) {
+          _scheduleWorkspaceRefresh(conversation);
+        }
+      }
+      for (final id in task.hiddenDeliveryMessageIds) {
+        final cached = known.remove(id);
+        if (cached != null) {
+          conversation.messages.remove(cached);
+          changed = true;
+        }
+      }
+      for (final message in task.deliveryMessages) {
+        if (message.text.isEmpty) continue;
+        final cached = known[message.id];
+        if (cached != null) {
+          if (cached.processOnly || cached.streaming || cached.interrupted ||
+              cached.text != message.text) {
+            cached
+              ..text = message.text
+              ..renderedText = message.text
+              ..processOnly = false
+              ..streaming = false
+              ..interrupted = false;
+            changed = true;
+          }
+          continue;
+        }
+        known[message.id] = message;
+        final position = conversation.messages.indexWhere(
+          (current) => current.createdAt.isAfter(message.createdAt),
+        );
+        if (position < 0) {
+          conversation.messages.add(message);
+        } else {
+          conversation.messages.insert(position, message);
+        }
+        changed = true;
+      }
+      if (task.state == 'completed' &&
+          task.deliveryRunId == conversation.runId &&
+          conversation.status == RunStatus.failed &&
+          (task.deliveryFinished || task.deliveryMessages.isNotEmpty)) {
+        conversation.status = RunStatus.completed;
+        changed = true;
+      }
+    }
+    if (changed) {
+      notifyListeners();
+      _persist();
+    }
+    if (_isActive(conversation.status) ||
+        _streams.containsKey(conversation.id)) {
+      return;
+    }
+    final pending =
+        tasks
+            .where((task) => !task.deliveryFinished && task.deliveryMessages.isEmpty)
+            .map((task) => task.deliveryRunId)
+            .nonNulls
+            .where((id) => id.compareTo(conversation.runId) > 0)
+            .toList()
+          ..sort();
+    if (pending.isEmpty) return;
+    conversation.runId = pending.first;
+    conversation.runSequence = 0;
+    conversation.previewSequence = 0;
+    conversation.previewEpoch = null;
+    conversation.status = RunStatus.starting;
+    _subscribe(conversation);
+    notifyListeners();
   }
 
   Future<void> _hydrateSelectedConversation() async {
@@ -2997,7 +3217,11 @@ class WorkspaceController extends ChangeNotifier {
     if (!_disposed) notifyListeners();
   }
 
-  void _applyEvent(Conversation conversation, Map<String, Object?> event) {
+  void _applyEvent(
+    Conversation conversation,
+    Map<String, Object?> event, {
+    bool inspectingWorker = false,
+  }) {
     if (event['kind'] == 'openui.updated') {
       final surface = event['surface'];
       if (surface is Map) {
@@ -3091,7 +3315,12 @@ class WorkspaceController extends ChangeNotifier {
       conversation.thinking = false;
     }
     if (type == 'message.delta') {
-      _appendDelta(conversation, event, eventData['delta']);
+      _appendDelta(
+        conversation,
+        event,
+        eventData['delta'],
+        displayInConversation: eventData['display_in_conversation'] == true,
+      );
     } else if (type == 'message.completed') {
       _completeMessage(conversation, eventData, sequence: sequence);
     } else if (type == 'item.completed') {
@@ -3120,7 +3349,7 @@ class WorkspaceController extends ChangeNotifier {
     } else if (type == 'run.suspended') {
       conversation.status = RunStatus.suspended;
       _pauseProcessPanel(conversation, pausedAt: occurredAt);
-      if (conversation.pendingInteraction == null) {
+      if (!inspectingWorker && conversation.pendingInteraction == null) {
         unawaited(_hydrateInteraction(conversation));
       }
     } else if (type == 'run.resumed') {
@@ -3149,9 +3378,9 @@ class WorkspaceController extends ChangeNotifier {
         completedAt: occurredAt,
         failureMessage: message ?? '',
       );
-      if (message != null) error = message;
+      if (!inspectingWorker && message != null) error = message;
     }
-    if (_shouldRefreshWorkspace(type)) {
+    if (!inspectingWorker && _shouldRefreshWorkspace(type)) {
       _scheduleWorkspaceRefresh(conversation);
     }
     _trackActivity(
@@ -3161,8 +3390,9 @@ class WorkspaceController extends ChangeNotifier {
       sequence: sequence,
       occurredAt: occurredAt,
     );
+    if (inspectingWorker) return;
     notifyListeners();
-    _persist();
+    _persistRuntimeActivity();
     if ({'run.completed', 'run.failed', 'run.cancelled'}.contains(type)) {
       unawaited(_syncStudioExecution(conversation));
     }
@@ -3188,8 +3418,9 @@ class WorkspaceController extends ChangeNotifier {
   void _appendDelta(
     Conversation conversation,
     Map<String, Object?> event,
-    Object? delta,
-  ) {
+    Object? delta, {
+    bool displayInConversation = false,
+  }) {
     final text = delta is String ? delta : delta?.toString() ?? '';
     if (text.isEmpty) return;
     final id =
@@ -3203,7 +3434,7 @@ class WorkspaceController extends ChangeNotifier {
         role: 'assistant',
         text: text,
         streaming: true,
-        processOnly: true,
+        processOnly: !displayInConversation,
         sequence: (event['run_sequence'] as num?)?.toInt() ?? 0,
       );
       conversation.messages.add(message);
@@ -3222,7 +3453,8 @@ class WorkspaceController extends ChangeNotifier {
       // instead of being coalesced into one visible jump.
       _queueTextReveal(existing);
       existing.streaming = true;
-      existing.processOnly = existing.openUiSurfaces.isEmpty;
+      existing.processOnly =
+          !displayInConversation && existing.openUiSurfaces.isEmpty;
     }
   }
 
@@ -3291,6 +3523,7 @@ class WorkspaceController extends ChangeNotifier {
     if (role != 'assistant') return;
     final id = item['item_id']?.toString() ?? _id('assistant');
     final text = _textFromContent(rawMessage['content']);
+    final displayInConversation = data['display_in_conversation'] == true;
     final interrupted = {'cancelled', 'suspended', 'failed'}.contains(item['status']);
     final existing = conversation.messages
         .where((value) => value.id == id)
@@ -3303,7 +3536,7 @@ class WorkspaceController extends ChangeNotifier {
           role: role,
           text: text,
           interrupted: interrupted,
-          processOnly: true,
+          processOnly: !displayInConversation,
           sequence: sequence,
         ),
       );
@@ -3321,7 +3554,8 @@ class WorkspaceController extends ChangeNotifier {
       }
       existing.streaming = false;
       existing.interrupted = interrupted;
-      existing.processOnly = existing.openUiSurfaces.isEmpty;
+      existing.processOnly =
+          !displayInConversation && existing.openUiSurfaces.isEmpty;
     }
   }
 
@@ -3770,19 +4004,22 @@ class WorkspaceController extends ChangeNotifier {
   ) {
     final kind = envelope['kind']?.toString();
     if (kind == 'session.discovered') {
-      _upsertSubSession(root, envelope);
+      final previousCount = root.subSessions.length;
+      if (_upsertSubSession(root, envelope) != null ||
+          root.subSessions.length != previousCount) {
+        notifyListeners();
+        _persistRuntimeActivity();
+      }
     } else if (kind == 'session.event') {
       final sessionId = envelope['session_id']?.toString() ?? '';
       final child = root.subSessions
           .where((value) => value.sessionId == sessionId)
           .firstOrNull;
       final rawEvent = envelope['event'];
-      if (child != null && rawEvent is Map) {
+      if (child != null && child.backgroundTaskState == null && rawEvent is Map) {
         _applyEvent(child, rawEvent.cast<String, Object?>());
       }
     }
-    notifyListeners();
-    _persist();
   }
 
   Conversation? _upsertSubSession(
@@ -3796,6 +4033,7 @@ class WorkspaceController extends ChangeNotifier {
     final run = rawRun.cast<String, Object?>();
     final sessionId = session['session_id']?.toString() ?? '';
     if (sessionId.isEmpty) return null;
+    final background = node['invocation_mode'] == 'background_delegation';
     var child = root.subSessions
         .where((value) => value.sessionId == sessionId)
         .firstOrNull;
@@ -3804,7 +4042,8 @@ class WorkspaceController extends ChangeNotifier {
     final originalTask = node['original_task']?.toString().trim() ?? '';
     final prompt = task.isNotEmpty ? task : originalTask;
     final runId = run['run_id']?.toString() ?? '';
-    final nextStatus = runStatusFromWire(run['state']?.toString());
+    final state = run['state']?.toString() ?? 'queued';
+    final nextStatus = background ? _backgroundRunStatus(state) : runStatusFromWire(state);
     final parentToolCallId =
         node['parent_tool_call_id']?.toString().trim() ?? '';
     if (child == null) {
@@ -3841,6 +4080,25 @@ class WorkspaceController extends ChangeNotifier {
         child.previewEpoch = null;
       }
     }
+    if (background) {
+      if (child.backgroundTaskState == null) {
+        // Retire any full worker copy cached by older Desktop versions.
+        child.messages.clear();
+        child.processPanels.clear();
+        child.runtimeEvents.clear();
+        child.pendingInteraction = null;
+        child.runSequence = 0;
+        child.previewEpoch = null;
+        child.previewSequence = 0;
+      }
+      child.backgroundTaskState = switch (state) {
+        'suspended' => 'waiting_for_user',
+        'resuming' || 'suspend_requested' => 'running',
+        _ => state,
+      };
+      child.status = nextStatus;
+      return child;
+    }
     _syncSubSessionRunPresentation(
       child,
       run,
@@ -3859,6 +4117,10 @@ class WorkspaceController extends ChangeNotifier {
     }
     return child;
   }
+
+  RunStatus _backgroundRunStatus(String state) => runStatusFromWire(
+    state == 'waiting_for_user' ? 'suspended' : state,
+  );
 
   void _syncSubSessionRunPresentation(
     Conversation child,
@@ -4010,6 +4272,31 @@ class WorkspaceController extends ChangeNotifier {
     );
   }
 
+  void _persistRuntimeActivity() {
+    if (_preferences == null) return;
+    _runtimeActivitySavePending = true;
+    if (_disposed || _runtimeActivitySaveTimer != null) return;
+    // Startup replays events in bursts. Serialize the latest state once per
+    // interval, with at most one pending write for subsequent events.
+    _runtimeActivitySaveTimer = Timer(const Duration(milliseconds: 500), () async {
+      _runtimeActivitySavePending = false;
+      try {
+        await _saveConversations();
+      } on Object catch (exception) {
+        debugPrint('Could not save Sage conversation activity: $exception');
+      } finally {
+        _runtimeActivitySaveTimer = null;
+        if (_runtimeActivitySavePending) {
+          if (_disposed) {
+            unawaited(_saveConversations());
+          } else {
+            _persistRuntimeActivity();
+          }
+        }
+      }
+    });
+  }
+
   void _persist() {
     final preferences = _preferences;
     if (preferences == null) return;
@@ -4041,6 +4328,10 @@ class WorkspaceController extends ChangeNotifier {
   @override
   void dispose() {
     _disposed = true;
+    if (_runtimeActivitySaveTimer?.isActive == true) {
+      _runtimeActivitySaveTimer?.cancel();
+      if (_runtimeActivitySavePending) unawaited(_saveConversations());
+    }
     desktopPlugins.dispose();
     _workspaceRefreshTimer?.cancel();
     _agentStatusTimer?.cancel();

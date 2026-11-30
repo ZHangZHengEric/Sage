@@ -6,11 +6,15 @@ import asyncio
 import hashlib
 import json
 from collections import OrderedDict
-from dataclasses import dataclass, field
+from collections.abc import Iterable
+from dataclasses import dataclass, field, replace
+from time import perf_counter
 
 from sagents.v2.context import ContextProjection
+from sagents.v2.context.summary import verified_summary_prefix_token
 from sagents.v2.contracts.items import TextBlock
 from sagents.v2.model import ModelMessage
+from sagents.v2.runtime.observability.timing import record_framework_phase
 from sagents.v2.session_memory.contracts import (
     SessionMemoryHit,
     SessionMemoryProvider,
@@ -21,6 +25,7 @@ from sagents.v2.session_memory.contracts import (
 _MAX_TRACKED_RUNS = 1_024
 _MAX_TRACKED_SESSIONS = 256
 _MAX_INDEXED_RECORDS_PER_SESSION = 4_096
+_STREAM_SYNC_BATCH = 128
 
 
 @dataclass(frozen=True)
@@ -33,6 +38,9 @@ class _RequestBoundary:
     # tool_call_id -> record ids produced by that call, so a search_memory call
     # cannot retrieve its own request.
     calls: dict[str, tuple[str, ...]] = field(default_factory=dict)
+    summary_prefix_token: object | None = None
+    deferred_count: int = 0
+    deferred_ids: frozenset[str] = frozenset()
 
 
 class SessionMemoryService:
@@ -48,10 +56,34 @@ class SessionMemoryService:
     def __init__(self, provider: SessionMemoryProvider) -> None:
         self.provider = provider
         self._boundaries: OrderedDict[str, _RequestBoundary] = OrderedDict()
+        self._deferred_projections = OrderedDict()
         # session_id -> record_id -> content digest already accepted by the
         # provider. Purely an optimisation: losing it re-syncs, never corrupts.
         self._indexed: OrderedDict[str, OrderedDict[str, str]] = OrderedDict()
         self._lock = asyncio.Lock()
+
+    async def observe_deferred_projection(
+        self, run_id, projection, *, session_id, source_messages, load_omitted,
+    ) -> None:
+        """Record request visibility without reading archived messages during inference."""
+        async with self._lock:
+            previous = self._boundaries.get(run_id)
+            if previous is not None and previous.session_id == session_id and previous.deferred_count:
+                offset, ids = previous.deferred_count, previous.deferred_ids
+            else:
+                offset, ids = 0, frozenset()
+            if offset:
+                self._deferred_projections.pop(run_id, None)
+            else:
+                self._deferred_projections[run_id] = (session_id, projection, source_messages, load_omitted)
+                self._deferred_projections.move_to_end(run_id)
+                while len(self._deferred_projections) > _MAX_TRACKED_RUNS:
+                    self._deferred_projections.popitem(last=False)
+        if offset:
+            await self.observe_projection(
+                run_id, projection, session_id=session_id, source_messages=source_messages,
+                source_offset=offset, deferred_ids=ids,
+            )
 
     async def observe_projection(
         self,
@@ -60,12 +92,28 @@ class SessionMemoryService:
         *,
         session_id: str | None = None,
         source_messages: tuple[ModelMessage, ...] = (),
+        source_offset: int = 0,
+        deferred_ids: frozenset[str] = frozenset(),
     ) -> None:
-        historical = frozenset(
-            self.record_id(message)
-            for message in projection.historical_messages
-            if message.role not in {"system", "developer"}
-        )
+        prefix_token = verified_summary_prefix_token(run_id, projection.historical_messages)
+        previous = self._boundaries.get(run_id)
+        if (
+            prefix_token is not None
+            and previous is not None
+            and previous.session_id == session_id
+            and previous.summary_prefix_token is prefix_token
+        ):
+            # Record IDs can depend on provenance that summary hashes exclude.
+            # The token identifies the precise verified message objects.
+            historical = previous.historical
+        else:
+            historical = deferred_ids | frozenset(
+                self.record_id(message)
+                for message in projection.historical_messages
+                if message.role not in {"system", "developer"}
+            )
+        pending: tuple[tuple[SessionMemoryRecord, str], ...] = ()
+        known: dict[str, str] | None = None
         async with self._lock:
             previous = self._boundaries.get(run_id)
             append_from = 0
@@ -73,39 +121,76 @@ class SessionMemoryService:
             if (
                 previous is not None
                 and previous.session_id == session_id
-                and previous.source_count <= len(source_messages)
+                and source_offset <= previous.source_count <= source_offset + len(source_messages)
             ):
-                append_from = previous.source_count
+                append_from = previous.source_count - source_offset
                 calls = previous.calls.copy()
-            appended = source_messages[append_from:]
-            records = (
-                self._records(
-                    session_id,
-                    appended,
-                    start_position=append_from,
-                )
-                if session_id is not None and appended
-                else ()
+            stream_sync = (
+                getattr(self.provider, "sync_stream", None)
+                if session_id is not None
+                and len(source_messages) - append_from > _STREAM_SYNC_BATCH
+                else None
             )
-            added_calls: dict[str, list[str]] = {}
-            for record in records:
-                for tool_call_id in record.source.get("tool_call_ids", ()):
-                    added_calls.setdefault(tool_call_id, []).append(record.record_id)
-            for tool_call_id, record_ids in added_calls.items():
-                calls[tool_call_id] = (*calls.get(tool_call_id, ()), *record_ids)
-            pending = self._unindexed_locked(session_id, records)
-        if pending:
-            # Provider I/O stays outside the service lock so unrelated Runs can
-            # index concurrently. A failed write does not advance this Run.
-            await self.provider.sync(tuple(record for record, _ in pending))
+            if callable(stream_sync):
+                known = dict(self._indexed.get(session_id, {}))
+            else:
+                appended = source_messages[append_from:]
+                records = (
+                    self._records(session_id, appended, start_position=source_offset + append_from)
+                    if session_id is not None and appended else ()
+                )
+                self._remember_calls(calls, records)
+                pending = self._unindexed_locked(session_id, records)
+        if known is not None:
+            assert callable(stream_sync) and session_id is not None
+            recent_digests: OrderedDict[str, str] = OrderedDict()
+
+            def records_to_sync():
+                added_calls: dict[str, list[str]] = {}
+                for start in range(append_from, len(source_messages), _STREAM_SYNC_BATCH):
+                    records = self._records(
+                        session_id, source_messages[start:start + _STREAM_SYNC_BATCH],
+                        start_position=source_offset + start,
+                    )
+                    for record in records:
+                        self._collect_calls(added_calls, record)
+                        digest = self._digest(record)
+                        if known.get(record.record_id) != digest:
+                            recent_digests[record.record_id] = digest
+                            recent_digests.move_to_end(record.record_id)
+                            if len(recent_digests) > _MAX_INDEXED_RECORDS_PER_SESSION:
+                                recent_digests.popitem(last=False)
+                            yield record
+                self._merge_calls(calls, added_calls)
+
+            started = perf_counter()
+            try:
+                await stream_sync(records_to_sync())
+            finally:
+                record_framework_phase("session_memory_sync", perf_counter() - started)
+            remembered = recent_digests.items()
+        else:
+            if pending:
+                # A failed provider write does not advance this Run's boundary.
+                started = perf_counter()
+                try:
+                    await self.provider.sync(tuple(record for record, _ in pending))
+                finally:
+                    record_framework_phase("session_memory_sync", perf_counter() - started)
+            remembered = (
+                (record.record_id, digest) for record, digest in pending
+            )
         boundary = _RequestBoundary(
             session_id=session_id,
             historical=historical,
-            source_count=len(source_messages),
+            source_count=source_offset + len(source_messages),
             calls=calls,
+            summary_prefix_token=prefix_token,
+            deferred_count=source_offset,
+            deferred_ids=deferred_ids,
         )
         async with self._lock:
-            self._remember_locked(session_id, pending)
+            self._remember_locked(session_id, remembered)
             current = self._boundaries.get(run_id)
             if (
                 current is not None
@@ -127,6 +212,27 @@ class SessionMemoryService:
         limit: int,
         tool_call_id: str | None = None,
     ) -> tuple[SessionMemoryHit, ...]:
+        async with self._lock:
+            deferred = self._deferred_projections.get(run_id)
+        if deferred is not None and deferred[0] == session_id:
+            _, projection, source_messages, load_omitted = deferred
+            omitted = await load_omitted()
+            await self.observe_projection(
+                run_id, projection.model_copy(update={
+                    "historical_messages": (*omitted, *projection.historical_messages),
+                }), session_id=session_id, source_messages=(*omitted, *source_messages),
+            )
+            async with self._lock:
+                if self._deferred_projections.get(run_id) is deferred:
+                    boundary = self._boundaries.get(run_id)
+                    if boundary is not None:
+                        self._boundaries[run_id] = replace(
+                            boundary, deferred_count=len(omitted), deferred_ids=frozenset(
+                                self.record_id(message) for message in omitted
+                                if message.role not in {"system", "developer"}
+                            ),
+                        )
+                    self._deferred_projections.pop(run_id)
         async with self._lock:
             boundary = self._boundaries.get(run_id)
         # Missing projection and an explicit empty declaration both mean that
@@ -168,9 +274,29 @@ class SessionMemoryService:
         await self.provider.forget_session(session_id)
         async with self._lock:
             self._indexed.pop(session_id, None)
+            for run_id, deferred in tuple(self._deferred_projections.items()):
+                if deferred[0] == session_id:
+                    del self._deferred_projections[run_id]
             for run_id, boundary in tuple(self._boundaries.items()):
                 if boundary.session_id == session_id:
                     del self._boundaries[run_id]
+
+    @staticmethod
+    def _collect_calls(target: dict[str, list[str]], record: SessionMemoryRecord) -> None:
+        for tool_call_id in record.source.get("tool_call_ids", ()):
+            target.setdefault(tool_call_id, []).append(record.record_id)
+
+    @staticmethod
+    def _merge_calls(target: dict[str, tuple[str, ...]], added: dict[str, list[str]]) -> None:
+        for tool_call_id, record_ids in added.items():
+            target[tool_call_id] = (*target.get(tool_call_id, ()), *record_ids)
+
+    @classmethod
+    def _remember_calls(cls, target: dict[str, tuple[str, ...]], records: Iterable[SessionMemoryRecord]) -> None:
+        added: dict[str, list[str]] = {}
+        for record in records:
+            cls._collect_calls(added, record)
+        cls._merge_calls(target, added)
 
     def _unindexed_locked(
         self, session_id: str | None, records: tuple[SessionMemoryRecord, ...]
@@ -185,14 +311,14 @@ class SessionMemoryService:
         )
 
     def _remember_locked(
-        self, session_id: str | None, records: tuple[tuple[SessionMemoryRecord, str], ...]
+        self, session_id: str | None, records: Iterable[tuple[str, str]]
     ) -> None:
         if session_id is None:
             return
         known = self._indexed.setdefault(session_id, OrderedDict())
-        for record, digest in records:
-            known[record.record_id] = digest
-            known.move_to_end(record.record_id)
+        for record_id, digest in records:
+            known[record_id] = digest
+            known.move_to_end(record_id)
             while len(known) > _MAX_INDEXED_RECORDS_PER_SESSION:
                 known.popitem(last=False)
         self._indexed.move_to_end(session_id)

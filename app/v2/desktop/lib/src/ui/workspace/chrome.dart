@@ -209,6 +209,8 @@ class _SidebarFooterAction extends StatelessWidget {
                   Expanded(
                     child: Text(
                       label,
+                      maxLines: 1,
+                      overflow: TextOverflow.ellipsis,
                       style: Theme.of(context).textTheme.labelLarge?.copyWith(
                         fontSize: 13,
                         color: colors.onSurface,

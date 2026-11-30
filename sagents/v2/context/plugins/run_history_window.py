@@ -16,11 +16,13 @@ class RecentRunHistoryWindow:
         *,
         max_age_seconds: int | None = None,
         max_turns: int | None = None,
+        max_bytes: int | None = None,
     ) -> None:
-        if any(value is not None and value < 1 for value in (max_age_seconds, max_turns)):
+        if any(value is not None and value < 1 for value in (max_age_seconds, max_turns, max_bytes)):
             raise ValueError("history window limits must be positive")
         self.max_age_seconds = max_age_seconds
         self.max_turns = max_turns
+        self.max_bytes = max_bytes
 
     def history_start(
         self,
@@ -29,7 +31,7 @@ class RecentRunHistoryWindow:
         accepted_at: datetime,
         item_times: Mapping[str, datetime],
     ) -> int:
-        if self.max_turns is None and self.max_age_seconds is None:
+        if self.max_turns is None and self.max_age_seconds is None and self.max_bytes is None:
             return 0
 
         # The loop records one Turn per source Run. Multiple input items and
@@ -59,6 +61,17 @@ class RecentRunHistoryWindow:
                     break
                 age_start = index
         start = max(turn_start, age_start)
+        if self.max_bytes is not None:
+            used, byte_start = 0, len(messages)
+            for first, last in reversed(turns):
+                if first < start:
+                    break
+                used += sum(len(message.model_dump_json().encode()) for message in messages[first:last + 1])
+                if used > self.max_bytes:
+                    break
+                byte_start = first
+            if turns:
+                start = max(start, byte_start)
         # Published concurrent Runs can have interleaved events. Advance past
         # every Turn that crosses the cut so its remaining items stay together.
         for first, last in turns:
