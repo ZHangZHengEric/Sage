@@ -220,7 +220,7 @@ canonical 删除在原有树锁内验证所有权、实例和准备的后代集�
 | `profile_max_chars` | 默认 4,096 字符 |
 | `max_content_chars` | 默认 16,000 字符 |
 
-服务对话选中存储插件后，创建实例时自动准备目录和 `semantic-memory.sqlite3`，无需手工初始化或另配 `path`。它与官方 `memory.sqlite3` 共用宿主记忆根目录，使用独立文件；完整建表后原子发布，并发创建复用完成的库，权限为 0600。已有库只校验，不覆盖或自动升级。安装、导入、注册及未选中插件的运行不会创建新库。只有 SQLite，没有旧数据迁移或新 libSQL 兼容分支。存储说明见 [managed SQLite](../managed_sqlite/README.md)。
+服务对话选中存储插件后，创建实例时自动准备目录和 `semantic-memory.sqlite3`，无需手工初始化或另配 `path`。它与官方 `memory.sqlite3` 共用宿主记忆根目录，使用独立文件；完整建表后原子发布，并发创建复用完成的库，权限为 0600。已有库只校验，不覆盖或自动升级。安装、导入、注册及未选中插件的运行不会创建新库。只有 SQLite，没有旧数据迁移。存储说明见 [managed SQLite](../managed_sqlite/README.md)。
 
 
 ## 当前验证范围

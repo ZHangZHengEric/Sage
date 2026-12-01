@@ -46,7 +46,7 @@ python -m pip install -e '.[server]'
 python -m app.v2.server --data-root /tmp/sage-server-v2
 ```
 
-Docker 部署可使用仓库中的 `deploy/compose_v2.sh`，仅启动 v2 后端和 Web，连接外部 MySQL 或 PostgreSQL，可选连接 libSQL；配置与命令见 [部署指南](../../../deploy/README.md)。
+Docker 部署可使用仓库中的 `deploy/compose_v2.sh`，仅启动 v2 后端和 Web，连接外部 MySQL 或 PostgreSQL；配置与命令见 [部署指南](../../../deploy/README.md)。
 
 Web 开发时可单独启动：在 `app/v2/server/web` 执行 `npm install && npm run dev`，Vite 将 API 请求代理到后端 `8090` 端口。执行 `npm run build` 后再启动后端，后端会托管 `web/dist`，可直接访问 `http://localhost:8090` 或 `/studio`。也可使用独立静态文件服务部署，并代理 API 请求到后端。
 
@@ -65,7 +65,7 @@ Web 开发时可单独启动：在 `app/v2/server/web` 执行 `npm install && np
 | 用户 / catalog / 会话列表索引 | MySQL / PostgreSQL `users` / `catalogs` / `threads` | Memory mock |
 | Sage Session | `sage.session.mysql` / `sage.session.postgres`（无表前缀） | filesystem（`data_root/runtime/sessions`） |
 | AG-UI 回放 | Sage Session `run_events` | Sage Session `run_events` |
-| 长期记忆 / 会话检索索引 | 本地 SQLite FTS5，可配置远端 libSQL FTS5 | SQLite 和 libSQL 集成测试 |
+| 长期记忆 / 会话检索索引 | 本地 SQLite FTS5 | SQLite 集成测试 |
 | 工作区 | `{data_root}/tenants/{user_id}/{agent_id}/workspace/` | 同左 |
 | Skill catalog | MySQL / PostgreSQL `skills` / `skill_versions` / `agent_skill_selections`；artifact 相对路径 `{data_root}/skills/...` | Memory mock + 同左磁盘 |
 | Agent / MCP / A2A peer | `agents.package_ref` 引用 `managed_agent_records` 中的标准包；`catalogs` 保存模型、MCP 和 A2A peer | 同左 |
@@ -87,28 +87,9 @@ DEBUG 模式下，HTTP/OpenAI/MCP/A2A 客户端仅保留 WARNING 及以上日志
 
 ## 长期记忆与会话检索索引
 
-Server V2 默认使用本地 SQLite，沿用 `runtime/memory/memory.sqlite3` 和 `runtime/session-memory/session-memory.sqlite3`。设置 `SAGE_SERVER_LIBSQL_URL` 后，默认改用远端 libSQL 存储这两类数据。长期记忆按原作用域隔离，模型仍生成默认检索词。会话检索在排序和取 Top‑K 前应用请求的历史记录范围。两类记忆沿用原分词、FTS5 BM25 和归一化分数。记录与索引在同一事务增量更新。会话列表的 `threads` 索引和原始 RuntimeEvent 继续走现有数据库。
+Server V2 使用本地 SQLite，沿用 `runtime/memory/memory.sqlite3` 和 `runtime/session-memory/session-memory.sqlite3`。长期记忆按原作用域隔离，模型仍生成默认检索词。会话检索在排序和取 Top-K 前应用请求的历史记录范围。两类记忆沿用原分词、FTS5 BM25 和归一化分数，记录与索引在同一事务增量更新。会话列表和原始 RuntimeEvent 继续使用现有数据库。
 
-| 环境变量 | 用途 |
-|---|---|
-| `SAGE_SERVER_LIBSQL_URL` | 可选。支持 Hrana HTTP 和 FTS5 的远端 libSQL 地址，例如 `http://127.0.0.1:8080` 或 `libsql://your-db.turso.io` |
-| `SAGE_SERVER_LIBSQL_AUTH_TOKEN` | libSQL 访问令牌。初始化和导入需要建表及写入权限，运行需要读写权限 |
-
-启用远端模式时，每个部署使用专用 libSQL 数据库，FTS5 BM25 的统计量来自整个索引。首次启用前，用 Server 运行环境中的配置初始化两类记录表和 FTS5 索引。Server 启动时检查远端表和触发器。自建服务已通过 `ghcr.io/tursodatabase/libsql-server:v0.24.32` 验证。
-
-```bash
-python -m app.v2.server.database.import_sqlite --init-libsql
-```
-
-从本地 SQLite 切换到 libSQL 时，先停止旧 Server 写入并处理仍按旧插件选择恢复的排队或挂起 Run。然后从实际配置的存储目录读取 SQLite 文件。以下以 `/app/data` 为数据目录。
-
-```bash
-python -m app.v2.server.database.import_sqlite \
-  --memory /app/data/runtime/memory/memory.sqlite3 \
-  --session-memory /app/data/runtime/session-memory/session-memory.sqlite3
-```
-
-导入会创建远端 schema，只提供实际存在的文件即可。命令分批提交并可重跑，已有相同记录会跳过，冲突会回滚当前批次。切换前确认管理员保存的插件选择已恢复默认，显式使用本地记忆插件的 Agent 包也需切换。未导入的会话检索索引会在该会话后续运行时从原始会话记录增量建立。
+`sage.tool.workspace-memory` 复用原长期记忆与 Session 历史查询，只追加工作区文件结果。原记忆文件、作用域和写入流程不变，无需迁移已有 SQLite 数据。插件仍需显式选择，不改变默认工具绑定。
 
 ## Server RSI
 

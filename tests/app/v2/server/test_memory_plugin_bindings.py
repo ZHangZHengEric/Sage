@@ -49,7 +49,7 @@ def test_managed_sqlite_inherits_server_memory_root_without_path(tmp_path, monke
     from app.v2.server.config.plugins import validate_selections
     monkeypatch.setenv("SAGE_SERVER_MYSQL_URL","mysql://test:test@localhost/test")
     monkeypatch.setenv("SAGE_SERVER_JWT_SECRET", "test-managed-memory-secret-at-least-32-bytes")
-    settings = replace(ServerSettings.from_env(data_root=tmp_path), libsql_url="")
+    settings = ServerSettings.from_env(data_root=tmp_path)
     official = _runtime_capabilities(settings)["memory.provider"]
     changes = validate_selections({"memory.provider":{"plugin":"sage.memory.managed-sqlite"}})
     selected = _runtime_capabilities(replace(settings,plugin_overrides=changes))["memory.provider"]

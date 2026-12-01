@@ -26,7 +26,7 @@ cp .env.example app/v2/server/.env
 
 Configure one database, your own `SAGE_SERVER_JWT_SECRET` (at least 32 bytes), and initial administrator credentials in `app/v2/server/.env`. There is no default administrator password. For local HTTP development set `SAGE_SERVER_COOKIE_SECURE=false`; keep the default `true` for HTTPS deployments.
 
-The default path is MySQL: set `SAGE_SERVER_MYSQL_URL` in `app/v2/server/.env`. To use PostgreSQL instead, install the extra with `python -m pip install -e '.[server,postgres]'`, remove or comment out `SAGE_SERVER_MYSQL_URL` in the copied template, and set `SAGE_SERVER_POSTGRES_URL` instead. Do not set both database URLs. The server defaults to local SQLite memory for agent memory. To use [remote libSQL](../../../app/v2/server/README.md#长期记忆与会话检索索引), configure and provision it before startup.
+The default path is MySQL: set `SAGE_SERVER_MYSQL_URL` in `app/v2/server/.env`. To use PostgreSQL instead, install the extra with `python -m pip install -e '.[server,postgres]'`, remove or comment out `SAGE_SERVER_MYSQL_URL` in the copied template, and set `SAGE_SERVER_POSTGRES_URL` instead. Do not set both database URLs. The server defaults to local SQLite memory for agent memory.
 
 ```bash
 cd app/v2/server/web

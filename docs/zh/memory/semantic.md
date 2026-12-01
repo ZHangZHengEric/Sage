@@ -10,7 +10,7 @@ ref: v2-memory-semantic
 
 # 可选结构化记忆
 
-Sage 新增可选的结构化记忆引擎。现有 SDK、Desktop、Server 的默认绑定、Claw 文件、旧记忆库和发布路径保持原行为。本实现尚未部署；不包含旧数据迁移或新 libSQL 后端。
+Sage 新增可选的结构化记忆引擎。现有 SDK、Desktop、Server 的默认绑定、Claw 文件、旧记忆库和发布路径保持原行为。本实现尚未部署；不包含旧数据迁移；内置记忆存储使用本地 SQLite。
 
 ## 职责
 

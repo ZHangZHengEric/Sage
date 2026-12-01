@@ -10,7 +10,7 @@ ref: v2-memory-semantic
 
 # Optional structured memory
 
-The new semantic memory engine is opt-in. Existing SDK, Desktop, Server, Claw files, memory databases and default selections keep their existing behavior. This implementation is local and has not been deployed. It includes neither old-data migration nor a new libSQL backend.
+The new semantic memory engine is opt-in. Existing SDK, Desktop, Server, Claw files, memory databases and default selections keep their existing behavior. This implementation is local and has not been deployed. It includes no old-data migration; built-in memory storage uses local SQLite.
 
 ## Ownership
 
