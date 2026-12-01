@@ -260,6 +260,83 @@ async def test_targeted_message_keeps_parallel_addresses_and_validates_reference
         )
 
 
+OWNER_DEFAULT = "the group owner handles it by default"
+ADDRESSED_TO = "This message is addressed to member IDs:"
+
+
+async def _studio_prompt(store, message_id):
+    from types import SimpleNamespace
+
+    binding = {
+        "studio_id": "group",
+        "member_id": "member_sage",
+        "turn_id": message_id,
+    }
+    command = SimpleNamespace(config=SimpleNamespace(metadata={"studio": binding}))
+    segments = await StudioContextProvider(store, "owner", binding).segments(command)
+    return segments[0].content
+
+
+@pytest.mark.asyncio
+async def test_unaddressed_user_message_shows_owner_default_guidance(tmp_path):
+    store = StudioStore(tmp_path / "studios.db")
+    data = group()
+    data.messages = [
+        StudioHistoryInput(
+            id="studio_message_unaddressed",
+            turn_id="studio_message_unaddressed",
+            sender="user",
+            kind="user",
+            text="Please handle this",
+        )
+    ]
+    store.sync("group", "owner", data)
+    content = await _studio_prompt(store, "studio_message_unaddressed")
+    assert OWNER_DEFAULT in content
+    assert "Explicit @ member IDs for this message: []" in content
+    assert ADDRESSED_TO not in content
+
+
+@pytest.mark.asyncio
+async def test_addressed_user_message_keeps_existing_wording(tmp_path):
+    store = StudioStore(tmp_path / "studios.db")
+    data = group()
+    data.messages = [
+        StudioHistoryInput(
+            id="studio_message_addressed",
+            turn_id="studio_message_addressed",
+            sender="user",
+            kind="user",
+            text="@Sage please review",
+            recipient_member_ids=["member_sage"],
+        )
+    ]
+    store.sync("group", "owner", data)
+    content = await _studio_prompt(store, "studio_message_addressed")
+    assert OWNER_DEFAULT not in content
+    assert f'{ADDRESSED_TO} ["member_sage"]' in content
+
+
+@pytest.mark.asyncio
+async def test_unaddressed_agent_note_keeps_existing_wording(tmp_path):
+    store = StudioStore(tmp_path / "studios.db")
+    store.sync("group", "owner", group())
+    store.send(
+        "group",
+        "owner",
+        message_id="studio_message_note",
+        sender="member_sage",
+        turn_id="studio_message_first",
+        text="Status update",
+        recipients=[],
+        reply_to=None,
+        run_id="run_note",
+    )
+    content = await _studio_prompt(store, "studio_message_note")
+    assert OWNER_DEFAULT not in content
+    assert f"{ADDRESSED_TO} []" in content
+
+
 def test_studio_request_requires_complete_identity():
     with pytest.raises(ValidationError):
         DesktopRunRequest(agent_id="sage", messages=[], studio_id="group")
