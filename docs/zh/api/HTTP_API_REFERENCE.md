@@ -151,6 +151,13 @@ Agent API Key 可选择所绑定 Agent 的任一租户工作区。调用方后�
 | `PUT` | `/api/agents/{agent_id}/workspace/user-preferences` | `conversations` |
 | `GET` | `/api/approvals` | `conversations` |
 | `POST` | `/api/approvals/{run_id}/decisions` | `conversations` |
+| `GET` | `/api/tasks` | `conversations` |
+| `GET` | `/api/tasks/{task_id}` | `conversations` |
+| `GET` | `/api/tasks/{task_id}/artifacts/{artifact_id}` | `conversations` |
+| `GET` | `/api/tasks/{task_id}/events` | `conversations` |
+| `POST` | `/api/tasks/{task_id}/instructions` | `conversations` |
+| `POST` | `/api/tasks/{task_id}/reply` | `conversations` |
+| `POST` | `/api/tasks/{task_id}/stop` | `conversations` |
 | `GET` | `/api/threads` | `conversations` |
 | `DELETE` | `/api/threads/{thread_id}` | `conversations` |
 | `GET` | `/api/threads/{thread_id}` | `conversations` |
