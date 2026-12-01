@@ -26,6 +26,7 @@ ref: v2-ENV_VARS
 | `SAGE_SERVER_SESSION_STORE_PLUGIN` | Unset: select MySQL or Redis/MySQL from configured URLs. `sage.session.redis-mysql` supports shared state across instances. |
 | `SAGE_SERVER_SCHEDULER_PLUGIN` | `sage.scheduler.ephemeral`; select `sage.scheduler.redis-distributed` explicitly for shared Run scheduling and `sage.job.redis-distributed`. Requires MySQL and Redis. Workspace files remain node-local. |
 | `SAGE_SERVER_SESSION_STORE_KEY_PREFIX` | Optional explicit Redis Session namespace; all instances sharing sessions must use the same prefix. |
+| `SAGE_SERVER_SESSION_CACHE_MAX_BYTES` | Unset: use the session backend’s default. A positive byte threshold for the estimated in-process Session cache; requires SQL session storage and is not a hard process-memory limit. |
 | `SAGE_SERVER_MYSQL_URL` | Required MySQL connection URL |
 | `SAGE_SERVER_POSTGRES_URL` | PostgreSQL connection URL when using the PostgreSQL session backend |
 | `SAGE_SERVER_HOST` | `127.0.0.1` |
