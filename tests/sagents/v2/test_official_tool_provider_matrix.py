@@ -87,7 +87,7 @@ CONTEXT = RequestContext(
 
 
 async def plugin_for(
-    root: Path, *, filesystem: FileSystemPolicy | None = None
+    root: Path, *, filesystem: FileSystemPolicy | None = None, run_id: str = "run_1"
 ) -> OfficialToolPlugin:
     issuer = SandboxGrantIssuer()
     provider = LocalWorkspaceSandboxProvider(issuer.verification_key,
@@ -114,7 +114,7 @@ async def plugin_for(
             metadata={"host_workspace": str(root)},
         ),
         CONTEXT,
-        run_id="run_1",
+        run_id=run_id,
     )
     return OfficialToolPlugin(OfficialToolRuntime(handle, issuer))
 
