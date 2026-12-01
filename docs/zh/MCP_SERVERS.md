@@ -85,6 +85,16 @@ MCP 调用默认时限为 7200 秒（2 小时），可通过每个服务的 `cal
 设置后改用带 `X-API-Key` 请求头的密钥端点。该示例同样由宿主显式调用。示例页面说明了
 会发送到托管服务的内容，并链接了该服务的速率限制与隐私说明。
 
+## 可选的 You.com MCP 示例
+
+[You.com MCP 示例](../../examples/v2/YOUCOM_MCP.md)以同样方式通过 Streamable HTTP
+使用 You.com 托管的 MCP 服务：未设置密钥时连接到 `https://api.you.com/mcp/free`
+（`you-search`、`you-extract`、`you-discover`，每天 100 次查询；免密钥的 extract
+只接受 `url`）。设置 `YDC_API_KEY` 后改用 `https://api.you.com/mcp`，并发送
+`Authorization: Bearer`。该示例同样由宿主显式调用，不会改动内置 provider 列表、
+默认搜索行为或回退逻辑。示例页面说明了会发送到托管服务的内容，并链接了官方
+MCP、鉴权、速率限制与隐私说明。
+
 ### 嵌入式宿主可选的会话复用
 
 宿主可以显式将 `McpSessionPool` 注入桥接层的 `session_factory`。

@@ -94,6 +94,17 @@ or the keyed endpoint with an `X-API-Key` header when `KEENABLE_API_KEY` is set.
 It is also an explicit host-side call demo. Its page lists what is sent to the
 hosted service and links the service's rate limits and privacy information.
 
+## Opt-in You.com MCP example
+
+The [You.com MCP example](../../examples/v2/YOUCOM_MCP.md) uses You.com's hosted
+MCP server over Streamable HTTP the same way. Without a key it connects to
+`https://api.you.com/mcp/free` (`you-search`, `you-extract`, and `you-discover`,
+100 queries per day; keyless extract accepts only a URL). With `YDC_API_KEY` it
+uses `https://api.you.com/mcp` and sends `Authorization: Bearer`. It is also an
+explicit host-side call demo. It does not change the built-in provider list,
+default search behavior, or fallback. Its page lists what is sent to the hosted
+service and links official MCP, authentication, rate-limit, and privacy docs.
+
 ### Optional session reuse for embedded hosts
 
 Hosts can explicitly inject `McpSessionPool` as the bridge's `session_factory`.
