@@ -551,10 +551,13 @@ class _FilesystemSessionState(FilesystemManagedSessionHeads, SessionStoreCoordin
         await asyncio.to_thread(authorize)
 
     @cached_session_operation
-    async def delete_session(self, session_id):
+    async def delete_session(self, session_id, *, context=None, expected_sessions=None):
         await self._ensure_session_loaded(session_id)
         await self._ensure_descendants_loaded(session_id)
-        result = await super().delete_session(session_id)
+        if context is None and expected_sessions is None:
+            result = await super().delete_session(session_id)
+        else:
+            result = await super().delete_session(session_id, context=context, expected_sessions=expected_sessions)
         self._loaded_session_ids.intersection_update(self._sessions)
         return result
 

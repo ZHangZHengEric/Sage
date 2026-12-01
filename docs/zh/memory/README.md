@@ -10,6 +10,10 @@ ref: v2-memory-README
 
 # 记忆与上下文
 
+[Workspace 文件与会话历史检索](workspace-search.md)
+
+[可选结构化记忆](semantic.md)
+
 ## 四层不同职责
 
 | 层次 | 数据归属与用途 |

@@ -53,10 +53,20 @@ class DurableSessionLoading(DurableAggregateCache):
         await super().authorize_session_actor(session_id, context)
 
     @cached_session_operation
-    async def delete_session(self, session_id):
+    async def delete_session(self, session_id, *, context=None, expected_sessions=None):
         await self._ensure_session_loaded(session_id)
         await self._ensure_descendants_loaded(session_id)
-        result = await super().delete_session(session_id)
+        if context is None and expected_sessions is None:
+            result = await super().delete_session(session_id)
+        else:
+            try:
+                result = await super().delete_session(session_id, context=context, expected_sessions=expected_sessions)
+            except Exception:
+                if expected_sessions is not None:
+                    # Conditional deletion must resolve an ambiguous commit
+                    # from storage after the in-memory undo has completed.
+                    self._stale_session_ids.update(row.session_id for row in expected_sessions)
+                raise
         self._loaded_session_ids.intersection_update(self._sessions)
         self._session_cache.evicted_suspended.discard(session_id)
         return result

@@ -235,10 +235,15 @@ def _runtime_capabilities(
                     "max_pending_items": settings.max_pending_runs,
                 })
     if settings is not None:
-        capabilities.update({
-            key: CapabilitySelection.model_validate(value)
-            for key, value in settings.plugin_overrides.items()
-        })
+        for key, value in settings.plugin_overrides.items():
+            selection = CapabilitySelection.model_validate(value)
+            if key == "memory.provider" and selection.plugin == "sage.memory.managed-sqlite":
+                current = capabilities.get(key)
+                root = current.config.get("root") if isinstance(current, CapabilitySelection) else None
+                selection = selection.model_copy(update={"config": {
+                    "root": root or str(settings.data_root / "runtime" / "memory"), **selection.config,
+                }})
+            capabilities[key] = selection
         observation = capabilities["observability.provider"]
         assert isinstance(observation, CapabilitySelection)
         from app.v2.server.observability.sql_provider import SQL_OBSERVABILITY_PLUGIN

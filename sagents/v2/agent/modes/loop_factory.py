@@ -66,6 +66,7 @@ class ModeAwareAgentLoopFactory:
         trace_sink=None,
         log_sink=None,
         performance=None,
+        on_committed=None,
     ) -> None:
         self.runtime = runtime
         self.model_factory = model_factory
@@ -102,6 +103,7 @@ class ModeAwareAgentLoopFactory:
         self.child_executor = LoopChildRunExecutor(
             runtime=runtime,
             loop_factory=build_child,
+            on_committed=on_committed,
             resolved_spec_hash=resolved_spec_hash,
             descriptor_resolver=registry.get,
             run_config_resolver=child_run_config_resolver,

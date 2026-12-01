@@ -2523,7 +2523,7 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                 raise self._not_found("session.not_found", session_id)
             self._authorize_session_actor_locked(session_id, context)
 
-    async def delete_session(self, session_id: str) -> None:
+    async def delete_session(self, session_id: str, *, context=None, expected_sessions=None) -> None:
         for _attempt in range(3):
             async with self._lock:
                 session_ids = self._session_tree_ids_locked(session_id)
@@ -2531,6 +2531,12 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                 current = self._session_tree_ids_locked(session_id)
                 if current != session_ids:
                     continue
+                if context is not None:
+                    self._authorize_session_actor_locked(session_id, context)
+                if expected_sessions is not None:
+                    expected = {row.session_id:row.created_at for row in expected_sessions}
+                    if set(expected) != current or any(self._sessions[sid].created_at != token for sid,token in expected.items()):
+                        raise self._conflict("session.deletion_changed", "Session incarnation or prepared tree changed")
                 await self._delete_session_tree_locked(session_id, current)
                 async with self._lock:
                     self._topology_revision += 1

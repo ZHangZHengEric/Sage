@@ -159,6 +159,29 @@ async def test_running_writes_only_redis_and_terminal_run_archives_once():
 
 
 @pytest.mark.asyncio
+async def test_conditional_delete_checks_incarnation_and_actor_under_redis_guards():
+    from datetime import timedelta
+    value = store(fakeredis.aioredis.FakeRedis(decode_responses=True), Archive())
+    try:
+        created = await value.create_run(command(), CONTEXT)
+        await transition(value, created, RunState.CANCELLED, "cancel")
+        session = await value.get_session(created.handle.session_id)
+        wrong = session.model_copy(update={"created_at":session.created_at-timedelta(seconds=1)})
+        with pytest.raises(SageV2Error) as stale:
+            await value.delete_session(session.session_id,context=CONTEXT,expected_sessions=(wrong,))
+        assert stale.value.info.code == "session.deletion_changed"
+        stranger = CONTEXT.model_copy(update={"actor":CONTEXT.actor.model_copy(update={"principal_id":"stranger"})})
+        with pytest.raises(SageV2Error):
+            await value.delete_session(session.session_id,context=stranger,expected_sessions=(session,))
+        assert await value.get_session(session.session_id)
+        await value.delete_session(session.session_id,context=CONTEXT,expected_sessions=(session,))
+        with pytest.raises(SageV2Error):
+            await value.get_session(session.session_id)
+    finally:
+        await value.close()
+
+
+@pytest.mark.asyncio
 async def test_pending_archive_rechecks_each_session_and_preserves_all_states():
     redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     archive = Archive()

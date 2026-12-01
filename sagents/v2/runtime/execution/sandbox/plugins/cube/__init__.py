@@ -196,6 +196,15 @@ class _CubeFiles:
                                   policy_operation=FileOperation.LIST)
         return tuple(self.provider._file_stat(item) for item in values)
 
+    async def scan_paths(self, path, *, intent, grant, max_entries, excluded_dirs):
+        from sagents.v2.runtime.execution.sandbox.contracts import FileScanEntry
+        values = await self._call(
+            "scan", path, intent=intent, grant=grant, policy_operation=FileOperation.LIST,
+            max_entries=max_entries, excluded_dirs=excluded_dirs,
+        )
+        return tuple(FileScanEntry(path="/workspace" + ("/" + item["path"] if item["path"] else ""),
+                                   size=item["size"], version=item["version"]) for item in values)
+
 
 class _CubeProcess:
     def __init__(self, provider, row):

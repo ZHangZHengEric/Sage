@@ -10,6 +10,10 @@ ref: v2-memory-README
 
 # Memory and Context
 
+[Workspace file and Session history search](workspace-search.md)
+
+[Optional structured memory](semantic.md)
+
 ## Four different responsibilities
 
 | Layer | Authority and purpose |
