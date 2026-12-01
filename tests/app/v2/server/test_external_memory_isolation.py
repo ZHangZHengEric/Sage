@@ -10,6 +10,7 @@ import pytest
 from fastapi.testclient import TestClient
 
 from app.v2.server.main import create_app
+from app.v2.server.config.plugins import ServerPluginConfig, revision
 from sagents.v2.contracts.items import JsonBlock, ToolCallItemData, ToolResultItemData
 from sagents.v2.model import ModelEventKind, ModelResponse, ModelStreamEvent
 from tests.app.v2.server.conftest import CompletingJudgeModel
@@ -32,7 +33,15 @@ class MemoryTestModel(CompletingJudgeModel):
 
 
 @pytest.mark.timeout(30)
-def test_external_accounts_have_separate_durable_memory(tmp_path):
+@pytest.mark.parametrize("system_plugin,agent_plugin,workspace_search", [
+    (None, None, True),
+    ("sage.tool.official", None, False),
+    ("sage.tool.official", "sage.tool.workspace-memory", True),
+    (None, "sage.tool.official", False),
+])
+def test_external_accounts_have_separate_durable_memory(tmp_path, system_plugin, agent_plugin, workspace_search):
+    if system_plugin:
+        ServerPluginConfig(tmp_path).save({"tool.provider": {"plugin": system_plugin}}, revision({}))
     import asyncio
 
     host = make_host(tmp_path, steps=20)
@@ -42,7 +51,8 @@ def test_external_accounts_have_separate_durable_memory(tmp_path):
         agent_id = client.headers["SAGE-AGENT-ID"]
         configured = client.put(f"/api/agents/{agent_id}",
             headers={"Authorization": f"Bearer {token}"},
-            json={"name": "Shared Memory Test Agent", "tools": ["search_memory"]})
+            json={"name": "Shared Memory Test Agent", "tools": ["search_memory"],
+                  "plugins": {"tool.provider": {"plugin": agent_plugin}} if agent_plugin else {}})
         assert configured.status_code == 200, configured.text
         missing_user = client.post(f"/api/agents/{agent_id}/runs", json={
             "threadId": "no-user", "runId": "create", "messages": [],
@@ -91,7 +101,7 @@ def test_external_accounts_have_separate_durable_memory(tmp_path):
                 if isinstance(item, ToolResultItemData) and item.tool_call_id == recall.tool_call_id
             )
             payload = next(block.value for block in result.content if isinstance(block, JsonBlock))
-            assert "workspace_results" in payload, "the actual Run must use the workspace tool bundle"
+            assert ("workspace_results" in payload) == workspace_search, "the actual Run must honor the saved tool choice"
             assert [record["content"] for record in payload["long_term_results"]] == [
                 "Remember cobaltcoffee preference"
             ]

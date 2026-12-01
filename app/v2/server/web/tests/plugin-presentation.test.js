@@ -1,6 +1,6 @@
 import assert from 'node:assert/strict'
 import { test } from 'node:test'
-import { componentGroups, pluginName, displayValue } from '../src/plugin-presentation.js'
+import { componentGroups, configurablePlugin, pluginName, displayValue } from '../src/plugin-presentation.js'
 
 test('component grouping preserves every implementation including multi-capability providers', () => {
   const plugins = [
@@ -18,4 +18,10 @@ test('component grouping preserves every implementation including multi-capabili
   assert.equal(pluginName('sage.tool-selection.llm'), '大模型工具选择')
   assert.equal(displayValue(false), '关闭')
   assert.equal(displayValue(0), '0')
+})
+
+test('builtin tool options use catalog editability and name workspace search', () => {
+  assert.equal(pluginName('sage.tool.workspace-memory'), '内置工具与工作区检索')
+  assert.equal(configurablePlugin({ capabilities: ['tool.provider'], configurable_capabilities: ['tool.provider'] }, 'tool.provider'), true)
+  assert.equal(configurablePlugin({ capabilities: ['tool.provider'], configurable_capabilities: [] }, 'tool.provider'), false)
 })

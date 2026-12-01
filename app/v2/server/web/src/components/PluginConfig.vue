@@ -5,7 +5,7 @@ import { api } from '../api.js'
 import SchemaField from './SchemaField.vue'
 import CapabilityCanvas from './CapabilityCanvas.vue'
 import AppIcon from './AppIcon.vue'
-import { displayValue, pluginName } from '../plugin-presentation.js'
+import { configurablePlugin, displayValue, pluginName } from '../plugin-presentation.js'
 import { labels } from '../config-schema.js'
 import { capabilityNodes, effectivePlugin, pluginExplanation, selectionChanged } from '../capability-presentation.js'
 const props = defineProps({ modelValue: { type: Object, default: () => ({}) }, savedValue: { type: Object, default: null }, modelLabel: String, disabled: Boolean, catalogData: { type: Object, default: null } })
@@ -26,7 +26,7 @@ const parameterSchema = computed(() => {
   if (active.value === 'tool.selection-policy' && current.value.id !== 'sage.tool-selection.llm') hidden.add('model_timeout_seconds')
   return { ...schema, properties: Object.fromEntries(Object.entries(schema.properties || {}).filter(([key]) => !hidden.has(key))) }
 })
-const options = computed(() => catalog.value?.plugins?.filter(plugin => plugin.capabilities.includes(active.value)) || [])
+const options = computed(() => catalog.value?.plugins?.filter(plugin => configurablePlugin(plugin, active.value)) || [])
 const explanation = computed(() => pluginExplanation(current.value.definition || current.value.id, current.value.config))
 const links = computed(() => {
   const result = []
@@ -56,7 +56,7 @@ function update(capability, plugin) {
   const next = { ...props.modelValue }
   if (!plugin) delete next[capability]
   else {
-    const option = catalog.value.plugins.find(item => item.id === plugin && item.capabilities.includes(capability))
+    const option = catalog.value.plugins.find(item => item.id === plugin && configurablePlugin(item, capability))
     if (!option || option.available === false || next[capability]?.plugin === plugin) return
     next[capability] = { ...(next[capability] || {}), plugin, config: {} }
   }

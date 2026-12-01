@@ -8,7 +8,7 @@ import AppIcon from '../components/AppIcon.vue'
 import FieldHelp from '../components/FieldHelp.vue'
 import FormDrawer from '../components/FormDrawer.vue'
 import { systemCategory, parameterHelp, parameterLabel, policyHelp } from '../system-settings-presentation.js'
-import { componentGroups, componentName, pluginName, parameterDefaults, displayValue } from '../plugin-presentation.js'
+import { componentGroups, componentName, configurablePlugin, pluginName, parameterDefaults, displayValue } from '../plugin-presentation.js'
 import { pluginExplanation, selectionChanged } from '../capability-presentation.js'
 const pendingOpen = ref(false), loading = ref(true)
 const catalog = ref(null), server = ref(null), error = ref(''), active = ref('')
@@ -17,12 +17,13 @@ const editing = ref(''), draft = ref(null), saving = ref(false), saveError = ref
 const allGroups = computed(() => componentGroups(catalog.value, [
   ...(server.value?.providers || []),
   ...new Set([...(server.value?.configurable || []), ...Object.keys(server.value?.defaults || {}), ...Object.keys(server.value?.saved || {}), ...Object.keys(server.value?.selections || {})]),
-].map(item => typeof item === 'string' ? { capability: item } : item)))
+].map(item => typeof item === 'string' ? { capability: item } : item)).map(group => ({ ...group,
+  plugins: group.id === 'tool.provider' ? group.plugins.filter(plugin => configurablePlugin(plugin, group.id)) : group.plugins,
+})))
 const groups = allGroups
 const currentGroup = computed(() => allGroups.value.find(group => group.id === active.value))
 const isProtocolGroup = computed(() => active.value === 'interface.protocol-adapter')
-const editOptions = computed(() => catalog.value?.plugins.filter(p => p.capabilities.includes(editing.value)) || [])
-const editPlugin = computed(() => editOptions.value.find(p => p.id === draft.value?.plugin))
+const editOptions = computed(() => catalog.value?.plugins.filter(p => configurablePlugin(p, editing.value)) || [])
 const inspected = computed(() => currentGroup.value && inspecting(currentGroup.value))
 const inspectedConfig = computed(() => currentGroup.value ? configuration(currentGroup.value) : {})
 const explanation = computed(() => pluginExplanation(inspected.value, inspectedConfig.value))
@@ -40,7 +41,7 @@ function modificationRestriction(id) {
 function canConfigure(id) { return !modificationRestriction(id) }
 function implementationSelected(plugin) {
   if (!canConfigure(active.value)) return currentIds(currentGroup.value).includes(plugin.id)
-  return (editing.value === active.value ? draft.value : server.value.saved?.[active.value])?.plugin === plugin.id
+  return inspecting(currentGroup.value)?.id === plugin.id
 }
 function keepDraft() {
   if (editing.value) drafts.value[editing.value] = draft.value === null ? null : JSON.parse(JSON.stringify(draft.value))
@@ -173,10 +174,10 @@ const draftChanges = computed(() => {
 })
 const parameterFields = computed(() => Object.entries(inspected.value?.schema?.properties || {}))
 function configureParameter(key, value) {
-  if (saving.value || !canConfigure(active.value) || editing.value !== active.value || !draft.value) return
+  if (saving.value || !canConfigure(active.value) || editing.value !== active.value || !inspected.value) return
   const config = { ...configuration(currentGroup.value) }
   if (value === undefined) delete config[key]; else config[key] = value
-  draft.value.config = config
+  draft.value = { plugin: inspected.value.id, config }
 }
 watch(groups, value => { if (!value.some(group => group.id === active.value)) selectNode(value[0]?.id || '') })
 async function load() {
@@ -228,7 +229,7 @@ onMounted(load)
           </div>
           <div v-else class="configuration-section">
             <section v-if="inspected" class="plugin-effects"><div class="system-section-title"><h2>{{ canConfigure(active) ? '选择后的影响' : '实现说明' }}</h2></div><ul><li v-for="effect in explanation.effects" :key="effect">{{ effect }}</li></ul></section>
-            <section v-if="parameterFields.length" class="system-parameters"><h2>配置参数</h2><template v-if="canConfigure(active) && editing === active && draft && editPlugin"><SchemaField v-for="[key, field] in parameterFields" :key="`${active}:${draft.plugin}:${key}`" :schema="field" :root="editPlugin.schema" :model-value="inspectedConfig[key]" :label="parameterLabel(key)" :help="parameterHelp(key, field)" :disabled="saving" @update:model-value="configureParameter(key, $event)" /></template><dl v-else class="system-parameter-values"><div v-for="row in parameterRows(currentGroup)" :key="row.key"><dt>{{ row.label }}<FieldHelp :label="row.label" :text="parameterHelp(row.key, inspected.schema.properties[row.key])" /></dt><dd>{{ row.value }}</dd></div></dl></section>
+            <section v-if="parameterFields.length" class="system-parameters"><h2>配置参数</h2><template v-if="canConfigure(active) && editing === active && inspected"><SchemaField v-for="[key, field] in parameterFields" :key="`${active}:${inspected.id}:${key}`" :schema="field" :root="inspected.schema" :model-value="inspectedConfig[key]" :label="parameterLabel(key)" :help="parameterHelp(key, field)" :disabled="saving" @update:model-value="configureParameter(key, $event)" /></template><dl v-else class="system-parameter-values"><div v-for="row in parameterRows(currentGroup)" :key="row.key"><dt>{{ row.label }}<FieldHelp :label="row.label" :text="parameterHelp(row.key, inspected.schema.properties[row.key])" /></dt><dd>{{ row.value }}</dd></div></dl></section>
             <p v-else class="system-no-parameters">{{ currentGroup.plugins.length ? '此实现无页面配置参数' : '此能力由宿主提供，页面仅供查看' }}</p>
             <dl v-if="draftChanges.length" class="system-draft-changes" aria-label="本次配置变更"><div v-for="change in draftChanges" :key="change.key"><dt>{{ change.key }}</dt><dd><span>{{ change.before }}</span><AppIcon name="chevron" /><strong>{{ change.after }}</strong></dd></div></dl>
           </div>

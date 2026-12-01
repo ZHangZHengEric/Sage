@@ -14,7 +14,7 @@ from pathlib import Path
 
 from jsonschema import ValidationError, validate
 
-from app.v2.server.catalog.plugins import AGENT_CONFIGURABLE, AGENT_DEFAULTS, configuration_schema
+from app.v2.server.catalog.plugins import AGENT_CONFIGURABLE, AGENT_DEFAULTS, BUILTIN_TOOL_PLUGINS, configuration_schema
 from app.v2.server.observability.sql_provider import SQL_OBSERVABILITY_PLUGIN
 from sagents.v2.package.manifest.runtime import CapabilitySelection
 from sagents.v2.contracts.errors import SageV2Error
@@ -35,7 +35,6 @@ SERVER_CONFIGURABLE = AGENT_CONFIGURABLE | {
 }
 SERVER_DEFAULTS = {
     **AGENT_DEFAULTS,
-    "tool.provider": "sage.tool.workspace-memory",
     "memory.provider": "sage.memory.filesystem-bm25",
     "session-memory.provider": "sage.session-memory.sqlite-bm25",
     "context.summary-store": "sage.context.summary-store.session-derived",
@@ -52,6 +51,8 @@ def validate_selections(selections: dict, *, registry=None) -> dict:
         if capability not in SERVER_CONFIGURABLE:
             raise ValueError(f"{capability} 由 Server 部署管理，不能在页面覆盖")
         selection = CapabilitySelection.model_validate(raw)
+        if capability == "tool.provider" and selection.plugin not in BUILTIN_TOOL_PLUGINS:
+            raise ValueError("内置工具仅支持官方工具或工作区记忆工具；外部工具沿用授权配置")
         try:
             descriptor = registry.get(selection.plugin).descriptor
         except SageV2Error as exc:

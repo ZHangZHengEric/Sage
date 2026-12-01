@@ -46,7 +46,9 @@ class ServerPackagePolicy:
             )
         if manifest.interfaces:
             raise PermissionError("protocol interfaces are provided by Server")
-        validate_agent_plugins({key: value for key, value in manifest.runtime.capabilities.items() if key in AGENT_CONFIGURABLE}, registry=getattr(self.catalog, "extensions", None))
+        validate_agent_plugins({key: value for key, value in manifest.runtime.capabilities.items()
+                                if key in AGENT_CONFIGURABLE and key not in PACKAGE_COMPOSITION_CAPABILITIES},
+                               registry=getattr(self.catalog, "extensions", None))
         declared = {item.id for item in manifest.plugins}
         if any(
             selection.plugin not in declared

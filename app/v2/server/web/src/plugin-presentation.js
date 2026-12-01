@@ -14,7 +14,7 @@ export const componentNames = {
   'interface.protocol-adapter': '协议适配器', 'skill.provider': 'Skill 提供者',
   'skill.management': 'Skill 版本管理', 'skill.workspace': 'Skill 工作区',
   'skill.loader': 'Run Skill 加载器',
-  'tool.provider': '工具提供者', 'flow.node': '工作流节点',
+  'tool.provider': '内置工具', 'flow.node': '工作流节点',
 }
 const names = {
   'sage.tool.result-processor.file': '超长结果保存到文件',
@@ -41,12 +41,12 @@ const names = {
   'sage.protocol.a2a': 'A2A', 'sage.protocol.acp': 'ACP', 'sage.protocol.ag-ui': 'AG-UI', 'sage.protocol.mcp': 'MCP', 'sage.protocol.native': 'Native',
   'sage.scheduler.ephemeral': '进程内运行调度', 'sage.scheduler.filesystem': '文件运行调度',
   'sage.skill.filesystem': '文件 Skill 目录', 'sage.skill.loading.lazy': '按需加载 Skill',
-  'sage.tool.ephemeral': '进程内工具', 'sage.tool.mcp': 'MCP 工具', 'sage.tool.multi-agent': '多 Agent 工具', 'sage.tool.official': '内置工具', 'sage.tool.skill': 'Skill 工具',
+  'sage.tool.ephemeral': '进程内工具', 'sage.tool.mcp': 'MCP 工具', 'sage.tool.multi-agent': '多 Agent 工具', 'sage.tool.official': '内置工具', 'sage.tool.workspace-memory': '内置工具与工作区检索', 'sage.tool.skill': 'Skill 工具',
 }
 export function pluginName(plugin) { return names[typeof plugin === 'string' ? plugin : plugin?.id] || plugin?.name || plugin || '未选择' }
 export function componentName(id) { return componentNames[id] || id }
 export const scopeNames = { process: '进程', tenant: '用户', agent: 'Agent', run: 'Run' }
-const priority = ['agent.continuation-policy', 'tool.selection-policy', 'memory.provider', 'memory.recall-query', 'session-memory.provider', 'context.summarizer', 'context.reducer', 'context.token-estimator', 'context.summary-store']
+const priority = ['agent.continuation-policy', 'tool.selection-policy', 'tool.provider', 'memory.provider', 'memory.recall-query', 'session-memory.provider', 'context.summarizer', 'context.reducer', 'context.token-estimator', 'context.summary-store']
 export function componentGroups(catalog, providers = []) {
   const grouped = new Map()
   for (const plugin of catalog?.plugins || []) for (const capability of plugin.capabilities) {
@@ -61,3 +61,8 @@ export function componentGroups(catalog, providers = []) {
 }
 export function parameterDefaults(plugin) { return Object.fromEntries(Object.entries(plugin?.schema?.properties || {}).filter(([, field]) => field.default !== undefined).map(([key, field]) => [key, field.default])) }
 export function displayValue(value) { return value === undefined || value === null ? '未设置' : typeof value === 'boolean' ? value ? '开启' : '关闭' : typeof value === 'object' ? JSON.stringify(value) : String(value) }
+
+export function configurablePlugin(plugin, capability) {
+  return plugin.capabilities.includes(capability) &&
+    (capability !== 'tool.provider' || plugin.configurable_capabilities?.includes(capability) === true)
+}

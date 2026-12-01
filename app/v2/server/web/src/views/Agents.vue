@@ -8,6 +8,7 @@ import AppIcon from '../components/AppIcon.vue'
 import FormDrawer from '../components/FormDrawer.vue'
 import { cloneConfiguration, DEFAULT_SKILL_VISIBILITY_LIMIT, sameConfiguration } from '../agent-presentation.js'
 import { useRouter } from 'vue-router'
+import { configurablePlugin } from '../plugin-presentation.js'
 
 const router = useRouter()
 function openRsi() {
@@ -100,7 +101,8 @@ function applyResources(data) {
   externalTools.value = data.external_tools
   externalToolGroups.value = data.external_tool_groups || []
   const configurable = new Set(pluginCatalog.value?.configurable || [])
-  const plugins = Object.fromEntries(Object.entries(form.value.plugins || {}).filter(([key]) => configurable.has(key)))
+  const plugins = Object.fromEntries(Object.entries(form.value.plugins || {}).filter(([key, selection]) => configurable.has(key) &&
+    (key !== 'tool.provider' || pluginCatalog.value?.plugins.some(plugin => plugin.id === selection.plugin && configurablePlugin(plugin, key)))))
   form.value = { ...form.value, plugins }
   savedPlugins.value = cloneConfiguration(plugins)
   if (savedForm.value) savedForm.value = { ...savedForm.value, plugins: cloneConfiguration(plugins) }

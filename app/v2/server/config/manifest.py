@@ -160,12 +160,10 @@ def _runtime_capabilities(
     settings: ServerSettings | None,
 ) -> dict[str, CapabilityBinding]:
     from app.v2.server.catalog.plugins import AGENT_DEFAULTS, DEFAULT_CONFIG
-    from app.v2.server.config.plugins import SERVER_DEFAULTS
 
     capabilities: dict[str, CapabilityBinding] = {
         **{key: CapabilitySelection(plugin=plugin, config=DEFAULT_CONFIG.get(key, {}))
            for key, plugin in AGENT_DEFAULTS.items()},
-        "tool.provider": CapabilitySelection(plugin=SERVER_DEFAULTS["tool.provider"]),
         # Pin the deployed product choices rather than inheriting SDK defaults
         # that may change when the SDK is upgraded.
         "context.summary-store": CapabilitySelection(

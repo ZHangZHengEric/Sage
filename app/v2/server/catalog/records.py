@@ -456,16 +456,20 @@ def upsert_agent(
         # Recompute the content version after updating canonical fields.
         record = record.with_configuration()
     if payload.get("plugins") is not None:
-        from app.v2.server.catalog.plugins import validate_agent_plugins, AGENT_CONFIGURABLE
+        from app.v2.server.catalog.plugins import validate_agent_plugins, AGENT_CONFIGURABLE, BUILTIN_TOOL_PLUGINS
 
         plugins = payload["plugins"]
         validate_agent_plugins(plugins, registry=registry)
         assert isinstance(plugins, dict)
         data = record.package_bundle.model_dump(mode="json")
         current = data["manifest"]["runtime"].get("capabilities", {})
-        data["manifest"]["runtime"]["capabilities"] = {
+        preserved = {
             k: v for k, v in current.items() if k not in AGENT_CONFIGURABLE
-        } | plugins
+        }
+        tool_selections = record.package_bundle.manifest.runtime.selections("tool.provider")
+        if any(selection.plugin not in BUILTIN_TOOL_PLUGINS for selection in tool_selections):
+            preserved["tool.provider"] = current["tool.provider"]
+        data["manifest"]["runtime"]["capabilities"] = preserved | plugins
         record = record.model_copy(
             update={"package": AgentPackageBundle.model_validate(data)}
         ).with_configuration()

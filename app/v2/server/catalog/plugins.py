@@ -7,6 +7,7 @@ from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2E
 from sagents.v2.runtime.extensions.official import builtin_extension_registry
 
 AGENT_DEFAULTS = {
+    "tool.provider": "sage.tool.workspace-memory",
     "context.summarizer": "sage.context.summarizer.model",
     "context.reducer": "sage.context.reducer.summary-only",
     "agent.continuation-policy": "sage.agent.continuation.llm-judge",
@@ -16,6 +17,7 @@ AGENT_DEFAULTS = {
     "memory.recall-query": "sage.memory.recall-query.llm",
 }
 AGENT_CONFIGURABLE = frozenset(AGENT_DEFAULTS) | {"context.history-window"}
+BUILTIN_TOOL_PLUGINS = frozenset({"sage.tool.official", "sage.tool.workspace-memory"})
 DEFAULT_CONFIG = {
     "context.summarizer": {"model_binding": "primary"},
     "agent.continuation-policy": {"model_binding": "fast"},
@@ -45,6 +47,7 @@ def plugin_options(registry=None) -> list[PluginOption]:
             scopes=[scope.value for scope in d.supported_scopes],
             configurable_capabilities=[
                 o.capability for o in d.provides if o.capability in AGENT_CONFIGURABLE
+                and (o.capability != "tool.provider" or d.plugin_id in BUILTIN_TOOL_PLUGINS)
             ],
             available=d.availability.available,
         )
@@ -72,6 +75,8 @@ def validate_agent_plugins(selections, *, registry=None):
                 raise ValueError(
                     f"{capability} 由 Server 管理，不允许在 Agent Package 中修改"
                 )
+            if capability == "tool.provider" and value.get("plugin") not in BUILTIN_TOOL_PLUGINS:
+                raise ValueError("内置工具仅支持官方工具或工作区记忆工具；外部工具沿用授权配置")
             if value.get("name", "default") != "default":
                 raise ValueError("Agent 插件只支持 default 绑定")
             if value.get("scope") not in (None, "agent", "run"):

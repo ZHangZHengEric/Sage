@@ -2,6 +2,7 @@ import { componentName, parameterDefaults } from './plugin-presentation.js'
 
 // Presentation only. Availability and schemas always come from the host catalog.
 const nodes = [
+  ['tool.provider', '内置工具', '工具与技能', 'tools'],
   ['tool.result-processor', '工具结果处理', '工具与技能', 'file'],
   ['context.history-window', '会话历史窗口', '上下文准备', 'history'],
   ['context.reducer', '上下文压缩', '上下文准备', 'history'],

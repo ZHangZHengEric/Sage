@@ -348,16 +348,20 @@ def select_run_capabilities(base, package_runtime, product):
         if capability in {"model.provider", "skill.provider"} and package_runtime.selections(capability):
             continue
         if capability == "tool.provider":
-            builtin = selection[0]
+            inherited = base.get(capability, selection[0])
+            builtin = inherited[0] if isinstance(inherited, tuple) else inherited
             if choices.get("memory.engine"):
                 builtin = builtin.model_copy(update={"plugin": "sage.memory.tools.semantic"})
             declared = package_runtime.selections(capability)
             if declared:
-                declared = tuple(
-                    item.model_copy(update={"plugin": builtin.plugin, "name": builtin.name})
-                    if item.plugin in {"sage.tool.official", "sage.tool.workspace-memory"} else item
-                    for item in declared
-                )
+                merged = choices[capability]
+                declared = merged if isinstance(merged, tuple) else (merged,)
+                if choices.get("memory.engine"):
+                    declared = tuple(
+                        item.model_copy(update={"plugin": builtin.plugin, "name": builtin.name})
+                        if item.plugin in {"sage.tool.official", "sage.tool.workspace-memory"} else item
+                        for item in declared
+                    )
                 external = selection[-1]
                 choices[capability] = (*declared, external) if all(item.plugin != external.plugin for item in declared) else declared
             else:

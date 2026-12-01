@@ -1,4 +1,6 @@
 export const labels = {
+  max_entries: '索引条目上限', max_files: '搜索文件数上限',
+  max_file_bytes: '单文件大小上限（字节）', max_total_bytes: '文件总大小上限（字节）',
   log_stream: '日志输出位置', log_stdout: '控制台日志', log_root: '日志目录', log_filename: '日志文件名', log_level: '日志级别', log_format: '日志格式',
   log_max_bytes: '日志文件大小上限（字节）', log_backup_count: '保留日志文件数',
   diagnostics_root: '模型诊断目录', diagnostics_storage: '本地诊断存储', diagnostic_content_mode: '诊断内容模式',

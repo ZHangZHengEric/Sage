@@ -1414,3 +1414,29 @@ test('plugin contract help shows required ports, feature conditions and declarat
   assert.match(drawer, /已声明/)
   assert.doesNotMatch(drawer, /model\.provider/)
 })
+
+test('builtin tool system default is selected, editable and excludes package providers', async t => {
+  const { api, mount } = await setup(t, 'Plugins')
+  const capability = 'tool.provider', workspace = 'sage.tool.workspace-memory', official = 'sage.tool.official'
+  t.mock.method(api, 'listPlugins', async () => ({ defaults: { [capability]: workspace }, plugins: [
+    { id: official, capabilities: [capability], configurable_capabilities: [capability], schema: {} },
+    { id: workspace, capabilities: [capability], configurable_capabilities: [capability], schema: { properties: { max_files: { type: 'integer', default: 1000 } } } },
+    { id: 'custom.tools', capabilities: [capability], configurable_capabilities: [] },
+  ] }))
+  t.mock.method(api, 'serverPlugins', async () => ({ configurable: [capability], defaults: { [capability]: { plugin: workspace, config: {} } }, saved: {}, providers: [], pending: [], revision: 'one' }))
+  const writes = []
+  t.mock.method(api, 'saveServerPlugins', async body => {
+    writes.push(body)
+    return { ...await api.serverPlugins(), saved: body.changes, pending: [capability], revision: 'two' }
+  })
+  const state = await mount()
+  state.selectNode(capability)
+  assert.equal(state.currentGroup.plugins.length, 2)
+  assert.equal(state.implementationSelected(state.currentGroup.plugins.find(plugin => plugin.id === workspace)), true)
+  state.configureParameter('max_files', 17)
+  assert.deepEqual(state.draft, { plugin: workspace, config: { max_files: 17 } })
+  state.choosePlugin(official)
+  await state.saveServer()
+  assert.equal(writes[0].changes[capability].plugin, official)
+  assert.equal(state.savedName(state.currentGroup), '内置工具')
+})
