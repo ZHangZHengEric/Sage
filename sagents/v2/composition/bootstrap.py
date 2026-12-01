@@ -48,7 +48,8 @@ async def initialize_process(catalog):
     agent_capabilities = {"tool.provider", "tool.selection-policy", "tool.result-processor", "skill.provider",
         "skill.workspace", "skill.loading", "flow.node", "context.reducer", "context.summarizer",
         "context.segment-provider", "context.history-window", "agent.continuation-policy",
-        "agent.self-configuration", "agent.output-checker", "memory.recall-query"}
+        "agent.self-configuration", "agent.output-checker", "memory.recall-query",
+        "memory.engine", "memory.source-feed"}
     for capability in runtime.capabilities:
         if capability in services or capability in agent_capabilities or capability == "interface.protocol-adapter":
             continue
@@ -60,10 +61,22 @@ async def initialize_process(catalog):
     control = HarnessRuntime(store, job_runtime=services["execution.job-runtime"],
                              execution_binding_provider=binding, derived_state_store=derived,
                              runtime_skill_authorizations=builder._state.runtime_skill_authority)
-    access = AuthorizedSessionAccess(
+    access_type, access_options = AuthorizedSessionAccess, {}
+    if runtime.selections("memory.engine"):
+        from sagents.v2.memory.plugins.semantic.session_lifecycle import (
+            SemanticSessionAccess, SemanticSessionDeletionGuard, session_store_namespace,
+        )
+        access_type = SemanticSessionAccess
+        access_options["deletion_guard"] = SemanticSessionDeletionGuard(
+            services["memory.provider"], namespace=session_store_namespace(runtime),
+        )
+    access = access_type(
         store, runtime=control, derived_state=derived if derived is not store else None,
         derived_state_cleaners=(services["session-memory.provider"],),
+        **access_options,
     )
+    if runtime.selections("memory.engine"):
+        await access.recover_deletions()
     scheduler = services["execution.scheduler"]
     capabilities = await scheduler.capabilities()
     from sagents.v2.runtime.session.fencing import validate_distributed_pair

@@ -77,6 +77,7 @@ async def run_inputs(host, context, deps):
 
 
 def server_registrations(host):
+    from app.v2.server.memory.sources import server_memory_source_registration
     dependency = (ExtensionDependency(capability="session.store"),)
 
     async def model(context, deps):
@@ -262,6 +263,7 @@ def server_registrations(host):
         config_model=ServerCubeBindingConfig,
     )
     return (
+        server_memory_source_registration(host),
         management, binding, cube_binding,
         run_registration("model.provider", model, dependencies=dependency),
         run_registration("skill.provider", skills, dependencies=dependency),
@@ -349,6 +351,9 @@ def select_run_capabilities(base, package_runtime, product):
             if declared:
                 external = selection[-1]
                 choices[capability] = (*declared, external) if all(item.plugin != external.plugin for item in declared) else declared
+                continue
+            if choices.get("memory.engine") and selection[0].plugin == "sage.tool.official":
+                choices[capability] = (selection[0].model_copy(update={"plugin":"sage.memory.tools.semantic"}), *selection[1:])
                 continue
         choices[capability] = selection
     return choices

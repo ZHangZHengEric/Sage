@@ -187,6 +187,15 @@ class DerivedStateStore(Protocol):
         ...
 
 
+class ConditionalSessionDeletion(Protocol):
+    """Optional atomic deletion used by plugins coordinating derived data."""
+
+    async def delete_session(self, session_id: str, *, context: RequestContext,
+                             expected_sessions: tuple[SessionSnapshot, ...]) -> None:
+        """Check ownership and the prepared tree's incarnations before deleting."""
+        ...
+
+
 class SessionStore(Protocol):
     """Minimum versioned storage port consumed by the v2 Kernel.
 

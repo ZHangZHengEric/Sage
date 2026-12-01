@@ -175,6 +175,28 @@ class _MemoryFileSystem:
             if candidate.startswith(prefix)
         )
 
+    async def scan_paths(self, path, *, intent, grant, max_entries, excluded_dirs):
+        from sagents.v2.runtime.execution.sandbox.contracts import FileScanEntry
+        row, normalized = self._provider._authorize(
+            self._sandbox_id, FileOperation.LIST, path, intent, grant
+        )
+        prefix = normalized.rstrip("/") + "/"
+        values = []
+        scanned = 0
+        for candidate, content in row.files.items():
+            scanned += 1
+            if scanned > max_entries:
+                raise OverflowError("workspace scan exceeds max_entries")
+            if not candidate.startswith(prefix):
+                continue
+            parts = candidate[len(prefix):].split("/")
+            if any(part.startswith(".") for part in parts) or any(part in excluded_dirs for part in parts[:-1]):
+                continue
+            if len(parts) > 65:
+                raise OverflowError("workspace scan exceeds maximum depth")
+            values.append(FileScanEntry(path=candidate, size=len(content), version=str(row.revision)))
+        return tuple(sorted(values, key=lambda entry: entry.path))
+
 
 MemoryProcessHandler = Callable[[ProcessRequest], Awaitable[tuple[int, bytes, bytes]]]
 MemoryNetworkHandler = Callable[[NetworkRequest], Awaitable[NetworkResult]]

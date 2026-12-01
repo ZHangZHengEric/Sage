@@ -5,6 +5,7 @@ from sagents.v2.contracts.principals import MemoryIdentity
 from sagents.v2.memory.contracts import MemoryScope
 
 MEMORY_IDENTITY_KEY = "sagents.memory_identity"
+MEMORY_ENGINE_KEY = "sagents.memory_engine"
 
 
 def bind_memory_identity(command, context, *, parent_command=None):

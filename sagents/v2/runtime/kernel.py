@@ -51,7 +51,7 @@ from sagents.v2.contracts.session_commit import (
     SessionCommitProposal,
 )
 from sagents.v2.runtime.session.contracts import EventDraft, SessionStore
-from sagents.v2.runtime.contracts import RuntimeRunStream, RuntimeSessionTreeEvent
+from sagents.v2.runtime.contracts import RunAdmission, RuntimeRunStream, RuntimeSessionTreeEvent
 from sagents.v2.i18n import error_recovery_payload, localize_error
 
 
@@ -73,11 +73,12 @@ class HarnessRuntime:
 
     def __init__(self, session_store: SessionStore, *, job_runtime=None,
                  execution_binding_provider=None, derived_state_store=None,
-                 runtime_skill_authorizations=()) -> None:
+                 runtime_skill_authorizations=(), run_admission: RunAdmission | None = None) -> None:
         self.session_store = session_store
         self.job_runtime = job_runtime
         self.execution_binding_provider = execution_binding_provider
         self.derived_state_store = derived_state_store
+        self.run_admission = run_admission
         self._skill_authority = (
             runtime_skill_authorizations
             if isinstance(runtime_skill_authorizations, RuntimeSkillAuthority)
@@ -99,7 +100,7 @@ class HarnessRuntime:
     async def start_run(self, command: StartRun, context: RequestContext) -> RunHandle:
         """Accept a Run request; execution is started separately by a driver."""
 
-        from sagents.v2.memory.identity import bind_memory_identity
+        from sagents.v2.memory.identity import MEMORY_ENGINE_KEY, bind_memory_identity
 
         origin = command.parent_run_id or command.background_of_run_id
         if origin:
@@ -111,6 +112,8 @@ class HarnessRuntime:
         command = bind_memory_identity(command, context, parent_command=parent_command)
         from sagents.v2.skill.runtime import inherit_runtime_skills
         command = inherit_runtime_skills(command, parent_command, self.runtime_skill_authorizations)
+        if self.run_admission is None and MEMORY_ENGINE_KEY in command.config.metadata:
+            raise PermissionError("structured memory requires an explicitly selected host engine")
         accept = getattr(self.execution_binding_provider, "accept_configuration", None)
         if accept is not None:
             command = await accept(command, context=context, parent_command=parent_command)
@@ -126,6 +129,8 @@ class HarnessRuntime:
                 message="selected binding provider does not support execution configurations",
                 safe_to_resume=False,
             ))
+        if self.run_admission is not None:
+            command = await self.run_admission(command, context, parent_command=parent_command)
         result = await self.session_store.create_run(command, context)
         return result.handle
 

@@ -75,12 +75,14 @@ class LoopChildRunExecutor:
         resolved_spec_hash: str,
         descriptor_resolver: DescriptorResolver | None = None,
         run_config_resolver: ChildRunConfigResolver | None = None,
+        on_committed=None,
     ) -> None:
         self.runtime = runtime
         self.loop_factory = loop_factory
         self.resolved_spec_hash = resolved_spec_hash
         self.descriptor_resolver = descriptor_resolver
         self.run_config_resolver = run_config_resolver
+        self.on_committed = on_committed
         self._descriptors_by_run: dict[str, AgentDescriptor] = {}
         self._tasks_by_run: dict[str, DelegationTask] = {}
         self._loops_by_run: dict[str, AgentLoopEngine] = {}
@@ -233,6 +235,8 @@ class LoopChildRunExecutor:
                 raise
             run = await self._settle_crashed_child(handle.run_id, context, str(exc))
         result = await self._result(task, handle.session_id, run)
+        if self.on_committed is not None and run.state == RunState.COMPLETED and run.concurrency_mode.value != "snapshot_isolated":
+            await self.on_committed(run, context)
         if run.state in TERMINAL_RUN_STATES:
             await self._release_run(handle.run_id)
         return result
@@ -468,6 +472,8 @@ class LoopChildRunExecutor:
                 "delegated run is not awaiting or recovering an interaction"
             )
         result = await self._result(task, run.session_id, resumed)
+        if self.on_committed is not None and resumed.state == RunState.COMPLETED and resumed.concurrency_mode.value != "snapshot_isolated":
+            await self.on_committed(resumed, context)
         if resumed.state in TERMINAL_RUN_STATES:
             await self._release_run(run_id)
         return result

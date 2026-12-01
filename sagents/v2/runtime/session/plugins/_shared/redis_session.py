@@ -535,8 +535,12 @@ class RedisSessionCoordination:
                         return
         await super().authorize_session_actor(session_id, context)
 
-    async def delete_session(self, session_id):
+    async def delete_session(self, session_id, *, context=None, expected_sessions=None):
         async with self._guard("topology"):
+            if context is not None or expected_sessions is not None:
+                # Conditional deletion needs the canonical tree/owner checks under
+                # the existing distributed and local Session operation guards.
+                return await super().delete_session(session_id, context=context, expected_sessions=expected_sessions)
             ids = sorted(await self._collect_session_tree((session_id,)))
             if await self._delete_indexed_tree(session_id, ids):
                 return

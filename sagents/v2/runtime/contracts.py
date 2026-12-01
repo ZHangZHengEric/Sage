@@ -60,6 +60,13 @@ class RuntimeSessionTreeEvent:
     event: RuntimeEvent | None = None
 
 
+class RunAdmission(Protocol):
+    """Host-owned policy applied after execution binding and before persistence."""
+
+    async def __call__(self, command: StartRun, context: RequestContext, *,
+                       parent_command: StartRun | None) -> StartRun: ...
+
+
 class RuntimePort(Protocol):
     """Lifecycle operations consumed by Agent, Flow, and transport facades."""
 

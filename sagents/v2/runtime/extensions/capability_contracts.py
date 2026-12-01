@@ -135,9 +135,13 @@ _CONTRACTS = {
         features=(
             _feature("memory.filtering", guarantee="supports_filtering"),
             _feature("memory.delete", guarantee="supports_delete"),
+            _feature("memory.managed-mutations", "scope_version authority_generation freeze_admission operation_receipt cancel_session resume_session purge_session pending_deletions mark_deletion_rollback apply_mutations stage publish_staged enqueue pending_scopes claim renew retry cancel_source profile_records",
+                     guarantee="supports_managed_mutations"),
         ),
     ),
     "memory.recall-query": _contract("generate"),
+    "memory.engine": _contract("remember revise forget recall get profile on_committed close health"),
+    "memory.source-feed": _contract("targets page read authorize"),
     "model.provider": _contract(
         "capabilities stream",
         features=(

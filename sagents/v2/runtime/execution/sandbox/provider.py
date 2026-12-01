@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Protocol, AsyncContextManager
 
 from sagents.v2.runtime.execution.sandbox.contracts import (
+    FileScanEntry,
     FileStat,
     NetworkRequest,
     NetworkResult,
@@ -61,6 +62,21 @@ class SandboxFileSystem(Protocol):
     async def list_paths(
         self, path: str, *, intent: OperationIntent, grant: SandboxGrant
     ) -> tuple[FileStat, ...]: ...
+
+
+class SandboxFileScanner(Protocol):
+    """Optional bounded metadata scan; existing filesystems need not implement it."""
+
+    async def scan_paths(
+        self, path: str, *, intent: OperationIntent, grant: SandboxGrant,
+        max_entries: int, excluded_dirs: tuple[str, ...],
+    ) -> tuple[FileScanEntry, ...]:
+        """Bounded metadata-only file scan; skip hidden entries and excluded trees.
+
+        Versions are opaque change tokens, not content hashes. No symlinks or
+        hard links are followed. Exceeding the entry budget raises OverflowError.
+        """
+        ...
 
 
 class SandboxProcessStream(Protocol):

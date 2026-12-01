@@ -76,3 +76,44 @@ def delete(root, relative):
                 "only regular files without hard links can be deleted"
             )
         os.unlink(name, dir_fd=parent)
+
+
+def scan(root, relative, *, max_entries, excluded_dirs):
+    """Enumerate regular file metadata without reading contents or following links."""
+    result, scanned = [], 0
+    flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
+
+    def walk(parent, prefix, depth):
+        nonlocal scanned
+        if depth > 64:
+            raise OverflowError("workspace scan exceeds maximum depth")
+        with os.scandir(parent) as entries:
+            for entry in entries:
+                scanned += 1
+                if scanned > max_entries:
+                    raise OverflowError("workspace scan exceeds max_entries")
+                name = entry.name
+                if name.startswith(".") or "\\" in name:
+                    continue
+                info = entry.stat(follow_symlinks=False)
+                path = prefix / name
+                if stat.S_ISDIR(info.st_mode) and name not in excluded_dirs:
+                    child = os.open(name, flags, dir_fd=parent)
+                    try:
+                        walk(child, path, depth + 1)
+                    finally:
+                        os.close(child)
+                elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                    version = f"{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}"
+                    result.append((path, info.st_size, version))
+
+    fd = os.open(root, flags)
+    try:
+        for part in relative.parts:
+            child = os.open(part, flags, dir_fd=fd)
+            os.close(fd)
+            fd = child
+        walk(fd, relative, 0)
+    finally:
+        os.close(fd)
+    return sorted(result)

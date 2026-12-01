@@ -244,6 +244,20 @@ class _LocalFileSystem:
             values.append(self.provider._stat(self.row, child))
         return tuple(values)
 
+    async def scan_paths(self, path, *, intent, grant, max_entries, excluded_dirs):
+        from sagents.v2.runtime.execution.sandbox.contracts import FileScanEntry
+        from .support import files
+        from .support.paths import LocalSandboxPaths
+
+        candidate = self.provider._authorize(self.row, FileOperation.LIST, path, intent, grant)
+        values = await asyncio.to_thread(
+            files.scan, self.row.root, candidate.relative_to(self.row.root),
+            max_entries=max_entries, excluded_dirs=excluded_dirs,
+        )
+        paths = LocalSandboxPaths(self.row.root, self.row.spec.workspace_root, sys.platform)
+        return tuple(FileScanEntry(path=paths.wire_path(self.row.root / relative), size=size, version=version)
+                     for relative, size, version in values)
+
 
 class _LocalProcessStream:
     def __init__(self, process, output_limit, input_limit):

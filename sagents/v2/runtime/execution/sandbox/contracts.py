@@ -442,6 +442,14 @@ class FileStat(StrictModel):
     content_hash: str | None = None
 
 
+class FileScanEntry(StrictModel):
+    """Metadata returned only by the optional bounded file-scan capability."""
+
+    path: str
+    size: int = Field(ge=0)
+    version: str
+
+
 class ProcessRequest(StrictModel):
     argv: tuple[str, ...]
     cwd: str = "/workspace"

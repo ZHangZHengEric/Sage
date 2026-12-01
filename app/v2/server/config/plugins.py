@@ -24,6 +24,9 @@ from sagents.v2.runtime.extensions.official import builtin_extension_registry
 # execution grants and tenant catalogs. A saved choice there would be ignored.
 SERVER_CONFIGURABLE = AGENT_CONFIGURABLE | {
     "memory.provider",
+    "memory.engine",
+    "memory.source-feed",
+    "context.segment-provider",
     "session-memory.provider",
     "context.summary-store",
     "observability.provider",

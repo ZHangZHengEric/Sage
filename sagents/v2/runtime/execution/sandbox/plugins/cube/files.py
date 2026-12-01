@@ -111,6 +111,28 @@ def content_version(fd):
         digest.update(content)
     return {"version": digest.hexdigest(), "files": len(hashes), "bytes": total[1]}
 
+def scan_entries(fd):
+    result, scanned = [], 0
+    def walk(parent, prefix, depth):
+        nonlocal scanned
+        if depth > 64: raise OverflowError("workspace scan exceeds maximum depth")
+        with os.scandir(parent) as entries:
+            for entry in entries:
+                scanned += 1
+                if scanned > request["max_entries"]: raise OverflowError("workspace scan exceeds max_entries")
+                name = entry.name
+                item = visible(parent, name, prefix + "/" + name if prefix else name)
+                if item is None: continue
+                if item["is_directory"] and name not in request["excluded_dirs"]:
+                    child = os.open(name, flags, dir_fd=parent)
+                    try: walk(child, item["path"], depth + 1)
+                    finally: os.close(child)
+                elif item["is_file"]:
+                    item["version"] = str([item["size"], item["mtime_ns"], item["ctime_ns"]])
+                    result.append(item)
+    walk(fd, "/".join(parts), 0)
+    return sorted(result, key=lambda item: item["path"])
+
 def visible(fd, name, path):
     if name.startswith(".") or "\\" in name:
         return None
@@ -207,7 +229,11 @@ def metadata_stat():
 
 try:
     operation = request["operation"]
-    if operation in ("list", "walk"):
+    if operation == "scan":
+        fd = directory(parts)
+        try: result = scan_entries(fd)
+        finally: os.close(fd)
+    elif operation in ("list", "walk"):
         fd = directory(parts)
         try: result = entries(fd, "/".join(parts), operation == "walk", request.get("exclude_entry"))
         finally: os.close(fd)

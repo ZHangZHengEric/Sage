@@ -178,6 +178,8 @@ class ApplicationAssembler:
         runtime_config = manifest.runtime if manifest is not None else resolved.runtime
         self._runtime_config = runtime_config
         self.extensions.validate_runtime(runtime_config)
+        from sagents.v2.memory.composition import validate_memory_composition
+        validate_memory_composition(runtime_config, resolved.agents)
         self._load_declared_plugins(
             plugin_declarations,
             trust_policy=runtime_config.plugin_trust_policy,
@@ -210,6 +212,11 @@ class ApplicationAssembler:
         uses_binding_tools = (
             self.state.execution_binding_provider is not None
         )
+        if not uses_binding_tools and (
+            any(choice.plugin == "sage.context.memory-profile" for choice in runtime_config.selections("context.segment-provider"))
+            or any(choice.plugin == "sage.memory.tools.semantic" for choice in runtime_config.selections("tool.provider"))
+        ):
+            raise ValueError("structured memory context/tools require an execution.binding")
         selected_agent = agent_id or resolved.entrypoint_agent
         if selected_agent is None:
             raise ValueError("SAgentBuilder requires an Agent entrypoint")
@@ -374,15 +381,43 @@ class ApplicationAssembler:
             )
             models_by_agent[member_id] = member_model
 
+        memory_engine = None
+        memory_source_feed = None
+        engine_selection = _selection(runtime_config, "memory.engine")
+        if engine_selection is not None:
+            memory_engine = await self._create_capability(
+                extension_host, process_root, scope_handles, runtime_config, plugin_declarations,
+                capability="memory.engine", default_plugin=engine_selection.plugin,
+                share_scope=False,
+            )
+            source_selection = _selection(runtime_config, "memory.source-feed")
+            if source_selection is not None:
+                memory_source_feed = await self._create_capability(
+                    extension_host, process_root, scope_handles, runtime_config, plugin_declarations,
+                    capability="memory.source-feed", default_plugin=source_selection.plugin,
+                )
+        memory_service_type = MemoryService
+        if memory_engine is not None:
+            from sagents.v2.memory.plugins.semantic.service import SemanticMemoryService
+            memory_service_type = SemanticMemoryService
         memory_services_by_agent = {
-            member_id: MemoryService(
+            member_id: memory_service_type(
                 memory_provider,
                 scope_mode=resolved.agents[member_id].memory.scope,
                 session_store=session_store,
+                **({"engine": memory_engine,
+                    "recall_enabled": resolved.agents[member_id].memory.recall,
+                    "auto_write": resolved.agents[member_id].memory.auto_write} if memory_engine is not None else {}),
             )
             for member_id in models_by_agent
         }
         memory_service = memory_services_by_agent[selected_agent]
+        child_memory_callback = None
+        if memory_engine is not None:
+            async def child_memory_callback(run, context):
+                command = await session_store.get_start_command(run.run_id)
+                service = memory_services_by_agent.get(command.agent_id, memory_service)
+                await service.ingest_committed_run(run, context, session_store)
 
         standard_skills = _selection(runtime_config, "skill.provider") is not None
 
@@ -473,12 +508,20 @@ class ApplicationAssembler:
         fenced_session_store = LeaseFencedSessionStore(session_store, scheduler)
         driver_session_store = cast(SessionStore, fenced_session_store)
         goal_state_service = GoalStateService(driver_session_store)
+        memory_configuration = ({"plugin":engine_selection.plugin, "manifest_hash":resolved.manifest_hash, "entrypoint":selected_agent,
+            "agents":{member: definition.memory.model_dump(mode="json")
+                for member,definition in resolved.agents.items()}} if engine_selection else None)
+        run_admission = None
+        if memory_engine is not None:
+            from sagents.v2.memory.plugins.semantic.admission import SemanticMemoryAdmission
+            run_admission = SemanticMemoryAdmission(memory_configuration, authority=memory_provider)
         control_runtime = HarnessRuntime(
             session_store,
             job_runtime=services["execution.job-runtime"],
             execution_binding_provider=self.state.execution_binding_provider,
             derived_state_store=derived_state,
             runtime_skill_authorizations=self.state.runtime_skill_authority,
+            run_admission=run_admission,
         )
         driver_runtime = HarnessRuntime(
             driver_session_store,
@@ -486,6 +529,7 @@ class ApplicationAssembler:
             execution_binding_provider=self.state.execution_binding_provider,
             derived_state_store=derived_state,
             runtime_skill_authorizations=self.state.runtime_skill_authority,
+            run_admission=run_admission,
         )
 
         # Selection/scope ownership belongs to the application; the Agent graph
@@ -1103,6 +1147,7 @@ class ApplicationAssembler:
                 provider_scoped_skills = active_skills is not None and isinstance(active_skills[0], RunSkillProvider)
                 mode_factory = ModeAwareAgentLoopFactory(
                     runtime=driver_runtime,
+                    on_committed=child_memory_callback,
                     model_factory=lambda descriptor, _: run_models[
                         descriptor.agent_id
                     ],
@@ -1237,26 +1282,36 @@ class ApplicationAssembler:
                 agent_resolver=resolve_agent,
             )
 
-        session_access = AuthorizedSessionAccess(
+        session_access_type = AuthorizedSessionAccess
+        session_access_options = {}
+        if memory_engine is not None:
+            from sagents.v2.memory.plugins.semantic.session_lifecycle import SemanticSessionAccess, SemanticSessionDeletionGuard, session_store_namespace
+            session_access_type = SemanticSessionAccess
+            session_access_options["deletion_guard"] = SemanticSessionDeletionGuard(memory_provider, namespace=session_store_namespace(runtime_config))
+        session_access = session_access_type(
             session_store,
             runtime=control_runtime,
             derived_state=(
                 derived_state if derived_state is not session_store else None
             ),
             derived_state_cleaners=(session_memory_service,),
+            **session_access_options,
         )
+        if memory_engine is not None:
+            await session_access.recover_deletions()
         agent = SAgent._from_composition(
             runtime=control_runtime,
             driver_factory=driver_factory,
             memory_service=(
                 memory_service
-                if memory_enabled and memory_behavior.auto_write
+                if memory_engine is not None or memory_enabled and memory_behavior.auto_write
                 else None
             ),
             memory_scope={
                 **memory_behavior.model_dump(mode="json"),
-                "recall": memory_enabled and memory_behavior.recall,
-                "auto_write": memory_enabled and memory_behavior.auto_write,
+                "recall": (memory_engine is not None or memory_enabled) and memory_behavior.recall,
+                "auto_write": (memory_engine is not None or memory_enabled) and memory_behavior.auto_write,
+                **({"engine": engine_selection.plugin, "manifest_hash": resolved.manifest_hash} if engine_selection else {}),
             },
             session_access=session_access,
         )
@@ -1267,6 +1322,8 @@ class ApplicationAssembler:
             "session.access": session_access,
             "credentials.provider": credential_provider,
             "memory.provider": memory_provider,
+            **({"memory.engine": memory_engine} if memory_engine is not None else {}),
+            **({"memory.source-feed": memory_source_feed} if memory_source_feed is not None else {}),
             "session-memory.provider": session_memory_provider,
             "model.provider": models_by_agent[selected_agent],
             "tool.provider": ToolProvider(tool_catalog, tool_executor),
@@ -1358,6 +1415,29 @@ class ApplicationAssembler:
             resource_readiness=readiness,
         )
         self._application = application
+        if memory_engine is not None and runtime_config.start_workers:
+            async def learning_model(source, system, payload, schema):
+                from sagents.v2.memory.plugins.semantic.learning_model import stream_learning_model
+                from sagents.v2.runtime.execution.environment import RunExecutionEnvironment, _bind_execution_environment
+                command = await session_store.get_start_command(source.run_id)
+                context = await session_store.get_run_context(source.run_id)
+                descriptor = await run_descriptor(command)
+                handles = []
+                environment = RunExecutionEnvironment(run_id=source.run_id, command=command, context=context)
+                with _bind_execution_environment(environment):
+                    model, handle = await self._create_model(
+                        extension_host, process_root, handles, resolved, descriptor.agent_id, plugin_declarations,
+                        tenant_id=context.actor.tenant_id, run_id=source.run_id, return_handle=True,
+                        available=tuple(scope_handles),
+                    )
+                    try:
+                        return await stream_learning_model(model, source, system, payload, schema)
+                    finally:
+                        for owned in reversed(handles):
+                            if owned.context.scope == ExtensionScope.RUN:
+                                await owned.close()
+            memory_engine.configure_learning(memory_source_feed, learning_model, algorithm_version="semantic-v1:" + resolved.manifest_hash,
+                recover_deletions=session_access.recover_deletions)
         plugins = sorted(
             {
                 (binding.capability, binding.plugin_id)
@@ -1453,6 +1533,10 @@ class ApplicationAssembler:
     async def _create_memory_provider(
         self, host, parent, handles, runtime, declarations
     ) -> MemoryProvider:
+        selection = _selection(runtime, "memory.provider")
+        config = {}
+        if selection is not None and selection.plugin == "sage.memory.managed-sqlite":
+            config["root"] = str(self.state.session_root / "memory")
         return await self._create_capability(
             host,
             parent,
@@ -1461,6 +1545,7 @@ class ApplicationAssembler:
             declarations,
             capability="memory.provider",
             default_plugin=NoopMemoryProvider.plugin_id,
+            default_config=config,
             default_scope=ExtensionScope.PROCESS,
         )
 
@@ -1686,6 +1771,7 @@ class ApplicationAssembler:
         run_id: str | None = None,
         return_handle: bool = False,
         available=(),
+        share_scope: bool = True,
     ) -> Any:
         selection = _selection(runtime, capability)
         plugin_id = selection.plugin if selection else default_plugin
@@ -1729,7 +1815,7 @@ class ApplicationAssembler:
             plugin_id,
             config,
             capability,
-            return_handle=return_handle, available=available,
+            return_handle=return_handle, available=available, share_scope=share_scope,
             scope=selected_scope,
             scope_id=f"application-{capability.replace('.', '-')}",
             tenant_id=tenant_id,
@@ -1769,6 +1855,7 @@ class ApplicationAssembler:
         return_handle: bool = False,
         offer_name: str | None = None,
         available=(),
+        share_scope: bool = True,
     ) -> Any:
         from sagents.v2.runtime.extensions.identity import config_identity
         agent_configuration = self._agent_configurations.get(agent_id) if agent_id else None
@@ -1795,7 +1882,7 @@ class ApplicationAssembler:
                 if hasattr(self, "_application"):
                     self._application._retain_scope(handle)
 
-        if scope in {ExtensionScope.PROCESS, ExtensionScope.TENANT} and self.scope_pool is not None:
+        if scope in {ExtensionScope.PROCESS, ExtensionScope.TENANT} and self.scope_pool is not None and share_scope:
             import json
             try:
                 key = (plugin_id, scope, tenant_id if scope == ExtensionScope.TENANT else None,
