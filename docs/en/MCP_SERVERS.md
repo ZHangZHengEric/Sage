@@ -79,32 +79,6 @@ MCP calls default to a finite 7200-second (2-hour) deadline. Set `call_timeout_s
 
 This bounds one remote MCP call, not generic tool execution or the lifetime of an internal Team or delegated child Run. Internal child tasks have no default two-hour deadline; explicit task and ancestor deadlines, budgets, and cancellation still apply. For long jobs submitted through an external MCP service, each request retains its MCP deadline; use the service's submission and status APIs. A local request timeout does not prove cancellation of the remote job.
 
-## Keyless Parallel search example
-
-The [runnable SAgents example](../../examples/v2/PARALLEL_SEARCH.md) uses
-Parallel Search MCP over Streamable HTTP to discover and execute web search and
-page fetch through the v2 bridge without a Parallel API key. It demonstrates
-explicit host-side calls; see the authorization steps above when wiring an Agent.
-
-## Keyless Keenable search example
-
-The [Keenable example](../../examples/v2/KEENABLE_SEARCH.md) uses Keenable's MCP
-server over Streamable HTTP the same way: the public endpoint without credentials,
-or the keyed endpoint with an `X-API-Key` header when `KEENABLE_API_KEY` is set.
-It is also an explicit host-side call demo. Its page lists what is sent to the
-hosted service and links the service's rate limits and privacy information.
-
-## Opt-in You.com MCP example
-
-The [You.com MCP example](../../examples/v2/YOUCOM_MCP.md) uses You.com's hosted
-MCP server over Streamable HTTP the same way. Without a key it connects to
-`https://api.you.com/mcp/free` (`you-search`, `you-extract`, and `you-discover`,
-100 queries per day; keyless extract accepts only a URL). With `YDC_API_KEY` it
-uses `https://api.you.com/mcp` and sends `Authorization: Bearer`. It is also an
-explicit host-side call demo. It does not change the built-in provider list,
-default search behavior, or fallback. Its page lists what is sent to the hosted
-service and links official MCP, authentication, rate-limit, and privacy docs.
-
 ### Optional session reuse for embedded hosts
 
 Hosts can explicitly inject `McpSessionPool` as the bridge's `session_factory`.
@@ -174,3 +148,29 @@ finishes; closing the loop immediately can interrupt retained cleanup. These cod
 are historical diagnostics, not a completion flag, and remain after cleanup finishes.
 Successful responses remain authoritative even if later transport cleanup fails.
 Pooling does not add a durable operation ledger or exactly-once execution.
+
+## Keyless Parallel search example
+
+The [runnable SAgents example](../../examples/v2/PARALLEL_SEARCH.md) uses
+Parallel Search MCP over Streamable HTTP to discover and execute web search and
+page fetch through the v2 bridge without a Parallel API key. It demonstrates
+explicit host-side calls; see the authorization steps above when wiring an Agent.
+
+## Keyless Keenable search example
+
+The [Keenable example](../../examples/v2/KEENABLE_SEARCH.md) uses Keenable's MCP
+server over Streamable HTTP the same way: the public endpoint without credentials,
+or the keyed endpoint with an `X-API-Key` header when `KEENABLE_API_KEY` is set.
+It is also an explicit host-side call demo. Its page lists what is sent to the
+hosted service and links the service's rate limits and privacy information.
+
+## Opt-in You.com MCP example
+
+The [You.com MCP example](../../examples/v2/YOUCOM_MCP.md) uses You.com's hosted
+MCP server over Streamable HTTP the same way. Without a key it connects to
+`https://api.you.com/mcp/free` (`you-search`, `you-extract`, and `you-discover`,
+100 queries per day; keyless extract accepts only a URL). With `YDC_API_KEY` it
+uses `https://api.you.com/mcp` and sends `Authorization: Bearer`. It is also an
+explicit host-side call demo. It does not change the built-in provider list,
+default search behavior, or fallback. Its page lists what is sent to the hosted
+service and links official MCP, authentication, rate-limit, and privacy docs.
