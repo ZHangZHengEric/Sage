@@ -112,8 +112,10 @@ async def test_standard_run_uses_model_summary_and_honors_explicit_fallback(serv
     from tests.sagents.v2.sdk_fixture import build_registered_app
     from tests.sagents.v2.test_standard_execution_configuration import package, response, run, CONTEXT
     runtime = server_v2_manifest(service.settings).runtime
-    # The standalone SDK fixture has no Server database.
+    # The standalone SDK fixture supplies its own workspace and has no Server database.
     runtime = runtime.model_copy(update={"capabilities": {**runtime.capabilities,
+        "execution.binding": CapabilitySelection(plugin="sage.execution.binding.local-workspace",
+            config={"workspace": str(tmp_path / "workspace")}),
         "observability.provider": CapabilitySelection(plugin="sage.observability.noop"),
         "tool.selection-policy": CapabilitySelection(plugin="sage.tool-selection.direct"),
         "agent.continuation-policy": CapabilitySelection(plugin="sage.agent.continuation.deterministic")}})

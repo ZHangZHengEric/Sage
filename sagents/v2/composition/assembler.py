@@ -252,10 +252,10 @@ class ApplicationAssembler:
                     raise ValueError(
                         "nested Flow agents must use explicit subflow nodes"
                     )
-        if (any(selection.plugin == OfficialToolPlugin.plugin_id
-                for selection in runtime_config.selections("tool.provider"))
-                and self.state.execution_binding_provider is None):
-            raise ValueError("sage.tool.official requires a selected execution.binding capability")
+        for selection in runtime_config.selections("tool.provider"):
+            if (selection.plugin in {OfficialToolPlugin.plugin_id, "sage.tool.workspace-memory"}
+                    and self.state.execution_binding_provider is None):
+                raise ValueError(f"{selection.plugin} requires a selected execution.binding capability")
         session_store = await self._create_session_store(
             extension_host, process_root, scope_handles, runtime_config, plugin_declarations,
         )

@@ -91,6 +91,7 @@ def test_external_accounts_have_separate_durable_memory(tmp_path):
                 if isinstance(item, ToolResultItemData) and item.tool_call_id == recall.tool_call_id
             )
             payload = next(block.value for block in result.content if isinstance(block, JsonBlock))
+            assert "workspace_results" in payload, "the actual Run must use the workspace tool bundle"
             assert [record["content"] for record in payload["long_term_results"]] == [
                 "Remember cobaltcoffee preference"
             ]

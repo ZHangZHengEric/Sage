@@ -275,6 +275,7 @@ def server_registrations(host):
 
 def run_selections(*, owner, composition=None, mcp=(), a2a=()):
     import hashlib
+    from app.v2.server.config.plugins import SERVER_DEFAULTS
     config = {"owner": owner,
               "mcp_fingerprints": {record.name: hashlib.sha256(record.model_dump_json().encode()).hexdigest() for record in mcp},
               "a2a_fingerprints": {record.name: hashlib.sha256(record.model_dump_json().encode()).hexdigest() for record in a2a}}
@@ -283,7 +284,7 @@ def run_selections(*, owner, composition=None, mcp=(), a2a=()):
     choices: dict[str, CapabilityBinding] = {name: CapabilitySelection(plugin="com.sage.server.run." + name.replace(".", "-"), scope=ExtensionScope.RUN, config=config)
                for name in ("model.provider", "skill.provider", "agent.tool-policy", "agent.self-configuration")}
     choices["agent.management"] = service_selection("agent.management")
-    choices["tool.provider"] = (CapabilitySelection(plugin="sage.tool.official"),
+    choices["tool.provider"] = (CapabilitySelection(plugin=SERVER_DEFAULTS["tool.provider"]),
         CapabilitySelection(plugin="com.sage.server.run.tool-provider", scope=ExtensionScope.RUN, config=config, grant_tools=True))
     return choices
 
@@ -347,13 +348,20 @@ def select_run_capabilities(base, package_runtime, product):
         if capability in {"model.provider", "skill.provider"} and package_runtime.selections(capability):
             continue
         if capability == "tool.provider":
+            builtin = selection[0]
+            if choices.get("memory.engine"):
+                builtin = builtin.model_copy(update={"plugin": "sage.memory.tools.semantic"})
             declared = package_runtime.selections(capability)
             if declared:
+                declared = tuple(
+                    item.model_copy(update={"plugin": builtin.plugin, "name": builtin.name})
+                    if item.plugin in {"sage.tool.official", "sage.tool.workspace-memory"} else item
+                    for item in declared
+                )
                 external = selection[-1]
                 choices[capability] = (*declared, external) if all(item.plugin != external.plugin for item in declared) else declared
-                continue
-            if choices.get("memory.engine") and selection[0].plugin == "sage.tool.official":
-                choices[capability] = (selection[0].model_copy(update={"plugin":"sage.memory.tools.semantic"}), *selection[1:])
-                continue
+            else:
+                choices[capability] = (builtin, *selection[1:])
+            continue
         choices[capability] = selection
     return choices

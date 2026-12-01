@@ -35,6 +35,7 @@ SERVER_CONFIGURABLE = AGENT_CONFIGURABLE | {
 }
 SERVER_DEFAULTS = {
     **AGENT_DEFAULTS,
+    "tool.provider": "sage.tool.workspace-memory",
     "memory.provider": "sage.memory.filesystem-bm25",
     "session-memory.provider": "sage.session-memory.sqlite-bm25",
     "context.summary-store": "sage.context.summary-store.session-derived",

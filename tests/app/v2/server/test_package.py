@@ -44,7 +44,7 @@ def test_package_has_no_yaml_credentials_or_model_routes():
     from app.v2.server.catalog.plugins import AGENT_DEFAULTS
     assert set(manifest.runtime.capabilities) == set(AGENT_DEFAULTS) | {
         "context.summary-store",
-        "observability.provider", "package.registry",
+        "observability.provider", "package.registry", "tool.provider",
     }
     assert "artifact.store" not in manifest.runtime.capabilities
 

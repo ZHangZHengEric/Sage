@@ -60,14 +60,16 @@ def test_managed_sqlite_inherits_server_memory_root_without_path(tmp_path, monke
 
 
 @pytest.mark.parametrize("enabled", [False, True])
-def test_catalog_selects_semantic_tools_only_with_explicit_engine(enabled):
+@pytest.mark.parametrize("inherited_builtin", [False, True])
+def test_catalog_selects_semantic_tools_only_with_explicit_engine(enabled, inherited_builtin):
     from app.v2.server.runtime.sdk_plugins import run_selections, select_run_capabilities
     from sagents.v2.package.manifest.runtime import CapabilitySelection, RuntimeConfig
     base = {"memory.engine": CapabilitySelection(plugin="sage.memory.engine.semantic")} if enabled else {}
     product = run_selections(owner="alice")
-    selected = select_run_capabilities(base, RuntimeConfig(), product)
+    package = RuntimeConfig(capabilities={"tool.provider": product["tool.provider"][0]} if inherited_builtin else {})
+    selected = select_run_capabilities(base, package, product)
     tools = RuntimeConfig(capabilities=selected).selections("tool.provider")
-    assert tools[0].plugin == ("sage.memory.tools.semantic" if enabled else "sage.tool.official")
+    assert tools[0].plugin == ("sage.memory.tools.semantic" if enabled else "sage.tool.workspace-memory")
     assert tools[1] == product["tool.provider"][1]
     declared = RuntimeConfig(capabilities={"tool.provider":CapabilitySelection(plugin="custom.tools")})
     custom = RuntimeConfig(capabilities=select_run_capabilities(base, declared, product)).selections("tool.provider")

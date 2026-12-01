@@ -89,7 +89,7 @@ DEBUG 模式下，HTTP/OpenAI/MCP/A2A 客户端仅保留 WARNING 及以上日志
 
 Server V2 使用本地 SQLite，沿用 `runtime/memory/memory.sqlite3` 和 `runtime/session-memory/session-memory.sqlite3`。长期记忆按原作用域隔离，模型仍生成默认检索词。会话检索在排序和取 Top-K 前应用请求的历史记录范围。两类记忆沿用原分词、FTS5 BM25 和归一化分数，记录与索引在同一事务增量更新。会话列表和原始 RuntimeEvent 继续使用现有数据库。
 
-`sage.tool.workspace-memory` 复用原长期记忆与 Session 历史查询，只追加工作区文件结果。原记忆文件、作用域和写入流程不变，无需迁移已有 SQLite 数据。插件仍需显式选择，不改变默认工具绑定。
+`sage.tool.workspace-memory` 复用原长期记忆与 Session 历史查询，只追加工作区文件结果。原记忆文件、作用域和写入流程不变，无需迁移已有 SQLite 数据。Server 内置工具默认选择本插件，新建与已有普通 Agent 的新 Run 统一使用。工具提供者由宿主管理，无需逐条修改 Agent 数据。
 
 ## Server RSI
 
