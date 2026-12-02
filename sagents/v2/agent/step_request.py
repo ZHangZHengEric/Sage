@@ -94,12 +94,16 @@ class DefaultAgentStepRequestBuilder:
         model_binding = command.config.model_bindings.get("primary", "primary")
         capabilities = await media_capabilities(self.model, model_binding)
         catalog_tools = filter_media_tools(catalog_tools, capabilities)
+        search_policy = isinstance(self.tool_selection_policy, ToolSearchPolicy)
         window = getattr(self.context_assembler, "windowed_ledger", None)
         selection = self.tool_selection_policy.select(
             ToolSelectionRequest(
                 run_id=run_id,
                 tools=catalog_tools,
-                messages=await window(command, messages, run_id=run_id) if window else messages,
+                messages=(
+                    await window(command, messages, run_id=run_id)
+                    if window and not search_policy else messages
+                ),
             )
         )
         response_language = str(
@@ -129,7 +133,7 @@ class DefaultAgentStepRequestBuilder:
             options["media_capabilities"] = capabilities
         prepared_messages = await self.context_assembler.prepare_messages(command, messages, **options)
         prepared_messages = (*prepared_messages, *suffix_messages)
-        if isinstance(self.tool_selection_policy, ToolSearchPolicy):
+        if search_policy:
             selection = self.tool_selection_policy.select_for_context(
                 ToolSelectionRequest(run_id=run_id, tools=catalog_tools, messages=prepared_messages)
             )

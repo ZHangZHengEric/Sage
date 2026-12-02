@@ -118,3 +118,30 @@ async def test_explicit_deferred_hint_still_requires_discovery_even_when_named_d
     assert names(policy.select_for_context(replace(
         request, messages=search_messages([target.name]),
     ))) == (target.name, "tool_search")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("search", [True, False])
+async def test_search_step_skips_redundant_window_scan_and_old_strategy_keeps_it(search):
+    from sagents.v2.agent.step_request import DefaultAgentStepRequestBuilder
+    from sagents.v2.tool import DirectToolSelectionPolicy
+    from sagents.v2.tool.plugins.ephemeral import InMemoryToolCatalog
+    from tests.sagents.v2.test_agent_step_request_matrix import _command, PassthroughContextAssembler
+
+    class CountingContext(PassthroughContextAssembler):
+        window_calls = 0
+
+        async def windowed_ledger(self, command, messages, **options):
+            self.window_calls += 1
+            return messages
+
+    context = CountingContext()
+    builder = DefaultAgentStepRequestBuilder(
+        context_assembler=context, tool_catalog=InMemoryToolCatalog(TOOLS),
+        tool_selection_policy=SearchToolSelectionPolicy() if search else DirectToolSelectionPolicy(),
+    )
+    await builder.prepare(
+        command=_command(None), run_id="run_1", turn_id="turn_1", step_id="step_1",
+        messages=(), pending_continuation_reason=None, language="en",
+    )
+    assert context.window_calls == (0 if search else 1)
