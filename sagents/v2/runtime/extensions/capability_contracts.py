@@ -221,7 +221,8 @@ _CONTRACTS = {
     ),
     "tool.result-processor": _contract("process"),
     "tool.selection-policy": _contract(
-        "prepare select expand_tools expanded_tools restore_expanded_tools release_run"
+        "prepare select expand_tools expanded_tools restore_expanded_tools release_run",
+        features=(_feature("tool.search", "search select_for_context"),),
     ),
     "workspace.initializer": _contract("initialize"),
 }

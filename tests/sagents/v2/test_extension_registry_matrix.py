@@ -91,6 +91,7 @@ def test_builtin_inventory_contains_only_real_factories():
         "sage.tool-selection.lexical",
         "sage.tool-selection.llm",
         "sage.tool-selection.recent",
+        "sage.tool-selection.search",
         "sage.skill.filesystem",
         "sage.skill.loading.lazy",
         "sage.skill.repository.sqlite",

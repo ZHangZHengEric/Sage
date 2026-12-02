@@ -117,7 +117,7 @@ class ToolSearchResult:
 
 
 @runtime_checkable
-class ToolSearchPolicy(Protocol):
+class ToolSearchPolicy(ToolSelectionPolicy, Protocol):
     """Optional discovery capability; old selection policies need not implement it."""
 
     async def search(self, request: ToolSearchRequest) -> ToolSearchResult: ...

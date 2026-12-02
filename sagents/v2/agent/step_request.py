@@ -28,7 +28,7 @@ from sagents.v2.model.provider import ModelProvider
 from sagents.v2.tool.contracts import ToolDefinition
 from sagents.v2.tool.localization import localize_tool_definition
 from sagents.v2.tool.provider import ToolCatalog
-from sagents.v2.tool.selection import ToolSelectionPolicy, ToolSelectionRequest
+from sagents.v2.tool.selection import ToolSearchPolicy, ToolSelectionPolicy, ToolSelectionRequest
 from sagents.v2.contracts.common import new_id
 
 
@@ -105,17 +105,7 @@ class DefaultAgentStepRequestBuilder:
         response_language = str(
             command.config.metadata.get("response_language") or language or "en"
         )
-        request_tools = tuple(
-            ModelToolDefinition(
-                name=localized.name,
-                description=localized.description,
-                input_schema=localized.input_schema,
-                strict=localized.strict,
-                output_schema=localized.output_schema,
-            )
-            for tool in selection.tools
-            for localized in (localize_tool_definition(tool, response_language),)
-        )
+        request_tools = _model_tool_definitions(selection.tools, response_language)
         hidden_index_messages = (
             (self._tool_index_message(selection.hidden_tool_index, language),)
             if selection.hidden_tool_index
@@ -139,6 +129,11 @@ class DefaultAgentStepRequestBuilder:
             options["media_capabilities"] = capabilities
         prepared_messages = await self.context_assembler.prepare_messages(command, messages, **options)
         prepared_messages = (*prepared_messages, *suffix_messages)
+        if isinstance(self.tool_selection_policy, ToolSearchPolicy):
+            selection = self.tool_selection_policy.select_for_context(
+                ToolSelectionRequest(run_id=run_id, tools=catalog_tools, messages=prepared_messages)
+            )
+            request_tools = _model_tool_definitions(selection.tools, response_language)
         request = ModelRequest(
             request_id=new_id("model_request"),
             run_id=run_id,
@@ -313,3 +308,17 @@ __all__ = [
     "tools_for_invocation_mode",
     "tools_for_model_inputs",
 ]
+
+
+def _model_tool_definitions(tools, language):
+    return tuple(
+        ModelToolDefinition(
+            name=localized.name,
+            description=localized.description,
+            input_schema=localized.input_schema,
+            strict=localized.strict,
+            output_schema=localized.output_schema,
+        )
+        for tool in tools
+        for localized in (localize_tool_definition(tool, language),)
+    )

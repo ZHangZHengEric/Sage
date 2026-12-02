@@ -20,7 +20,10 @@ TOOL_SEARCH_METADATA = "sage.tool_search"
 
 
 class ToolSearchConfig(StrictModel):
-    direct_tools: tuple[str, ...] = Field(default=())
+    direct_tools: tuple[str, ...] = Field(
+        default=(), title="Direct tools", description="Authorized tools shown before discovery.",
+        json_schema_extra={"items": {"type": "string", "not": {"const": "tool_expand_tools"}}},
+    )
 
     @field_validator("direct_tools")
     @classmethod
@@ -46,7 +49,7 @@ class SearchToolSelectionPolicy:
         self._locks.setdefault(context.run_id, asyncio.Lock())
 
     def select(self, request: ToolSelectionRequest) -> ToolSelectionResult:
-        return self._result(request, self._direct_names)
+        return self._result(request, self._eager_names(request.tools))
 
     def select_for_context(self, request: ToolSelectionRequest) -> ToolSelectionResult:
         search_calls = {
@@ -54,7 +57,7 @@ class SearchToolSelectionPolicy:
             for message in request.messages if message.role == "assistant"
             for call in message.tool_calls if call.name == TOOL_SEARCH_NAME
         }
-        visible = set(self._direct_names)
+        visible = set(self._eager_names(request.tools))
         for message in request.messages:
             if message.role != "tool" or message.tool_call_id not in search_calls:
                 continue
@@ -67,6 +70,10 @@ class SearchToolSelectionPolicy:
                 visible.update(name for name in tools if name != "tool_expand_tools")
         return self._result(request, visible)
 
+    def _eager_names(self, tools: tuple[ToolDefinition, ...]) -> set[str]:
+        return {tool.name for tool in tools if tool.name in self._direct_names
+                and not getattr(tool, "defer_loading", False)}
+
     def _result(self, request, names) -> ToolSelectionResult:
         selected = tuple(sorted((tool for tool in request.tools if tool.name in names),
                                 key=lambda tool: tool.name))
@@ -76,13 +83,16 @@ class SearchToolSelectionPolicy:
         )
 
     async def search(self, request: ToolSearchRequest) -> ToolSearchResult:
+        if not isinstance(request.query, str):
+            raise ValueError("query must be a string")
         query = request.query.strip()
         if not query or len(query) > 1024:
             raise ValueError("query must contain 1 to 1024 characters")
-        if isinstance(request.limit, bool) or not 1 <= request.limit <= 16:
+        if not isinstance(request.limit, int) or isinstance(request.limit, bool) or not 1 <= request.limit <= 16:
             raise ValueError("limit must be between 1 and 16")
+        eager = self._eager_names(request.tools)
         candidates = tuple(sorted((tool for tool in request.tools
-                                  if tool.name not in self._direct_names and tool.name != "tool_expand_tools"),
+                                  if tool.name not in eager and tool.name not in {TOOL_SEARCH_NAME, "tool_expand_tools"}),
                                  key=lambda tool: tool.name))
         lock = self._locks.setdefault(request.run_id, asyncio.Lock())
         async with lock:

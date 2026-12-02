@@ -164,6 +164,21 @@ def register_tool_plugins(registry: ExtensionRegistry) -> None:
         },
     )
 
+    from sagents.v2.tool.plugins.selection_search import SearchToolSelectionPolicy, ToolSearchConfig
+
+    registry.register(ExtensionRegistration(
+        descriptor=ExtensionDescriptor(
+            **implementation_identity(SearchToolSelectionPolicy), version="2.0.0",
+            provides=(CapabilityOffer(capability="tool.selection-policy", api_version="2",
+                                      features=("tool.search",)),),
+            supported_scopes=frozenset({ExtensionScope.AGENT, ExtensionScope.RUN}),
+            config_schema=ToolSearchConfig.model_json_schema(),
+            capabilities={"uses_model": False, "supports_search": True, "supports_expansion": False},
+            built_in=True,
+        ),
+        factory=lambda context, dependencies: SearchToolSelectionPolicy(context.config),
+    ))
+
     bounded_config_schema = {
         "type": "object",
         "properties": {

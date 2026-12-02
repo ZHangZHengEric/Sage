@@ -67,6 +67,7 @@ from sagents.v2.tool.selection import (
 )
 
 _LAZY_EXPORTS = {
+    "ToolDiscoveryProvider": ("sagents.v2.tool.plugins.discovery", "ToolDiscoveryProvider"),
     "SearchToolSelectionPolicy": ("sagents.v2.tool.plugins.selection_search", "SearchToolSelectionPolicy"),
     "builtin_tool_definitions": ("sagents.v2.tool.metadata", "builtin_tool_definitions"),
     "DirectToolSelectionPolicy": (
@@ -146,6 +147,7 @@ __all__ = [
     "ToolSelectionRequest",
     "ToolSelectionResult",
     "SearchToolSelectionPolicy",
+    "ToolDiscoveryProvider",
     "ToolSearchPolicy",
     "ToolSearchRequest",
     "ToolSearchResult",

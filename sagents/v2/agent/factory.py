@@ -221,6 +221,29 @@ class AgentCompositionFactory:
     ) -> AgentLoopEngine:
         """Build the pure Loop, adding the host observability adapter when selected."""
 
+        from sagents.v2.tool.selection import ToolSearchPolicy
+
+        if isinstance(tool_selection_policy, ToolSearchPolicy):
+            from sagents.v2.agent.step_request import tools_for_invocation_mode, tools_for_model_inputs
+            from sagents.v2.tool.composite import CompositeToolCatalog, CompositeToolExecutor
+            from sagents.v2.tool.plugins.discovery import ToolDiscoveryProvider
+
+            # create_loop already applied InvocationGrantToolCatalog. Custom
+            # create_engine callers supply their own authorized catalog view.
+            source_catalog = tool_catalog
+
+            async def discovery_catalog(run_id):
+                command = await self.runtime.session_store.get_start_command(run_id)
+                tools = await source_catalog.list_tools(run_id=run_id)
+                tools = tools_for_invocation_mode(tools, command.invocation_mode)
+                return await tools_for_model_inputs(
+                    tools, model, command.config.model_bindings.get("primary", "primary")
+                )
+
+            discovery = ToolDiscoveryProvider(tool_selection_policy, discovery_catalog)
+            tool_catalog = CompositeToolCatalog((source_catalog, discovery.catalog))
+            tool_executor = CompositeToolExecutor((discovery, tool_executor))
+
         engine_type = (
             ObservedRunDriver
             if trace_sink is not None or log_sink is not None or performance is not None

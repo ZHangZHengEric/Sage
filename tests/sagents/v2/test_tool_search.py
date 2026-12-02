@@ -99,3 +99,22 @@ async def test_search_rejects_invalid_input(query, limit):
 def test_search_cannot_enable_expansion_as_a_direct_tool():
     with pytest.raises(ValueError):
         SearchToolSelectionPolicy({"direct_tools": ["tool_expand_tools"]})
+
+
+@pytest.mark.asyncio
+async def test_explicit_deferred_hint_still_requires_discovery_even_when_named_direct():
+    class DeferredDefinition(ToolDefinition):
+        @property
+        def defer_loading(self):
+            return True
+
+    target = DeferredDefinition(name="schedule_create", description="scheduled automation", input_schema={})
+    policy = SearchToolSelectionPolicy({"direct_tools": [target.name]})
+    request = ToolSelectionRequest(run_id="run_1", tools=(TOOLS[0], target))
+    assert names(policy.select(request)) == ("tool_search",)
+    assert (await policy.search(ToolSearchRequest(
+        run_id="run_1", tools=request.tools, query="scheduled automation",
+    ))).tools == (target,)
+    assert names(policy.select_for_context(replace(
+        request, messages=search_messages([target.name]),
+    ))) == (target.name, "tool_search")
