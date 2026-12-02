@@ -1,0 +1,35 @@
+{
+  "scenario": "synthetic local catalog; warm timings include signature validation",
+  "rows": [
+    {
+      "tools": 100,
+      "cold_ms": 5.582,
+      "warm_p50_ms": 0.473,
+      "warm_p95_ms": 0.556,
+      "index_peak_mib": 0.346,
+      "all_tool_definitions_bytes": 177807,
+      "initial_definitions_bytes": 486,
+      "initial_deferred_definitions": 0
+    },
+    {
+      "tools": 1000,
+      "cold_ms": 26.074,
+      "warm_p50_ms": 4.56,
+      "warm_p95_ms": 4.791,
+      "index_peak_mib": 3.409,
+      "all_tool_definitions_bytes": 1778007,
+      "initial_definitions_bytes": 486,
+      "initial_deferred_definitions": 0
+    },
+    {
+      "tools": 5000,
+      "cold_ms": 133.332,
+      "warm_p50_ms": 26.123,
+      "warm_p95_ms": 28.553,
+      "index_peak_mib": 17.021,
+      "all_tool_definitions_bytes": 8890007,
+      "initial_definitions_bytes": 486,
+      "initial_deferred_definitions": 0
+    }
+  ]
+}

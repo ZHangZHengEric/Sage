@@ -27,7 +27,7 @@ const names = {
   'sage.context.token-estimator.json-heuristic': 'JSON 启发式估算', 'sage.context.token-estimator.unicode-heuristic': 'Unicode 启发式估算', 'sage.context.token-estimator.tiktoken': 'Tiktoken 估算',
   'sage.memory.filesystem-bm25': '本地 BM25 记忆', 'sage.memory.noop': '关闭长期记忆',
   'sage.memory.recall-query.direct': '直接使用用户输入', 'sage.memory.recall-query.llm': 'LLM 生成检索词',
-  'sage.tool-selection.direct': '直接展示全部工具', 'sage.tool-selection.lexical': 'BM25 相关性选择', 'sage.tool-selection.llm': '大模型工具选择', 'sage.tool-selection.recent': '最近使用优先',
+  'sage.tool-selection.direct': '直接展示全部工具', 'sage.tool-selection.lexical': 'BM25 相关性选择', 'sage.tool-selection.search': '按需搜索工具', 'sage.tool-selection.llm': '大模型工具选择', 'sage.tool-selection.recent': '最近使用优先',
   'sage.session-memory.sqlite-bm25': 'SQLite BM25 会话记忆', 'sage.session-memory.noop': '关闭会话记忆',
   'com.sage.server.observability-sql': 'Server SQL 观测',
   'sage.observability.local': '本地观测', 'sage.observability.noop': '关闭观测',

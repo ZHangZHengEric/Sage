@@ -3088,7 +3088,10 @@ Map<String, Map<String, Object?>> _editablePluginProperties(
                 'integer',
                 'number',
                 'boolean',
-              }.contains((entry.value as Map)['type'])))
+              }.contains((entry.value as Map)['type']) ||
+              ((entry.value as Map)['type'] == 'array' &&
+                  (entry.value as Map)['items'] is Map &&
+                  ((entry.value as Map)['items'] as Map)['type'] == 'string')))
         entry.key.toString(): (entry.value as Map).cast<String, Object?>(),
   };
 }
@@ -3174,7 +3177,7 @@ class _PluginConfigEditorState extends State<_PluginConfigEditor> {
         _booleans[entry.key] = value == true;
       } else {
         _controllers[entry.key] = TextEditingController(
-          text: value?.toString() ?? '',
+          text: value is List ? jsonEncode(value) : value?.toString() ?? '',
         );
       }
     }
@@ -3216,6 +3219,16 @@ class _PluginConfigEditorState extends State<_PluginConfigEditor> {
         value = int.tryParse(raw);
       } else if (schema['type'] == 'number') {
         value = double.tryParse(raw);
+      } else if (schema['type'] == 'array') {
+        try {
+          final decoded = jsonDecode(raw);
+          if (decoded is! List || decoded.any((item) => item is! String)) {
+            return null;
+          }
+          value = decoded;
+        } on FormatException {
+          return null;
+        }
       } else {
         value = raw;
       }
@@ -3254,7 +3267,7 @@ class _PluginConfigEditorState extends State<_PluginConfigEditor> {
         if (entry.value['type'] == 'boolean') {
           _booleans[entry.key] = value == true;
         } else {
-          _controllers[entry.key]?.text = value?.toString() ?? '';
+          _controllers[entry.key]?.text = value is List ? jsonEncode(value) : value?.toString() ?? '';
         }
       }
     });
@@ -3298,7 +3311,11 @@ class _PluginConfigEditorState extends State<_PluginConfigEditor> {
             ),
             const SizedBox(height: 4),
             Text(
-              context.l10n.text('component.toolSelection.settingsHelp'),
+              _plugin?.id == 'sage.tool-selection.search'
+                  ? (context.l10n.languageCode == 'zh'
+                      ? '直接工具使用 JSON 字符串数组；修改从下一次 Run 生效。'
+                      : 'Direct tools use a JSON string array; changes apply on the next Run.')
+                  : context.l10n.text('component.toolSelection.settingsHelp'),
               style: Theme.of(
                 context,
               ).textTheme.bodySmall?.copyWith(color: colors.onSurfaceVariant),
@@ -3330,7 +3347,11 @@ class _PluginConfigEditorState extends State<_PluginConfigEditor> {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              entry.key == 'max_visible_tools'
+                              entry.key == 'direct_tools'
+                                  ? (context.l10n.languageCode == 'zh'
+                                      ? '直接展示工具（JSON）'
+                                      : 'Direct tools (JSON)')
+                                  : entry.key == 'max_visible_tools'
                                   ? context.l10n.text(
                                       'component.toolSelection.max_visible_tools',
                                     )
@@ -3601,6 +3622,8 @@ String _runtimePluginName(
     l10n.languageCode == 'zh' ? '直接使用用户输入' : 'Direct user input',
   'sage.memory.recall-query.llm' =>
     l10n.languageCode == 'zh' ? 'LLM 生成检索词' : 'LLM-generated keywords',
+  'sage.tool-selection.search' =>
+    l10n.languageCode == 'zh' ? '按需搜索工具' : 'On-demand tool search',
   'sage.tool-selection.direct' => l10n.text(
     'component.plugin.toolSelectionDirect.name',
   ),
@@ -3698,6 +3721,10 @@ String _runtimePluginValue(
     l10n.languageCode == 'zh'
         ? '不召回或写入长期记忆；切换后需重启应用'
         : 'Does not recall or write long-term memory; switching requires an app restart',
+  'sage.tool-selection.search' =>
+    l10n.languageCode == 'zh'
+        ? '由主模型按需搜索并加载工具，无需额外筛选模型'
+        : 'The primary model discovers tools when needed, without an auxiliary selector',
   'sage.tool-selection.direct' => l10n.text(
     'component.plugin.toolSelectionDirect.value',
   ),
