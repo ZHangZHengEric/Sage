@@ -437,6 +437,23 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
             row.run_id for row in self._runs.values() if row.session_id == session_id
         }
 
+    def _prune_session_checkpoints_locked(self, session_id: str) -> None:
+        """Keep recovery points referenced by Runs and Suspension records."""
+        run_ids = self._session_run_ids_locked(session_id)
+        referenced = {self._runs[run_id].checkpoint_id for run_id in run_ids}
+        referenced.update(
+            suspension.checkpoint_id
+            for suspension in self._suspensions.values()
+            if suspension.run_id in run_ids
+        )
+        obsolete = [
+            checkpoint_id
+            for checkpoint_id, checkpoint in self._checkpoints.items()
+            if checkpoint.run_id in run_ids and checkpoint_id not in referenced
+        ]
+        for checkpoint_id in obsolete:
+            del self._checkpoints[checkpoint_id]
+
     def _capture_session_undo_locked(self, session_id: str) -> _SessionUndo:
         session = self._sessions.get(session_id)
         if session is None:
@@ -2024,6 +2041,9 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
             if checkpoint is not None:
                 self._checkpoints[checkpoint.checkpoint_id] = checkpoint
                 row.checkpoint_id = checkpoint.checkpoint_id
+                # Checkpoints are recovery state; canonical events retain history.
+                # Prune in this CAS so rollback and delta replay include deletions.
+                self._prune_session_checkpoints_locked(row.session_id)
             if interaction is not None:
                 self._interactions[interaction.interaction_id] = interaction
             if rejected_steers:

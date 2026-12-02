@@ -35,6 +35,10 @@ If in-memory history is shorter than the persisted prefix, the coordinator expor
 
 This reduces repeated event serialization, not the cost of Session metadata, command results, or fork-base events. It does not introduce distributed writers.
 
+## Recovery checkpoint retention
+
+SessionStore retains each Run's latest checkpoint and every checkpoint referenced by a Suspension record. Saving a new checkpoint removes superseded, unreferenced points in the same CAS and storage transaction, avoiding repeated copies of history and tool results. Existing Sessions converge on their next checkpoint commit. Canonical events and idempotency receipts remain intact; failed writes restore the previous checkpoints and revisions. The rule applies to in-memory, filesystem, SQL and Redis stores using the existing snapshot and delta-delete formats.
+
 ## Redis execution state and MySQL archival
 
 Set `SAGE_SERVER_REDIS_URL=redis://localhost:6379/1` alongside the existing

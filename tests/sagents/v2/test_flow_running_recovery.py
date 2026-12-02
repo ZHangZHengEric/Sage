@@ -234,6 +234,16 @@ async def test_native_flow_defers_child_outage_and_releases_the_only_worker(
 
     monkeypatch.setattr(AgentLoopEngine, "_PROVIDER_RETRY_BASE_SECONDS", 0.5)
     store = EphemeralSessionStore()
+    saved_checkpoints = []
+    commit_run = store.commit_run
+
+    async def record_checkpoint(**arguments):
+        result = await commit_run(**arguments)
+        if arguments.get("checkpoint") is not None:
+            saved_checkpoints.append(arguments["checkpoint"])
+        return result
+
+    monkeypatch.setattr(store, "commit_run", record_checkpoint)
     runtime, root = await start(store)
     other = await runtime.start_run(
         StartRun(
@@ -299,12 +309,9 @@ async def test_native_flow_defers_child_outage_and_releases_the_only_worker(
         assert len(model.requests) == 2
         events = await store.read_events(root.run_id)
         assert not any(event.type == "interaction.requested" for event in events)
-        checkpoints = [
-            event for event in events if event.type == "checkpoint.committed"
-        ]
         snapshots = [
-            await store.get_checkpoint(event.data.checkpoint_id)
-            for event in checkpoints
+            checkpoint for checkpoint in saved_checkpoints
+            if checkpoint.run_id == root.run_id
         ]
         assert any(
             checkpoint.state.get("automatic_resume_at") for checkpoint in snapshots

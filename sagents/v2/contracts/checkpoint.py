@@ -33,6 +33,9 @@ class Checkpoint(StrictModel):
 
     Payloads are driver-specific. `checkpoint_codec_version` tells a resumer
     whether `state` belongs to Agent Loop, Flow, or another Run driver.
+    A new checkpoint replaces unreferenced recovery points in its Session.
+    Each Run's latest point and points referenced by Suspension records remain
+    available. Canonical events retain the execution history.
     """
 
     checkpoint_id: Identifier

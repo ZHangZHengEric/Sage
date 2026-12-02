@@ -997,6 +997,20 @@ async def test_read_interrupted_run_combines_archived_head_and_redis_deltas(run_
         assert recovered.command == await writer.get_start_command(rid)
         assert recovered.checkpoint == checkpoint
         reader._fetch_session.assert_not_awaited()
+        replacement = checkpoint.model_copy(update={"checkpoint_id": "replacement-from-redis-delta"})
+        current = await writer.commit_run(
+            run_id=rid, expected_revision=current.run.revision,
+            expected_states={RunState.RUNNING}, new_state=RunState.RUNNING,
+            drafts=(), context=CONTEXT, idempotency_key="replacement-checkpoint",
+            checkpoint=replacement,
+        )
+        recovered = await reader.read_interrupted_run_recovery_state(rid)
+        assert recovered is not None
+        assert recovered.run == current.run
+        assert recovered.checkpoint == replacement
+        reader._fetch_session.assert_not_awaited()
+        with pytest.raises(SageV2Error):
+            await writer.get_checkpoint(checkpoint.checkpoint_id)
         await redis.hdel(writer._session_key(sid), f"d:{current.session.revision}")
         assert await reader.read_interrupted_run_recovery_state(rid) is None
     finally:
