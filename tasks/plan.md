@@ -31,6 +31,7 @@ SDK 的直接名单默认空；应用层负责上述创建默认值。SDK 不包
 | Agent 平台适配 | 保留 request_segments、defer_loading；显式直接选择覆盖默认延迟提示 |
 | Catalog Package | 名单的持久化来源；不新增数据库表或字段 |
 | 配置保存 | 统一范围校验、数量校验、默认初始化和范围撤销 |
+| HTTP 契约 | 请求与响应保留 direct_tools；省略时沿用默认或已有选择，显式空数组清空；工具目录保留 defer_loading |
 
 一次 tool_search 后，下一模型请求携带完整 schema，无需 tool_expand_tools 或辅助筛选模型。命中工具随最终模型上下文中的本 Run 成功引用生效；窗口/摘要移出后停止注入，不永久累计。结果提交、checkpoint、审批与恢复沿用现有机制。原 llm/direct/recent/lexical 不采用新投影规则。
 
