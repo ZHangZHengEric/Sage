@@ -1,3 +1,14 @@
+---
+layout: default
+title: 按需工具搜索
+parent: 架构
+nav_order: 23
+lang: zh
+ref: v2-detail-sagents-v2-tool-search
+---
+
+{% include lang_switcher.html %}
+
 # 按需工具搜索
 
 `sage.tool-selection.search` 是可选工具选择策略。主模型需要更多能力时调用 `tool_search`，本地 BM25 检索命中后，下一次模型请求直接提供完整工具参数，无需 `tool_expand_tools` 或辅助筛选模型。
