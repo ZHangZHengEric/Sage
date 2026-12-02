@@ -6,7 +6,7 @@ Implementations live one-per-file under ``tool/plugins/selection_*.py``.
 from __future__ import annotations
 
 from dataclasses import dataclass
-from typing import Any, Protocol
+from typing import Any, Protocol, runtime_checkable
 
 from pydantic import Field, model_validator
 
@@ -100,3 +100,25 @@ class ToolSelectionPolicy(Protocol):
     def expanded_tools(self, run_id: str) -> tuple[str, ...]: ...
     def restore_expanded_tools(self, run_id: str, names: tuple[str, ...]) -> None: ...
     def release_run(self, run_id: str) -> None: ...
+
+
+@dataclass(frozen=True)
+class ToolSearchRequest:
+    run_id: str
+    tools: tuple[ToolDefinition, ...]
+    query: str
+    limit: int = 8
+
+
+@dataclass(frozen=True)
+class ToolSearchResult:
+    tools: tuple[ToolDefinition, ...]
+    truncated: bool = False
+
+
+@runtime_checkable
+class ToolSearchPolicy(Protocol):
+    """Optional discovery capability; old selection policies need not implement it."""
+
+    async def search(self, request: ToolSearchRequest) -> ToolSearchResult: ...
+    def select_for_context(self, request: ToolSelectionRequest) -> ToolSelectionResult: ...
