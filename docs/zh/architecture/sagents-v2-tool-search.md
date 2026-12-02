@@ -1,54 +1,52 @@
----
-layout: default
-title: 按需工具搜索
-parent: 架构
-nav_order: 23
-lang: zh
-ref: v2-detail-sagents-v2-tool-search
----
-
-{% include lang_switcher.html %}
-
 # 按需工具搜索
 
-`sage.tool-selection.search` 是可选工具选择策略。主模型需要更多能力时调用 `tool_search`，本地 BM25 检索命中后，下一次模型请求直接提供完整工具参数，无需 `tool_expand_tools` 或辅助筛选模型。
+`sage.tool-selection.search` 是可选工具选择策略。主模型调用 `tool_search` 后，下一请求直接获得命中工具的完整参数，无需辅助筛选模型或 `tool_expand_tools`。默认仍为 `llm`。
 
-## 配置
+## 数量与范围
+
+| 字段 | 所属 | 契约 |
+| --- | --- | --- |
+| `max_direct_tools` | 搜索策略 config | 直接展示数量上限，默认 24，范围 0–10000 |
+| `tools` | AgentDefinition | 完整授权工具范围，包括 MCP 等工具 |
+| `direct_tools` | AgentDefinition | 首次及后续直接展示名单，必须是 tools 的子集，SDK 默认空 |
+| `tool_search` | SDK 运行时 | 自动装配，不占直接展示配置名额 |
+
+数量为 0 时，直接展示名单应为空。直接名单只影响模型可见性，不扩大授权；调用模式与模型能力过滤仍生效。显式选择直接展示可覆盖 Provider 的默认延迟加载提示。展开工具不属于新策略的直接或检索入口。
 
 ```python
+from sagents.v2.package.manifest.agents import AgentDefinition
 from sagents.v2.package.manifest.runtime import CapabilitySelection
 
 selection = CapabilitySelection(
     plugin="sage.tool-selection.search",
-    config={"direct_tools": ["turn_status", "load_skill"]},
+    config={"max_direct_tools": 24},
 )
-# 将 selection 绑定到 runtime.capabilities["tool.selection-policy"]。
+agent = AgentDefinition(
+    name="Assistant",
+    instructions={"inline": "Use the available tools."},
+    tools=("file_read", "file_write"),
+    direct_tools=("file_read",),
+)
+# selection 绑定 runtime.capabilities["tool.selection-policy"]。
 ```
 
-| 配置 | 行为 |
-| --- | --- |
-| `direct_tools` | 首次直接展示的已授权工具名，默认空列表；不扩大授权 |
-| `tool_search` | SDK 自动装配并展示，无需加入业务工具名单 |
+系统与 Agent 的策略页面只配置数量。具体直接工具在 Agent 的工具范围下选择，MCP 与普通工具使用同一选择范围。应用层可初始化默认名单；平台新建 Agent 将默认工具中的非定时任务工具直接展示，新增 MCP 工具也默认直接展示，用户可取消。
 
-仅声明实际已注册、已授权的直接工具。显式 `defer_loading` 提示优先于直接展示配置，相关工具仍通过搜索加载。
-
-## 搜索与可见性
+## 搜索与上下文
 
 | 参数 | 约束 |
 | --- | --- |
-| `query` | 非空查询，最多 1,024 字符 |
+| `query` | 非空，最多 1024 字符 |
 | `limit` | 默认 8，范围 1–16 |
 
-结果正文返回名称和简短说明，完整 schema 在下一次请求的 `tools` 中传递。工具引用保存在正常成功结果的 metadata 中，并与真实调用和 Run 关联。
+结果正文返回工具名和简短说明，完整 schema 在下一请求的 tools 中传递。引用通过正常成功工具结果 metadata 持久化，并与实际调用及 Run 配对。
 
-工具定义仅随最终模型上下文中的成功搜索结果生效；窗口裁剪或摘要替换后停止注入，需要时重新搜索。不存在 Run 内永久加载集合，也不修改展开 checkpoint。权限、调用模式和模型输入能力仍使用当前受限目录检查。
-
-索引在第一次搜索时构建，目录变化使缓存失效，Run 结束释放。宿主仍保留 Provider 原工具目录；省下的是无关定义进入模型的开销，而非取消所有 schema 驻留。
+命中工具根据最终模型上下文中的本 Run 搜索结果重新投影；窗口或摘要移出后停止注入，不按 Run 永久累计。权限与定义始终按当前目录核对，恢复沿用原结果 Item 和 checkpoint。
 
 ## SDK 接入
 
-标准 SDK `AgentCompositionFactory.create_loop` / `create_engine` 在显式选择新策略时自动组合发现 Provider。`create_loop` 使用现有 Run 授权目录；直接调用 `create_engine` 的宿主负责传入已授权目录。
+标准 `AgentCompositionFactory.create_loop` 使用 Agent 的直接名单及原授权目录。底层 `create_engine`、`AgentLoopEngine` 可通过 `direct_tools` 传入直接名单；宿主负责提供已授权目录。
 
-直接构造 `AgentLoopEngine` 的宿主可使用 `ToolDiscoveryProvider(policy, catalog_reader)`，通过现有 `CompositeToolCatalog` 和 `CompositeToolExecutor` 组合。`catalog_reader(run_id)` 必须返回已授权且满足当前调用模式、模型能力的工具目录。自定义请求构造器需要在上下文组装完成后调用 `select_for_context`。
+直接构造 Loop 的宿主可组合 `ToolDiscoveryProvider(policy, catalog_reader)`、`CompositeToolCatalog` 和 `CompositeToolExecutor`。自定义请求构造器需在上下文组装后调用 `select_for_context`，并将直接名单放入 `ToolSelectionRequest.direct_tools`。
 
-原 `llm`、`direct`、`recent`、`lexical` 默认选择及 `tool_expand_tools` 的参数、执行和恢复行为保持原样。新策略不提供旧展开入口，默认配置不切换。
+索引每 Run 延迟构建、目录变化失效、结束释放。宿主仍持有完整工具目录；减少的是无关定义进入模型的开销。原 llm/direct/recent/lexical 的选择与展开行为保持。

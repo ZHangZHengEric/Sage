@@ -1,42 +1,30 @@
----
-layout: default
-title: On-demand tool discovery
-parent: Architecture
-nav_order: 23
-lang: en
-ref: v2-detail-sagents-v2-tool-search
----
-
-{% include lang_switcher.html %}
-
 # On-demand tool discovery
 
-Select `sage.tool-selection.search` through `tool.selection-policy` to enable the ordinary function tool `tool_search`. The primary model requests discovery when needed; local BM25 returns matches and the next model request supplies their complete schemas. No auxiliary selection model or `tool_expand_tools` call is required.
+`sage.tool-selection.search` is optional. The primary model calls `tool_search`; the next request carries complete schemas for matching tools, without an auxiliary selector or `tool_expand_tools`. The default remains `llm`.
 
-## Configuration
+| Field | Owner | Meaning |
+| --- | --- | --- |
+| `max_direct_tools` | Selection config | Direct tool limit; default 24, range 0–10000 |
+| `tools` | AgentDefinition | Complete authorized search scope |
+| `direct_tools` | AgentDefinition | Explicit direct subset of tools; SDK default empty |
+| `tool_search` | Runtime | Automatically composed; excluded from the direct quota |
+
+A zero limit requires an empty direct list. An explicit direct choice overrides a provider's default deferred-loading hint, while authorization, invocation mode and model input filters still apply.
 
 ```python
-from sagents.v2.package.manifest.runtime import CapabilitySelection
-
 selection = CapabilitySelection(
-    plugin="sage.tool-selection.search",
-    config={"direct_tools": ["turn_status", "load_skill"]},
+    plugin="sage.tool-selection.search", config={"max_direct_tools": 24},
 )
-# Bind selection to runtime.capabilities["tool.selection-policy"].
+agent = AgentDefinition(
+    name="Assistant", instructions={"inline": "Use the available tools."},
+    tools=("file_read", "file_write"), direct_tools=("file_read",),
+)
 ```
 
-`direct_tools` lists authorized tools to show upfront and defaults to an empty list. The discovery entry is composed by the SDK. Explicit deferred-loading hints still require discovery. Configuration never grants access to business tools.
+Configure the limit on strategy pages and select direct tools within the Agent's tool scope. MCP tools share that scope with ordinary tools.
 
-## Search and visibility
+Search accepts a nonempty query up to 1024 characters and a limit from 1–16, default 8. Results contain names and short descriptions; full schemas are supplied through the next request's tools. Visibility follows paired successful search results in the actual model context and disappears when those results leave the window or are summarized. It is not a permanent Run-wide activation set.
 
-`tool_search(query, limit=8)` accepts a non-empty query of at most 1,024 characters and a limit between 1 and 16. Result content contains names and short descriptions; schemas are supplied through the next request's `tools` field.
+`create_loop` uses the compiled Agent's direct list and authorized catalog. Lower-level `create_engine` and `AgentLoopEngine` accept `direct_tools`; custom builders pass that list through `ToolSelectionRequest` and call `select_for_context` after preparing messages. Direct hosts may compose `ToolDiscoveryProvider` with the existing composite catalog/executor and must enforce catalog authorization.
 
-Visibility derives from successful, paired search results in the final model context for the current Run. Once history windowing or summarization removes those results, their schemas are no longer injected. Committed result metadata provides recovery; there is no permanent loaded-tool set or new checkpoint field.
-
-The index is built lazily, invalidated by catalog changes and released at Run completion. The original Provider catalog remains in host memory. Current authorization, invocation mode and model-input filters apply to discovery and subsequent requests.
-
-## SDK integration
-
-`AgentCompositionFactory.create_loop` and `create_engine` compose discovery only for the selected search policy. Direct `create_engine` callers must provide an authorized catalog. Hosts that construct `AgentLoopEngine` themselves can compose `ToolDiscoveryProvider(policy, catalog_reader)` with the existing composite catalog and executor; custom request builders call `select_for_context` after context assembly.
-
-Existing selection policies, default configuration and expansion behavior remain unchanged. The search policy does not expose the legacy expansion entry.
+Recovery uses canonical result Items and existing checkpoints. The local index is lazy, invalidated by catalog changes and released with the Run. Existing llm/direct/recent/lexical selection and expansion behavior is unchanged.

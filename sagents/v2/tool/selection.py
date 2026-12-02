@@ -66,6 +66,7 @@ class ToolSelectionRequest:
     run_id: str
     tools: tuple[ToolDefinition, ...]
     messages: tuple[ModelMessage, ...] = ()
+    direct_tools: tuple[str, ...] = ()
 
 
 @dataclass(frozen=True)

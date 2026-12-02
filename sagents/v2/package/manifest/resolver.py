@@ -41,6 +41,7 @@ class ResolvedAgent(StrictModel):
     entrypoint: AgentEntrypoint
     max_steps: int | None = None
     tools: tuple[str, ...] = ()
+    direct_tools: tuple[str, ...] = ()
     tool_approval: ToolApprovalConfig | None = None
     skills: tuple[str, ...] = ()
     preload_skills: tuple[str, ...] = ()
@@ -53,6 +54,8 @@ class ResolvedAgent(StrictModel):
     @model_serializer(mode="wrap")
     def serialize_agent(self, handler):
         data = handler(self)
+        if not self.direct_tools:
+            data.pop("direct_tools", None)
         if not self.background_delegation:
             data.pop("background_delegation", None)
         # Keep description-less archived graphs stable for Run recovery.
@@ -63,6 +66,15 @@ class ResolvedAgent(StrictModel):
         if self.default_visible_skills_limit == DEFAULT_VISIBLE_SKILLS_LIMIT:
             data.pop("default_visible_skills_limit", None)
         return data
+
+    @model_validator(mode="after")
+    def validate_direct_tools(self):
+        outside_direct = set(self.direct_tools) - set(self.tools)
+        if outside_direct:
+            raise ValueError(f"direct_tools must be a subset of tools: {sorted(outside_direct)}")
+        if "tool_expand_tools" in self.direct_tools or len(set(self.direct_tools)) != len(self.direct_tools):
+            raise ValueError("direct_tools cannot contain expansion tools or duplicates")
+        return self
 
     @model_validator(mode="after")
     def validate_preload_skills(self) -> "ResolvedAgent":
@@ -228,6 +240,7 @@ class CompositionResolver:
                 entrypoint=agent.entrypoint,
                 max_steps=max_steps,
                 tools=agent.tools,
+                direct_tools=agent.direct_tools,
                 tool_approval=agent.tool_approval,
                 skills=agent.skills,
                 preload_skills=agent.preload_skills,

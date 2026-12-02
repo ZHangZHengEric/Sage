@@ -41,8 +41,8 @@ def names(result):
 
 
 def test_small_catalog_starts_with_only_search_and_explicit_direct_tools():
-    policy = SearchToolSelectionPolicy({"direct_tools": ["file_read"]})
-    request = ToolSelectionRequest(run_id="run_1", tools=TOOLS)
+    policy = SearchToolSelectionPolicy()
+    request = ToolSelectionRequest(run_id="run_1", tools=TOOLS, direct_tools=("file_read",))
     assert names(policy.select(request)) == ("file_read", "tool_search")
     assert policy.select(request).hidden_tool_index == ()
     assert policy.expanded_tools("run_1") == ()
@@ -102,16 +102,16 @@ def test_search_cannot_enable_expansion_as_a_direct_tool():
 
 
 @pytest.mark.asyncio
-async def test_explicit_deferred_hint_still_requires_discovery_even_when_named_direct():
+async def test_explicit_direct_selection_overrides_the_provider_deferred_default():
     class DeferredDefinition(ToolDefinition):
         @property
         def defer_loading(self):
             return True
 
     target = DeferredDefinition(name="schedule_create", description="scheduled automation", input_schema={})
-    policy = SearchToolSelectionPolicy({"direct_tools": [target.name]})
-    request = ToolSelectionRequest(run_id="run_1", tools=(TOOLS[0], target))
-    assert names(policy.select(request)) == ("tool_search",)
+    policy = SearchToolSelectionPolicy()
+    request = ToolSelectionRequest(run_id="run_1", tools=(TOOLS[0], target), direct_tools=(target.name,))
+    assert names(policy.select(request)) == (target.name, "tool_search")
     assert (await policy.search(ToolSearchRequest(
         run_id="run_1", tools=request.tools, query="scheduled automation",
     ))).tools == (target,)

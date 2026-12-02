@@ -65,6 +65,7 @@ class DefaultAgentStepRequestBuilder:
         context_assembler: ContextAssembler,
         tool_catalog: ToolCatalog,
         tool_selection_policy: ToolSelectionPolicy,
+        direct_tools: tuple[str, ...] = (),
         context_budget: ContextBudget | None = None,
         model: ModelProvider | None = None,
     ) -> None:
@@ -72,6 +73,7 @@ class DefaultAgentStepRequestBuilder:
         self._reuse_run_snapshot = type(context_assembler) is DefaultContextAssembler
         self.tool_catalog = tool_catalog
         self.tool_selection_policy = tool_selection_policy
+        self.direct_tools = direct_tools
         self.context_budget = context_budget
         self.model = model
 
@@ -100,6 +102,7 @@ class DefaultAgentStepRequestBuilder:
             ToolSelectionRequest(
                 run_id=run_id,
                 tools=catalog_tools,
+                direct_tools=self.direct_tools,
                 messages=(
                     await window(command, messages, run_id=run_id)
                     if window and not search_policy else messages
@@ -135,7 +138,10 @@ class DefaultAgentStepRequestBuilder:
         prepared_messages = (*prepared_messages, *suffix_messages)
         if search_policy:
             selection = self.tool_selection_policy.select_for_context(
-                ToolSelectionRequest(run_id=run_id, tools=catalog_tools, messages=prepared_messages)
+                ToolSelectionRequest(
+                    run_id=run_id, tools=catalog_tools, messages=prepared_messages,
+                    direct_tools=self.direct_tools,
+                )
             )
             request_tools = _model_tool_definitions(selection.tools, response_language)
         request = ModelRequest(

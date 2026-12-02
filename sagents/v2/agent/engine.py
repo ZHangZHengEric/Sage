@@ -282,6 +282,7 @@ class AgentLoopEngine:
         tool_policy: DefaultToolPolicy | None = None,
         approval_memory: ApprovalMemory | None = None,
         tool_selection_policy: ToolSelectionPolicy | None = None,
+        direct_tools: tuple[str, ...] = (),
         continuation_policy: ContinuationPolicy | None = None,
         continuation_signal_provider: ContinuationSignalProvider | None = None,
         context_assembler: ContextAssembler | None = None,
@@ -386,6 +387,7 @@ class AgentLoopEngine:
                 context_assembler=self.context_assembler,
                 tool_catalog=self.tool_catalog,
                 tool_selection_policy=self.tool_selection_policy,
+                direct_tools=direct_tools,
                 context_budget=getattr(self.context_assembler, "budget", None),
                 model=model,
             )

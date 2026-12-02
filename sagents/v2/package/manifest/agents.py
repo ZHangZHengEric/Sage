@@ -89,6 +89,7 @@ class AgentDefinition(StrictModel):
     )
     entrypoint: AgentEntrypoint = Field(default_factory=AgentEntrypoint)
     tools: tuple[ToolName, ...] = ()
+    direct_tools: tuple[ToolName, ...] = ()
     tool_approval: ToolApprovalConfig | None = None
     skills: tuple[SkillName, ...] = ()
     preload_skills: tuple[SkillName, ...] = ()
@@ -102,6 +103,8 @@ class AgentDefinition(StrictModel):
     @model_serializer(mode="wrap")
     def serialize_agent(self, handler):
         data = handler(self)
+        if not self.direct_tools:
+            data.pop("direct_tools", None)
         if not self.background_delegation:
             data.pop("background_delegation", None)
         if self.default_visible_skills is None:
@@ -109,6 +112,15 @@ class AgentDefinition(StrictModel):
         if self.default_visible_skills_limit == DEFAULT_VISIBLE_SKILLS_LIMIT:
             data.pop("default_visible_skills_limit", None)
         return data
+
+    @model_validator(mode="after")
+    def validate_direct_tools(self):
+        outside_direct = set(self.direct_tools) - set(self.tools)
+        if outside_direct:
+            raise ValueError(f"direct_tools must be a subset of tools: {sorted(outside_direct)}")
+        if "tool_expand_tools" in self.direct_tools or len(set(self.direct_tools)) != len(self.direct_tools):
+            raise ValueError("direct_tools cannot contain expansion tools or duplicates")
+        return self
 
     @model_validator(mode="after")
     def validate_preload_skills(self) -> "AgentDefinition":
