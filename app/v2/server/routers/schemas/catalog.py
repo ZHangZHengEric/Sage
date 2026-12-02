@@ -32,6 +32,7 @@ class AgentBody(BaseModel):
     available_sub_agent_ids: list[str] = Field(default_factory=list)
     tools: list[str] = Field(default_factory=default_agent_tools)
     external_tools: list[str] = Field(default_factory=list)
+    direct_tools: list[str] = Field(default_factory=list)
     tool_approval: ToolApprovalConfig | None = None
     execution_policy: ExecutionPolicy | None = None
     sandbox: AgentSandboxConfig | None = None
@@ -52,6 +53,7 @@ class AgentPublic(BaseModel):
     available_sub_agent_ids: list[str] = Field(default_factory=list)
     tools: list[str] = Field(default_factory=list)
     external_tools: list[str] = Field(default_factory=list)
+    direct_tools: list[str] = Field(default_factory=list)
     skills: list[str] = Field(default_factory=list)
     default_visible_skills: list[str] | None = None
     default_visible_skills_limit: int = DEFAULT_VISIBLE_SKILLS_LIMIT
@@ -80,6 +82,7 @@ class ToolPublic(BaseModel):
     category: str = ""
     source: str = "official"
     default: bool = False
+    defer_loading: bool = False
 
 class AgentToolOption(BaseModel):
     name: str
@@ -88,6 +91,7 @@ class AgentToolOption(BaseModel):
     category: str = ""
     source: str = "official"
     default: bool = False
+    defer_loading: bool = False
 
 class AgentModelOption(BaseModel):
     id: str

@@ -165,7 +165,7 @@ async def agent_tool_options(user: ReadUser, packages: PackageDep, service: Cata
 
 def _agent_payload(body: AgentBody) -> dict:
     payload = body.model_dump(exclude={
-        key for key in ("tool_approval", "fast_model_id", "tools", "external_tools", "agent_mode", "background_delegation",
+        key for key in ("tool_approval", "fast_model_id", "tools", "external_tools", "direct_tools", "agent_mode", "background_delegation",
                         "available_sub_agent_ids", "skill_bindings") if key not in body.model_fields_set
     })
     if body.skill_bindings is not None:
