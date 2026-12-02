@@ -420,7 +420,7 @@ test('agent editor saves V2 fields and selected skills before staying open or ex
   assert.equal(state.drawerOpen, true)
   assert.equal(state.editing, 'new-agent')
   assert.deepEqual(api.createAgent.mock.calls[0].arguments[0].skill_bindings, { names: ['research'] })
-  assert.deepEqual(Object.keys(api.createAgent.mock.calls[0].arguments[0]).sort(), ['agent_mode', 'available_sub_agent_ids', 'budgets', 'description', 'execution_policy', 'external_tools', 'fast_model_id', 'instructions', 'memory', 'model_id', 'name', 'plugins', 'sandbox', 'skill_bindings', 'tool_approval', 'tools'])
+  assert.deepEqual(Object.keys(api.createAgent.mock.calls[0].arguments[0]).sort(), ['agent_mode', 'available_sub_agent_ids', 'budgets', 'description', 'direct_tools', 'execution_policy', 'external_tools', 'fast_model_id', 'instructions', 'memory', 'model_id', 'name', 'plugins', 'sandbox', 'skill_bindings', 'tool_approval', 'tools'])
   assert.deepEqual(api.createAgent.mock.calls[0].arguments[0].tool_approval, { default: 'auto_approve', tools: { file_read: 'ask', 'mcp:drive:write': 'auto_approve' } })
   await state.save(true)
   assert.equal(state.drawerOpen, false)
@@ -1043,7 +1043,7 @@ test('agent resource confirmation preserves order and blocks writes while busy',
   const state = await mount({ form, tools: [{ name: 'first' }, { name: 'later' }],
     'onUpdate:form': value => { updated = value } })
   state.setSelectedTools(state.selectedToolIds)
-  assert.deepEqual(updated, form)
+  assert.deepEqual(updated, { ...form, direct_tools: [] })
   state.setSelectedTools([...state.selectedToolIds, 'external_tools:missing:undo'])
   assert.deepEqual(updated.external_tools, ['lost', 'missing:undo'])
   const busy = await mount({ form, busy: true, 'onUpdate:form': () => { throw new Error('busy mutation') },

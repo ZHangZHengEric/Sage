@@ -58,6 +58,7 @@ def build_package(record, *, sandbox=None, previous=None, skill_visibility=None)
             *[name for name in record.tools if not is_external_tool(name)],
             *record.external_tools,
         ])),
+        direct_tools=record.direct_tools,
         skills=record.skills,
         tool_approval=record.tool_approval.model_dump()
         if record.tool_approval
@@ -97,6 +98,7 @@ def project_package(record):
     record.model_id = "" if model_id == "default" else model_id
     record.tools = [name for name in definition.tools if not is_external_tool(name)]
     record.external_tools = [name for name in definition.tools if is_external_tool(name)]
+    record.direct_tools = list(definition.direct_tools)
     record.skills = list(definition.skills)
     record.tool_approval = definition.tool_approval
     return record

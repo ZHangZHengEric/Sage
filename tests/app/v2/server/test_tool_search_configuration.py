@@ -5,13 +5,13 @@ from app.v2.server.config.plugins import validate_selections
 from app.v2.desktop.backend.runtime_config import _tool_selection_component_config
 
 
-def test_search_option_and_string_array_config_are_available_without_changing_defaults():
+def test_search_option_and_direct_count_config_are_available_without_changing_defaults():
     option = next(item for item in plugin_options() if item["id"] == "sage.tool-selection.search")
     assert option["available"]
     assert "tool.selection-policy" in option["configurable_capabilities"]
-    assert option["schema"]["properties"]["direct_tools"]["default"] == []
+    assert option["schema"]["properties"]["max_direct_tools"]["default"] == 24
     selected = {"tool.selection-policy": {
-        "plugin": option["id"], "config": {"direct_tools": ["turn_status", "load_skill"]},
+        "plugin": option["id"], "config": {"max_direct_tools": 8},
     }}
     validate_agent_plugins(selected)
     assert validate_selections(selected)["tool.selection-policy"]["config"] == selected["tool.selection-policy"]["config"]

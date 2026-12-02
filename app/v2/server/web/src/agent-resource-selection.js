@@ -13,7 +13,7 @@ export function agentToolChoices(tools, externalNames, externalGroups, selectedT
     const presentation = toolPresentation(tool), source = tool.source || 'official'
     const item = { id: resourceId('tools', tool.name), scope: 'tools', name: tool.name, title: presentation.title,
       description: presentation.description, source, sourceLabel: sourceLabels[source] || source,
-      category: presentation.category, available: true }
+      category: presentation.category, available: true, deferLoading: Boolean(tool.defer_loading) }
     items.set(item.id, item)
   }
   const connections = new Map()

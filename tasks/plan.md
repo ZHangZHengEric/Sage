@@ -1,81 +1,56 @@
-# Sage 工具搜索插件与 Agent 同步
+# 工具搜索与直接展示
 
-## 状态与范围
+## 最终配置
 
-已完成 Sage sagents 插件、Agent SDK 增量同步，以及 Sage Web、Desktop 和平台前端的配置选项。改动仅在显式启用 `sage.tool-selection.search` 时改变工具选择流程，原默认仍为 `llm`。本次未推送、未部署、未修改线上配置。
+已实现 Sage SDK、Sage 设置页、Agent SDK 与平台配置页；本地提交，未推送或部署。原默认仍为 llm，显式选择 `sage.tool-selection.search` 才启用搜索策略。
 
-本次实现通用工具发现能力。Backend 定时任务 CRUD、数字员工创建默认装配和定时任务业务实现不在本次范围内。
+| 字段 | 所属 | 行为 |
+| --- | --- | --- |
+| max_direct_tools | 系统/Agent 工具选择策略 | 直接展示数量上限，默认 24，范围 0–10000 |
+| tools、external_tools | Agent 配置投影 | 完整工具范围；保存到 Package 的 AgentDefinition.tools |
+| direct_tools | AgentDefinition / 配置投影 | 直接展示子集，不能扩大工具范围 |
+| tool_search | SDK 运行时 | 自动加入；无需在 Agent 工具范围里选择 |
 
-## 运行契约
+数量为 0 时，直接展示名单必须为空。默认创建 Agent 的工具范围保持，平台将其中非定时任务工具默认放入直接展示；用户新增 MCP 工具也默认直接展示。用户取消直接展示后，后续无关编辑不会重新添加。移除工具范围会同步移除相应直接名单。展开入口不属于搜索策略的直接或检索工具。
 
-| 项目 | 行为 |
+SDK 的直接名单默认空；应用层负责上述创建默认值。SDK 不包含定时任务名称或平台业务判断。
+
+## 页面
+
+平台“工具与能力”仅包含技能、工具、知识库三部分。MCP、远端智能体和普通工具进入同一个工具选择器；来源与连接分类保留在选择器内部。搜索策略下，上方选择完整搜索范围，下方从该范围选择直接展示工具，包括已选的技能搜索、图片等工具。
+
+系统插件页及 Agent 能力编排只配置数量，具体名单使用工具范围内的选择器，不手工输入名字。Sage Web 复用原统一工具选择器；Desktop 参数页改为数量。
+
+## SDK 与保存边界
+
+| 模块 | 职责 |
 | --- | --- |
-| 插件能力 | `tool.selection-policy`，可选 feature `tool.search` |
-| 选择模型 | 不调用辅助筛选模型；主模型按需调用搜索入口 |
-| 首次请求 | `tool_search` 和显式配置的已授权直接工具 |
-| 搜索结果 | 正文返回工具名与简短说明；下一请求 tools 直接携带完整 schema |
-| 参数 | query 非空且最多 1024 字符；limit 默认 8，范围 1–16 |
-| 可见性 | 根据最终模型上下文中的本 Run 配对成功搜索引用，每次请求重新投影 |
-| 结果移出 | 窗口裁剪或摘要替换后停止注入；需要时重新搜索 |
-| 原展开入口 | search 不展示、检索或接受直接配置 `tool_expand_tools` |
-| 授权 | 当前有效目录求交，不授予新权限 |
-| 默认 | 原 llm、direct、recent、lexical 选择及展开恢复保持 |
+| AgentDefinition、ResolvedAgent | 保存直接子集；空默认不改变旧包/图的序列化 |
+| SearchToolSelectionPolicy | 校验直接数量，按请求的直接名单和有效上下文生成 tools |
+| AgentCompositionFactory、Step builder | 传递已编译直接名单，保留授权、调用模式及模型输入过滤 |
+| Agent 平台适配 | 保留 request_segments、defer_loading；显式直接选择覆盖默认延迟提示 |
+| Catalog Package | 名单的持久化来源；不新增数据库表或字段 |
+| 配置保存 | 统一范围校验、数量校验、默认初始化和范围撤销 |
 
-搜索命中不成为永久 Direct 工具，也不写入 expanded_tool_names。引用使用已有成功工具结果 metadata 和真实 owner_run_id 持久化，恢复沿用 canonical Item 与既有 checkpoint，不增加业务表或加载状态。
+一次 tool_search 后，下一模型请求携带完整 schema，无需 tool_expand_tools 或辅助筛选模型。命中工具随最终模型上下文中的本 Run 成功引用生效；窗口/摘要移出后停止注入，不永久累计。结果提交、checkpoint、审批与恢复沿用现有机制。原 llm/direct/recent/lexical 不采用新投影规则。
 
-## 模块边界
+## 本地验证
 
-| 模块 | 实现职责 |
-| --- | --- |
-| SearchToolSelectionPolicy | 独立配置、直接工具与有效上下文投影、Run 缓存生命周期 |
-| 本地索引 | 名称、说明、参数描述的 BM25 检索；稳定排序、空命中、目录签名失效 |
-| ToolDiscoveryProvider | 普通工具执行协议适配；只负责发现，不另开 MCP 连接或执行业务工具 |
-| AgentCompositionFactory | 搜索插件启用时组合 discovery catalog 与 executor |
-| Step 构造器 | prepare_messages 后调用可选 select_for_context；搜索模式跳过不需要的提前窗口扫描 |
-| Agent 特有适配 | 新可见工具的 request_segments 随最终工具集合加入或移除，并检测投影循环 |
+- SDK 与配置收尾专项：Sage 103 passed，Agent 110 passed。
+- 所有扩大验证中定位到的失败均已复验：Agent 105 passed，Sage 70 passed，覆盖记忆开关、外部工具子任务范围、重叠输入去重和 MCP 资源目录。
+- 扩大验证原结果为 Sage 1298 passed / 1 failed、Agent 1396 passed / 5 failed；失败已修复或校准已有目录契约并专项通过，未将原结果改称全量全绿。
+- Sage Web 198 项、平台前端 305 项通过；两端 Web 构建通过。
+- 真实 Chrome + 模拟 API 验证数量保存/重载、完整统一范围、MCP 默认直接展示、候选范围、数量上限、手工取消保持、范围撤销、恢复默认及 320/768/1024/1440 屏宽；无页面/控制台错误。
+- Desktop 缺 Flutter/Dart 工具链，未运行原生构建和交互验证。未运行 live 或真实模型质量评估。
 
-未修改 assembler 的装配接口。create_loop 复用已有 InvocationGrantToolCatalog；底层直接调用 create_engine 的宿主负责传入已授权目录。发现目录继续复用调用模式与模型输入能力过滤。
+## 搜索性能基准
 
-索引每 Run 隔离，首次搜索延迟构建，目录内容变化使缓存失效，结束时释放。宿主原工具目录仍驻留，节省的是无关工具定义进入模型的开销。
+复现脚本：[benchmark-tool-search.py](benchmark-tool-search.py)；原始结果：[tool-search-benchmark.json](tool-search-benchmark.json)。该基准使用空直接名单、合成工具目录，每个 schema 约 1.7 KB。
 
-## 配置页面
+| 工具数 | 冷查询 ms | 热查询 p50 / p95 ms | 峰值 MiB |
+| --- | --- | --- | --- |
+| 100 | 5.582 | 0.473 / 0.556 | 0.346 |
+| 1000 | 26.074 | 4.560 / 4.791 | 3.409 |
+| 5000 | 133.332 | 26.123 / 28.553 | 17.021 |
 
-| 页面 | 可配置项 |
-| --- | --- |
-| Sage Web 系统插件与 Agent 能力编排 | 按需搜索工具、direct_tools 字符串数组 |
-| Sage Desktop 插件配置 | 新选项、中英名称与说明、JSON 字符串数组 |
-| 平台系统设置 → 插件管理 | 工具选择策略、新选项、直接展示工具数组 |
-| 平台智能体 → 高级设置 → 能力编排 | 单 Agent 覆盖、保存与恢复系统默认 |
-
-系统设置保存后遵循原重启生效规则；Agent 配置用于后续 Run。现有配置 API 与插件目录自动提供新选项，无需新接口。显式 defer_loading 提示优先于直接工具配置。
-
-## 验证结果
-
-| 验证 | 结果 |
-| --- | --- |
-| Sage 搜索、原选择、Step、上下文、配置专项 | 70 passed |
-| Agent 同类专项及 request_segments | 72 passed |
-| Sage Web | 198 测试通过，构建通过 |
-| 平台前端 | 测试与类型检查/构建通过 |
-| 平台浏览器（模拟 API） | 系统选择、数组编辑、保存/重载、Agent 覆盖与恢复默认通过；无 console/pageerror |
-| 对抗验证 | 禁用最终上下文投影后，可见性测试失败，恢复正常实现后通过 |
-
-脚本模型覆盖授权过滤、完整参数直接调用、结果移出、跨 Run 与配对校验、撤销授权、索引失效、旧 llm、新 engine 审批恢复且不再次搜索、资源释放和同名冲突。Agent 另覆盖工具说明随可见性出现一次及移除。
-
-全量离线测试不是全部通过：Agent 为 6573 passed、1 failed、222 skipped、27 deselected，唯一 MCP 进程清理失败单独复验通过。Sage 为 5284 passed、37 failed、229 skipped、27 deselected；6 项非评测失败已在修改前基线复现，31 项 Tau 评测失败受本地依赖缺失及后续导入失败影响，补 toml 后仍缺 addict，未宣称完整评测通过。全量结果在最终去除重复扫描前取得；最后改动以以上专项复验。
-
-Desktop 本地没有 Flutter/Dart，未运行原生构建与交互测试；其配置透传已通过 Python 测试。未运行 live 测试或真实模型召回质量评估。
-
-## 本地性能
-
-复现脚本：[benchmark-tool-search.py](benchmark-tool-search.py)；原始测量：[tool-search-benchmark.json](tool-search-benchmark.json)。在配置好 SDK 测试依赖的 Python 环境中运行 `python tasks/benchmark-tool-search.py "$PWD"`。
-
-合成工具目录中每个 schema 约 1.7 KB；热查询包含目录签名校验。
-
-| 工具数 | 冷查询 ms | 热查询 p50 / p95 ms | 峰值 MiB | 全量定义字节 |
-| --- | --- | --- | --- | --- |
-| 100 | 5.582 | 0.473 / 0.556 | 0.346 | 177807 |
-| 1000 | 26.074 | 4.560 / 4.791 | 3.409 | 1778007 |
-| 5000 | 133.332 | 26.123 / 28.553 | 17.021 | 8890007 |
-
-首次仅发现入口定义 486 字节，延迟工具定义数 0，辅助选择模型调用数 0。此为本地索引与定义体积测量，不代表 MCP 网络延迟、真实 LLM tokens 或任务端到端耗时。
+热查询含目录签名校验。空直接名单的发现入口定义 486 字节；平台默认直接工具的定义需另计。此为本地索引基准，不包含 MCP 网络、真实模型 tokens 或端到端任务耗时。

@@ -62,10 +62,15 @@ function toggle(item, checked) {
   draft.value = next
 }
 function bulk(checked) {
-  if (!props.readonly && !props.disabled) draft.value = selectResourceResults(draft.value, results.value, checked)
+  if (props.readonly || props.disabled) return
+  const next = selectResourceResults(draft.value, results.value, checked)
+  if (checked && props.selectionLimit != null) {
+    const added = [...next].filter(id => !draft.value.has(id))
+    draft.value = new Set([...draft.value, ...added.slice(0, Math.max(0, props.selectionLimit - draft.value.size))])
+  } else draft.value = next
 }
 function confirm() {
-  if (props.disabled) return
+  if (props.disabled || (props.selectionLimit != null && draft.value.size > props.selectionLimit)) return
   if (!props.readonly) emit('update:selected', [...draft.value])
   open.value = false
 }
@@ -83,10 +88,10 @@ function turnPage(value) { page.value = value; scrollCatalog() }
 <template>
   <div class="agent-resource-selection">
     <header class="agent-section-heading agent-resource-heading">
-      <h2>{{ title || `可用${noun}` }}</h2><span class="agent-selection-count">{{ selectedItems.length }}{{ selectionLimit ? ` / ${selectionLimit}` : ' 已选' }}</span>
+      <h2>{{ title || `可用${noun}` }}</h2><span class="agent-selection-count">{{ selectedItems.length }}{{ selectionLimit != null ? ` / ${selectionLimit}` : ' 已选' }}</span>
       <span v-if="!pending && unavailableCount" class="agent-resource-warning">{{ unavailableCount }} 项不可用</span>
       <slot name="status" />
-      <FieldHelp v-if="!selectionLimit" :label="`${noun}选择`" :text="kind === 'agents' ? '选择允许委派任务的当前用户智能体。新运行使用成员的最新配置，已开始的运行保留其配置快照。' : kind === 'tools' ? '仅授权所选的具体工具。批量选择针对当前目录，不会自动授权以后新增的工具。实际调用仍受工具审批和执行权限限制。' : '选择允许智能体使用的技能。技能绑定在保存智能体后更新，不会自动授权技能涉及的工具。'" />
+      <FieldHelp v-if="selectionLimit == null" :label="`${noun}选择`" :text="kind === 'agents' ? '选择允许委派任务的当前用户智能体。新运行使用成员的最新配置，已开始的运行保留其配置快照。' : kind === 'tools' ? '仅授权所选的具体工具。批量选择针对当前目录，不会自动授权以后新增的工具。实际调用仍受工具审批和执行权限限制。' : '选择允许智能体使用的技能。技能绑定在保存智能体后更新，不会自动授权技能涉及的工具。'" />
       <div class="agent-resource-actions"><slot name="actions" /><button v-if="!readonly && selectedItems.length" type="button" class="agent-action" :disabled="disabled" @click="show()"><AppIcon name="plus" />添加{{ noun }}</button></div>
     </header>
     <div v-if="selectedItems.length && kind === 'tools'" class="agent-resource-summary">{{ summary }}</div>
@@ -111,7 +116,7 @@ function turnPage(value) { page.value = value; scrollCatalog() }
           </template>
         </nav>
         <div class="agent-resource-center">
-          <div class="agent-resource-searchbar"><label class="agent-search"><AppIcon name="search" /><input ref="searchInput" v-model="query" type="search" :placeholder="selectionLimit ? '搜索技能' : '搜索名称、标识或用途'" :aria-label="`搜索${noun}`" /></label><select v-if="categories.length > 1" v-model="category" aria-label="工具分类"><option value="">全部分类</option><option v-for="value in categories" :key="value" :value="value">{{ value }}</option></select></div>
+          <div class="agent-resource-searchbar"><label class="agent-search"><AppIcon name="search" /><input ref="searchInput" v-model="query" type="search" :placeholder="`搜索${noun}`" :aria-label="`搜索${noun}`" /></label><select v-if="categories.length > 1" v-model="category" aria-label="工具分类"><option value="">全部分类</option><option v-for="value in categories" :key="value" :value="value">{{ value }}</option></select></div>
           <div class="agent-resource-filterbar"><div class="agent-resource-states" :aria-label="`${noun}选择状态`"><button v-if="!readonly" type="button" :aria-pressed="state === 'all'" @click="state = 'all'">全部</button><button type="button" :aria-pressed="state === 'selected'" @click="state = 'selected'">已选 {{ draft.size }}</button></div><label v-if="!readonly && !selectionLimit" class="agent-resource-bulk"><input type="checkbox" aria-label="全选当前结果" :checked="allSelected" :indeterminate="someSelected && !allSelected" :disabled="disabled || !selectableCount" @change="bulk($event.target.checked)" /><span>全选当前 {{ selectableCount }} 项</span><FieldHelp label="批量选择范围" text="包含当前筛选条件下所有页面的可用项目。取消勾选只移除此范围内的选择，其他已选保持不变；以后新增的工具不会自动授权。" /></label><span v-else class="agent-resource-result-count">{{ results.length }} 项</span></div>
           <div ref="catalogElement" class="agent-resource-catalog" :aria-label="`${noun}目录`">
             <article v-for="item in visibleItems" :key="item.id" class="agent-resource-catalog-row" :class="{ selected: draft.has(item.id) }">

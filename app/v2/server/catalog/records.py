@@ -115,6 +115,7 @@ class AgentRecord(BaseModel):
     model_id: str = ""
     tools: list[str] = Field(default_factory=_default_agent_tools)
     external_tools: list[str] = Field(default_factory=list)
+    direct_tools: list[str] = Field(default_factory=list)
     tool_approval: ToolApprovalConfig | None = None
     skills: list[str] = Field(default_factory=list)
     # A ceiling, not a grant: API Keys still default to asking for approval.
@@ -126,6 +127,9 @@ class AgentRecord(BaseModel):
     def canonical_package(self):
         from app.v2.server.catalog.packages import build_package, project_package
         if self.package is None:
+            if "direct_tools" not in self.model_fields_set:
+                from app.v2.server.runtime.official import default_direct_tools
+                self.direct_tools = default_direct_tools((*self.tools, *self.external_tools))
             self.package = build_package(self)
         return project_package(self)
 
@@ -157,6 +161,14 @@ class AgentRecord(BaseModel):
         from app.v2.server.catalog.packages import build_package
         sandbox = updates.pop("sandbox", None)
         skill_visibility = updates.pop("skill_visibility", None)
+        if "direct_tools" not in updates and ("tools" in updates or "external_tools" in updates):
+            from app.v2.server.runtime.official import default_direct_tools
+
+            selected = (*updates.get("tools", self.tools), *updates.get("external_tools", self.external_tools))
+            selected_scope = set(selected)
+            previous = set((*self.tools, *self.external_tools))
+            added = default_direct_tools(name for name in selected if name not in previous)
+            updates["direct_tools"] = list(dict.fromkeys([*(name for name in self.direct_tools if name in selected_scope), *added]))
         projection = self.model_copy(update=updates)
         projection.execution_policy = ExecutionPolicy.model_validate(projection.execution_policy)
         if projection.tool_approval is not None:
@@ -182,6 +194,7 @@ class AgentRecord(BaseModel):
             "available_sub_agent_ids": self.available_sub_agent_ids,
             "tools": list(self.tools),
             "external_tools": self.external_tools,
+            "direct_tools": self.direct_tools,
             "skills": list(self.skills),
             "default_visible_skills": self.package_bundle.manifest.agents[self.id].default_visible_skills,
             "default_visible_skills_limit": self.package_bundle.manifest.agents[self.id].default_visible_skills_limit,
@@ -411,14 +424,32 @@ def upsert_agent(
             )
         )
     existing = next((item for item in catalog.agents if item.id == agent_id), None)
+    from app.v2.server.runtime.official import default_direct_tools
+    selected_tools = _unique_names(payload.get("tools", existing.tools if existing else _default_agent_tools()))
+    selected_external = _unique_names(payload.get("external_tools", existing.external_tools if existing else []))
+    scope = set((*selected_tools, *selected_external))
+    if "direct_tools" in payload:
+        direct_tools = _unique_names(payload["direct_tools"])
+    elif existing is None:
+        direct_tools = default_direct_tools((*selected_tools, *selected_external))
+    else:
+        previous_scope = set((*existing.tools, *existing.external_tools))
+        added = default_direct_tools(name for name in (*selected_tools, *selected_external) if name not in previous_scope)
+        direct_tools = list(dict.fromkeys([*(name for name in existing.direct_tools if name in scope), *added]))
+    if not set(direct_tools).issubset(scope) or "tool_expand_tools" in direct_tools:
+        raise SageV2Error(RuntimeErrorInfo(
+            code="server.agent.direct_tools_scope", category=ErrorCategory.VALIDATION,
+            message="Direct tools must belong to the selected tool scope and cannot include tool_expand_tools",
+        ))
     record = AgentRecord(
         id=agent_id,
         name=name[:191],
         description=str(payload.get("description") or "")[:500],
         instructions=str(payload.get("instructions") or ""),
         model_id=str(payload.get("model_id") or ""),
-        tools=_unique_names(payload.get("tools", existing.tools if existing else _default_agent_tools())),
-        external_tools=_unique_names(payload.get("external_tools", existing.external_tools if existing else [])),
+        tools=selected_tools,
+        external_tools=selected_external,
+        direct_tools=direct_tools,
         tool_approval=(ToolApprovalConfig.model_validate(approval)
             if (approval := payload.get("tool_approval", existing.tool_approval if existing else None)) is not None else None),
         execution_policy=ExecutionPolicy.model_validate(payload.get("execution_policy") or

@@ -3088,10 +3088,7 @@ Map<String, Map<String, Object?>> _editablePluginProperties(
                 'integer',
                 'number',
                 'boolean',
-              }.contains((entry.value as Map)['type']) ||
-              ((entry.value as Map)['type'] == 'array' &&
-                  (entry.value as Map)['items'] is Map &&
-                  ((entry.value as Map)['items'] as Map)['type'] == 'string')))
+              }.contains((entry.value as Map)['type'])))
         entry.key.toString(): (entry.value as Map).cast<String, Object?>(),
   };
 }
@@ -3177,7 +3174,7 @@ class _PluginConfigEditorState extends State<_PluginConfigEditor> {
         _booleans[entry.key] = value == true;
       } else {
         _controllers[entry.key] = TextEditingController(
-          text: value is List ? jsonEncode(value) : value?.toString() ?? '',
+          text: value?.toString() ?? '',
         );
       }
     }
@@ -3219,16 +3216,6 @@ class _PluginConfigEditorState extends State<_PluginConfigEditor> {
         value = int.tryParse(raw);
       } else if (schema['type'] == 'number') {
         value = double.tryParse(raw);
-      } else if (schema['type'] == 'array') {
-        try {
-          final decoded = jsonDecode(raw);
-          if (decoded is! List || decoded.any((item) => item is! String)) {
-            return null;
-          }
-          value = decoded;
-        } on FormatException {
-          return null;
-        }
       } else {
         value = raw;
       }
@@ -3267,7 +3254,7 @@ class _PluginConfigEditorState extends State<_PluginConfigEditor> {
         if (entry.value['type'] == 'boolean') {
           _booleans[entry.key] = value == true;
         } else {
-          _controllers[entry.key]?.text = value is List ? jsonEncode(value) : value?.toString() ?? '';
+          _controllers[entry.key]?.text = value?.toString() ?? '';
         }
       }
     });
@@ -3313,8 +3300,8 @@ class _PluginConfigEditorState extends State<_PluginConfigEditor> {
             Text(
               _plugin?.id == 'sage.tool-selection.search'
                   ? (context.l10n.languageCode == 'zh'
-                      ? '直接工具使用 JSON 字符串数组；修改从下一次 Run 生效。'
-                      : 'Direct tools use a JSON string array; changes apply on the next Run.')
+                      ? '具体工具在智能体的工具范围下选择；修改从下一次 Run 生效。'
+                      : 'Select direct tools within the Agent tool scope; changes apply on the next Run.')
                   : context.l10n.text('component.toolSelection.settingsHelp'),
               style: Theme.of(
                 context,
@@ -3347,10 +3334,10 @@ class _PluginConfigEditorState extends State<_PluginConfigEditor> {
                           crossAxisAlignment: CrossAxisAlignment.start,
                           children: [
                             Text(
-                              entry.key == 'direct_tools'
+                              entry.key == 'max_direct_tools'
                                   ? (context.l10n.languageCode == 'zh'
-                                      ? '直接展示工具（JSON）'
-                                      : 'Direct tools (JSON)')
+                                      ? '直接展示工具数量'
+                                      : 'Direct tool limit')
                                   : entry.key == 'max_visible_tools'
                                   ? context.l10n.text(
                                       'component.toolSelection.max_visible_tools',

@@ -1,4 +1,5 @@
 <script setup>
+import { directToolDefaults } from '../agent-direct-tools.js'
 import PageToolbar from '../components/PageToolbar.vue'
 import { computed, onMounted, onUnmounted, ref } from 'vue'
 import { getUser } from '../auth.js'
@@ -71,7 +72,7 @@ function emptyForm() {
     memory: { recall: true, auto_write: true, scope: 'agent' },
     plugins: {},
     tools: officialTools.value.filter(tool => tool.default).map(tool => tool.name),
-    external_tools: [], default_visible_skills: null, default_visible_skills_limit: DEFAULT_SKILL_VISIBILITY_LIMIT,
+    direct_tools: directToolDefaults(officialTools.value), external_tools: [], default_visible_skills: null, default_visible_skills_limit: DEFAULT_SKILL_VISIBILITY_LIMIT,
     sandbox: { network: 'none' },
     tool_approval: { default: 'auto_approve', tools: {} },
     execution_policy: { shell: 'sandboxed', on_approval_required: 'suspend', approval_timeout_seconds: 86400 },
@@ -213,7 +214,7 @@ async function openAgent(item, readonly = true) {
       memory: structuredClone(detail.package?.manifest?.agents?.[item.id]?.memory || { recall: false, auto_write: false, scope: 'agent' }),
       model_id: detail.model_id || '', fast_model_id: detail.fast_model_id || '', tools: [...(detail.tools || [])],
       agent_mode: detail.agent_mode || 'simple', available_sub_agent_ids: [...(detail.available_sub_agent_ids || [])],
-      external_tools: [...(detail.external_tools || [])],
+      external_tools: [...(detail.external_tools || [])], direct_tools: [...(detail.direct_tools || [])],
       default_visible_skills: detail.default_visible_skills ?? null,
       default_visible_skills_limit: detail.default_visible_skills_limit ?? DEFAULT_SKILL_VISIBILITY_LIMIT,
       tool_approval: detail.tool_approval ? structuredClone(detail.tool_approval) : null,

@@ -71,6 +71,10 @@ def default_agent_tools() -> list[str]:
     return list(DEFAULT_OFFICIAL_TOOLS)
 
 
+def default_direct_tools(names) -> list[str]:
+    return list(dict.fromkeys(name for name in names if name != "tool_expand_tools"))
+
+
 def official_tool_catalog() -> list[dict[str, object]]:
     defaults = set(DEFAULT_OFFICIAL_TOOLS)
     categories = official_tool_categories()
@@ -98,6 +102,7 @@ def tool_catalog_item(
         "category": category,
         "source": source,
         "default": default,
+        "defer_loading": getattr(definition, "defer_loading", False),
     }
 
 

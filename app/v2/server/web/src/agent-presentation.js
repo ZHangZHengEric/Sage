@@ -14,7 +14,7 @@ export const agentSections = [
 const sectionKeys = {
   basic: ['name', 'description', 'instructions'], plugins: ['plugins', 'model_id', 'fast_model_id'],
   team: ['agent_mode', 'available_sub_agent_ids'],
-  memory: ['memory'], budgets: ['budgets'], tools: ['tools', 'external_tools'],
+  memory: ['memory'], budgets: ['budgets'], tools: ['tools', 'external_tools', 'direct_tools'],
   approval: ['tool_approval'], execution: ['execution_policy', 'sandbox'],
 }
 function canonical(value) {

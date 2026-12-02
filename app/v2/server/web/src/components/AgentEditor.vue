@@ -7,6 +7,8 @@ import PluginConfig from './PluginConfig.vue'
 import AgentModelFields from './AgentModelFields.vue'
 import AgentResourceSelection from './AgentResourceSelection.vue'
 import AgentToolApproval from './AgentToolApproval.vue'
+import { effectivePlugin } from '../capability-presentation.js'
+import { scopedToolChoices, directToolChoices, updateDirectToolSelection } from '../agent-direct-tools.js'
 import { agentToolChoices, agentSkillChoices, agentMemberChoices, resourceId, resourceNames } from '../agent-resource-selection.js'
 import { agentSections, agentHelp, budgetFields, agentBudgetPlaceholder, cloneConfiguration, sameConfiguration, sectionChanges } from '../agent-presentation.js'
 const props = defineProps({
@@ -46,6 +48,13 @@ const summaries = computed(() => ({
 const toolChoices = computed(() => agentToolChoices(props.tools, props.externalTools, props.externalToolGroups, props.form.tools, props.form.external_tools))
 const skillChoices = computed(() => agentSkillChoices(props.skills, props.selectedSkills))
 const memberChoices = computed(() => agentMemberChoices(props.memberAgents.filter(item => item.id !== props.agentId), props.form.available_sub_agent_ids))
+const searchSelection = computed(() => effectivePlugin(props.pluginCatalog, props.form.plugins, 'tool.selection-policy'))
+const searchMode = computed(() => searchSelection.value.id === 'sage.tool-selection.search')
+const directLimit = computed(() => searchSelection.value.config.max_direct_tools ?? 24)
+const searchScope = computed(() => scopedToolChoices(toolChoices.value, props.form.tools || [], props.form.external_tools || []))
+const directChoices = computed(() => directToolChoices(searchScope.value))
+const directIds = computed(() => (props.form.direct_tools || []).map(name => resourceId('direct_tools', name)))
+const invalidDirectTools = computed(() => searchMode.value && (props.form.direct_tools || []).length > directLimit.value)
 const selectedToolIds = computed(() => [...(props.form.tools || []).map(name => resourceId('tools', name)), ...(props.form.external_tools || []).map(name => resourceId('external_tools', name))])
 const selectedSkillIds = computed(() => props.selectedSkills.map(name => resourceId('skills', name)))
 const defaultSkillChoices = computed(() => {
@@ -73,10 +82,17 @@ watch(activeSection, async () => {
   const nav = navigation.value, button = nav?.querySelector('[aria-current="location"]')
   if (button && nav.scrollWidth > nav.clientWidth) nav.scrollTo({ left: Math.max(0, button.offsetLeft - nav.offsetLeft - (nav.clientWidth - button.offsetWidth) / 2), behavior: 'instant' })
 })
-function update(key, value) { if (!disabled.value) emit('update:form', { ...props.form, [key]: value }) }
+function update(key, value) {
+  if (disabled.value) return
+  const next = { ...props.form, [key]: value }
+  if (key === 'tools' || key === 'external_tools') next.direct_tools = updateDirectToolSelection(props.form.direct_tools || [], searchScope.value, scopedToolChoices(toolChoices.value, next.tools || [], next.external_tools || []))
+  emit('update:form', next)
+}
 function setSelectedTools(ids) {
   if (choicesDisabled.value) return
-  emit('update:form', { ...props.form, tools: resourceNames(ids, 'tools'), external_tools: resourceNames(ids, 'external_tools') })
+  const tools = resourceNames(ids, 'tools'), external_tools = resourceNames(ids, 'external_tools')
+  const direct_tools = updateDirectToolSelection(props.form.direct_tools || [], searchScope.value, scopedToolChoices(toolChoices.value, tools, external_tools))
+  emit('update:form', { ...props.form, tools, external_tools, direct_tools })
 }
 function setSelectedSkills(ids) {
   if (choicesDisabled.value) return
@@ -106,7 +122,7 @@ function requestClose() {
 }
 function discardAndClose() { if (!props.busy) { leaveOpen.value = false; emit('close') } }
 async function submit(exit = false) {
-  if (choicesDisabled.value) return
+  if (choicesDisabled.value || invalidDirectTools.value) return
   if (!props.form.name?.trim()) { await jump('basic'); content.value?.querySelector('#agent-name')?.focus(); return }
   const invalid = content.value?.querySelector('input:invalid, textarea:invalid, select:invalid')
   if (invalid) {
@@ -141,7 +157,10 @@ async function submit(exit = false) {
         </section>
         <section id="agent-memory" data-agent-section="memory" class="agent-config-section"><header class="agent-section-heading"><h2>记忆</h2><span v-if="changedSections.memory" class="agent-modified">已修改</span></header><div class="agent-memory-grid"><div v-for="[key, label, icon] in [['recall', '检索历史记忆', 'history'], ['auto_write', '自动保存记忆', 'file']]" :key="key" class="agent-setting-row"><div><AppIcon :name="icon" /><span :id="`agent-memory-${key}`">{{ label }}</span><FieldHelp :label="label" :text="agentHelp[key]" /></div><button class="agent-switch" type="button" role="switch" :aria-labelledby="`agent-memory-${key}`" :aria-checked="Boolean(form.memory?.[key])" :disabled="choicesDisabled" @click="update('memory', { ...form.memory, [key]: !form.memory?.[key] })"></button></div></div><div class="agent-field"><div class="agent-field-label"><span>记忆范围</span><FieldHelp label="记忆范围" :text="agentHelp.scope" /></div><div class="agent-choice-group" role="group" aria-label="记忆范围"><button v-for="[value, label, icon] in [['agent', '当前智能体', 'agent'], ['session', '当前会话', 'chat'], ['principal', '当前用户', 'user']]" :key="value" type="button" :aria-pressed="(form.memory?.scope || 'agent') === value" :disabled="choicesDisabled" @click="update('memory', { ...form.memory, scope: value })"><AppIcon :name="icon" />{{ label }}<AppIcon v-if="(form.memory?.scope || 'agent') === value" name="check" /></button></div></div></section>
         <section id="agent-budgets" data-agent-section="budgets" class="agent-config-section"><header class="agent-section-heading"><h2>运行预算</h2><span v-if="changedSections.budgets" class="agent-modified">已修改</span></header><div class="agent-budget-grid"><div v-for="field in budgetFields.slice(0, 3)" :key="field.key" class="agent-field"><div class="agent-field-label"><label :for="`agent-budget-${field.key}`">{{ field.label }}</label><FieldHelp :label="field.label" :text="field.help" /></div><div class="agent-unit-input"><input :id="`agent-budget-${field.key}`" type="number" :min="field.min" :max="field.max" :step="field.step || 1" :value="form.budgets?.[field.key]" :readonly="readonly" :disabled="busy" :placeholder="agentBudgetPlaceholder(field.key, form, models, budgetDefaults)" @input="updateBudget(field.key, $event.target.value)" /><span>{{ field.unit }}</span></div></div></div><details class="agent-subsection"><summary>更多 Token 边界<span>{{ budgetFields.length - 3 }} 项</span><AppIcon name="chevron" /></summary><div class="agent-budget-grid"><div v-for="field in budgetFields.slice(3)" :key="field.key" class="agent-field"><div class="agent-field-label"><label :for="`agent-budget-${field.key}`">{{ field.label }}</label><FieldHelp :label="field.label" :text="field.help" /></div><div class="agent-unit-input"><input :id="`agent-budget-${field.key}`" type="number" :min="field.min" step="1" :value="form.budgets?.[field.key]" :readonly="readonly" :disabled="busy" :placeholder="agentBudgetPlaceholder(field.key, form, models, budgetDefaults)" @input="updateBudget(field.key, $event.target.value)" /><span>{{ field.unit }}</span></div></div></div></details></section>
-        <section id="agent-tools" data-agent-section="tools" class="agent-config-section"><AgentResourceSelection kind="tools" :items="toolChoices" :selected="selectedToolIds" :readonly="readonly" :disabled="busy || resourcesDisabled" :pending="resourcesLoading || Boolean(resourcesError)" @update:selected="setSelectedTools"><template #status><span v-if="changedSections.tools" class="agent-modified">已修改</span></template></AgentResourceSelection></section>
+        <section id="agent-tools" data-agent-section="tools" class="agent-config-section"><AgentResourceSelection kind="tools" :title="searchMode ? '搜索范围' : undefined" :items="toolChoices" :selected="selectedToolIds" :readonly="readonly" :disabled="busy || resourcesDisabled" :pending="resourcesLoading || Boolean(resourcesError)" @update:selected="setSelectedTools"><template #status><span v-if="changedSections.tools" class="agent-modified">已修改</span></template></AgentResourceSelection>
+          <AgentResourceSelection v-if="searchMode" kind="tools" title="直接展示工具" :selection-limit="directLimit" :items="directChoices" :selected="directIds" :readonly="readonly" :disabled="busy || resourcesDisabled" @update:selected="update('direct_tools', resourceNames($event, 'direct_tools'))" />
+          <p v-if="invalidDirectTools" role="alert">直接展示工具最多选择 {{ directLimit }} 个。</p>
+        </section>
         <section id="agent-skills" data-agent-section="skills" class="agent-config-section"><AgentResourceSelection kind="skills" :items="skillChoices" :selected="selectedSkillIds" :readonly="readonly" :disabled="busy || syncingSkills || resourcesDisabled" :pending="resourcesLoading || Boolean(resourcesError)" @update:selected="setSelectedSkills"><template #status><span v-if="changedSections.skills" class="agent-modified">已修改</span></template><template #actions><button v-if="!readonly" type="button" class="agent-action" :disabled="busy || syncingSkills || resourcesDisabled || !agentId || dirty || !selectedSkills.length" :aria-busy="syncingSkills" :title="!agentId || dirty ? '请先保存配置后同步' : undefined" @click="emit('sync-skills')">{{ syncingSkills ? '同步中…' : 'Agent 技能同步' }}</button></template></AgentResourceSelection>
           <div class="agent-default-skill-selection">
             <div class="agent-setting-row">

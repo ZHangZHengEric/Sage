@@ -28,6 +28,7 @@ class CatalogService:
         self.store = store
         self.video_storage_profiles = dict(video_storage_profiles or {})
         self.extensions: ExtensionRegistry | None = None
+        self.tool_selection_default = None
         self.locks = tuple(asyncio.Lock() for _ in range(64))
         self.mcp_plugins = mcp_plugins
         self.a2a_plugins = a2a_plugins
@@ -108,6 +109,20 @@ class CatalogService:
                 )
             )
 
+    def _validate_direct_tool_limit(self, record):
+        from sagents.v2.package.manifest.runtime import CapabilitySelection, merge_capability_selections
+        from sagents.v2.tool.plugins.selection_search import ToolSearchConfig
+
+        defaults = {"tool.selection-policy": self.tool_selection_default} if self.tool_selection_default else {}
+        selection = merge_capability_selections(defaults, record.package_bundle.manifest.runtime.capabilities).get("tool.selection-policy")
+        if isinstance(selection, CapabilitySelection) and selection.plugin == "sage.tool-selection.search":
+            config = ToolSearchConfig.model_validate(selection.config)
+            if len(record.direct_tools) > config.max_direct_tools:
+                raise SageV2Error(RuntimeErrorInfo(
+                    code="server.agent.direct_tools_limit", category=ErrorCategory.VALIDATION,
+                    message=f"直接展示工具最多选择 {config.max_direct_tools} 个",
+                ))
+
     async def create_agent(self, user_id: str, payload: dict) -> AgentRecord:
         return await self._save_agent(user_id, new_id("agent"), payload, create=True)
 
@@ -117,6 +132,7 @@ class CatalogService:
             catalog = await self.store.get(user_id)
             current = None if create else require_agent(catalog, agent_id)
             record, _ = upsert_agent(catalog, {**payload, "id": agent_id}, registry=self.extensions)
+            self._validate_direct_tool_limit(record)
             settings = payload.get("skill_bindings")
             if settings is None:
                 if current is None:

@@ -125,6 +125,7 @@ class ServerHost:
             video_storage_profiles=settings.video_storage_profiles,
         )
         self.catalog.extensions = self.extensions
+        self.catalog.tool_selection_default = server_v2_manifest(settings).runtime.capabilities.get("tool.selection-policy")
         self.credentials = CredentialService(
             api_keys if api_keys is not None else DatabaseApiKeyStore(database),
             self.catalog,
