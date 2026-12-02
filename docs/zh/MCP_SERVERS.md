@@ -70,21 +70,6 @@ MCP 调用默认时限为 7200 秒（2 小时），可通过每个服务的 `cal
 
 该时限仅约束单次 MCP 远端调用，不是通用工具执行超时，也不限制内部 Team 或委派子 Run 的总运行时长。内部子任务没有默认两小时期限；只有显式配置的任务及祖先期限、预算或取消会形成相应约束。若通过外部 MCP 服务提交远端长任务，单次请求仍受 MCP 时限约束，应使用服务提供的任务提交与状态查询接口；本地请求超时不能证明远端任务已取消。
 
-参见[宿主开发指南](architecture/sagents-host-development.md)。
-
-## 免 Key 的 Parallel 搜索示例
-
-[可运行的 SAgents 示例](../../examples/v2/PARALLEL_SEARCH.md)通过 Streamable HTTP
-使用 Parallel Search MCP，在不提供 Parallel API Key 的情况下，经 v2 桥接发现并调用
-网页搜索和页面抓取工具。示例由宿主显式调用；接入 Agent 时，请按上面的授权步骤配置。
-
-## 免 Key 的 Keenable 搜索示例
-
-[Keenable 示例](../../examples/v2/KEENABLE_SEARCH.md)以同样方式通过 Streamable HTTP
-使用 Keenable 的 MCP 服务：未设置 `KEENABLE_API_KEY` 时使用公共端点且不发送任何凭据；
-设置后改用带 `X-API-Key` 请求头的密钥端点。该示例同样由宿主显式调用。示例页面说明了
-会发送到托管服务的内容，并链接了该服务的速率限制与隐私说明。
-
 ### 嵌入式宿主可选的会话复用
 
 宿主可以显式将 `McpSessionPool` 注入桥接层的 `session_factory`。
@@ -142,3 +127,28 @@ SDK 的 stdio 清理或抑制取消的自定义会话工厂可能超过宿主等
 应保持事件循环运行直到 `wait_closed()` 完成；立即关闭事件循环可能中断保留的清理。
 这些错误码是历史诊断记录，不是完成标志，清理结束后仍会保留。
 已经收到的成功响应不会因后续传输清理失败而失效。会话复用不提供持久操作账本或恰好一次执行保证。
+
+参见[宿主开发指南](architecture/sagents-host-development.md)。
+
+## 免 Key 的 Parallel 搜索示例
+
+[可运行的 SAgents 示例](../../examples/v2/PARALLEL_SEARCH.md)通过 Streamable HTTP
+使用 Parallel Search MCP，在不提供 Parallel API Key 的情况下，经 v2 桥接发现并调用
+网页搜索和页面抓取工具。示例由宿主显式调用；接入 Agent 时，请按上面的授权步骤配置。
+
+## 免 Key 的 Keenable 搜索示例
+
+[Keenable 示例](../../examples/v2/KEENABLE_SEARCH.md)以同样方式通过 Streamable HTTP
+使用 Keenable 的 MCP 服务：未设置 `KEENABLE_API_KEY` 时使用公共端点且不发送任何凭据；
+设置后改用带 `X-API-Key` 请求头的密钥端点。该示例同样由宿主显式调用。示例页面说明了
+会发送到托管服务的内容，并链接了该服务的速率限制与隐私说明。
+
+## 可选的 You.com MCP 示例
+
+[You.com MCP 示例](../../examples/v2/YOUCOM_MCP.md)以同样方式通过 Streamable HTTP
+使用 You.com 托管的 MCP 服务：未设置密钥时连接到 `https://api.you.com/mcp/free`
+（`you-search`、`you-extract`、`you-discover`，每天 100 次查询；免密钥的 extract
+只接受 `url`）。设置 `YDC_API_KEY` 后改用 `https://api.you.com/mcp`，并发送
+`Authorization: Bearer`。该示例同样由宿主显式调用，不会改动内置 provider 列表、
+默认搜索行为或回退逻辑。示例页面说明了会发送到托管服务的内容，并链接了官方
+MCP、鉴权、速率限制与隐私说明。
