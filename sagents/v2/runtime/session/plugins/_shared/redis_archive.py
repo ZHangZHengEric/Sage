@@ -155,7 +155,7 @@ class RedisArchiveProtocol:
                 await pipe.execute()
                 published = True
 
-        async with self._guard("session:" + sid):
+        async with self._guard("session:" + sid, "compact_hot"):
             await self._retry_transaction(publish)
         if published and fields.get("base_snapshot"):
             await self._redis.delete(self._key(f"snapshot:{fields['base_snapshot']}"))

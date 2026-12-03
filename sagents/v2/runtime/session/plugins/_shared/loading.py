@@ -252,14 +252,18 @@ class DurableSessionLoading(DurableAggregateCache):
                 return await reader._query_get_run_result(run_id, context=context)
         return None
 
+    async def _find_indexed_start_run(self, session_id, idempotency_key, context):
+        async with self._indexed_reader("session_id", session_id) as reader:
+            if reader is not None:
+                return await reader._query_find_start_run(session_id, idempotency_key, context)
+        return False, None
+
     @cached_session_operation
     async def find_start_run(self, session_id, idempotency_key, context):
         if session_id not in self._loaded_session_ids:
-            async with self._indexed_reader("session_id", session_id) as reader:
-                if reader is not None:
-                    handled, result = await reader._query_find_start_run(session_id, idempotency_key, context)
-                    if handled:
-                        return result
+            handled, result = await self._find_indexed_start_run(session_id, idempotency_key, context)
+            if handled:
+                return result
         try:
             await self._ensure_session_loaded(session_id, missing_ok=True)
             return await super().find_start_run(session_id, idempotency_key, context)

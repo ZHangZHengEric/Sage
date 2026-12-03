@@ -24,6 +24,7 @@ _RECOVERY_RUN_STATES = frozenset(RunState)
 def _error(code: str, category: ErrorCategory, message: str) -> SageV2Error:
     return SageV2Error(RuntimeErrorInfo(
         code="server.external_runs." + code, category=category, message=message,
+        metadata={"detail": code} if code == "stale_workspace" else {},
     ))
 
 

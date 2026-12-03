@@ -74,3 +74,29 @@ async def test_guard_release_retries_watch_race_and_never_deletes_a_successor():
         await redis.set("guard", "successor")
     assert await redis.get("guard") == "successor"
     await redis.aclose()
+
+
+async def test_timeout_identifies_holder_and_release_timings_without_exposing_token(monkeypatch):
+    from unittest.mock import MagicMock
+    from sagents.v2.contracts.errors import SageV2Error
+    from sagents.v2.runtime.distributed import redis_coordination
+
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    logs = MagicMock()
+    monkeypatch.setattr(redis_coordination, "get_logger", lambda _: logs)
+    async with RedisGuard(redis, "guard", operation="commit_run", identity="session:one") as owner:
+        async with asyncio.timeout(2):
+            with pytest.raises(SageV2Error) as failure:
+                async with RedisGuard(redis, "guard", operation="publish_stream_preview",
+                                      identity="session:one", wait_seconds=0.12):
+                    pytest.fail("contender acquired a held guard")
+        assert failure.value.info.code == "runtime.coordination_busy"
+    timeout = logs.warning.call_args.kwargs
+    released = logs.info.call_args.kwargs
+    assert timeout["guard"] == released["guard"] == "session:one"
+    assert timeout["holder_operation"] == released["operation"] == "commit_run"
+    assert timeout["operation"] == "publish_stream_preview"
+    assert timeout["holder_id"] == released["holder_id"]
+    assert released["held_ms"] >= timeout["wait_ms"] >= 120
+    assert owner.token not in str(logs.mock_calls)
+    await redis.aclose()

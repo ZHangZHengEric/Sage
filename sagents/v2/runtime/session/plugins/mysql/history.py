@@ -77,9 +77,8 @@ class MysqlHistoryQueries:
                     # change their admitted command. Only one command crosses
                     # the transport, regardless of the Session's history size.
                     await cursor.execute(f"""
-                        SELECT admitted FROM (
-                          SELECT JSON_EXTRACT(s.compact_state,
-                                   CONCAT('$.runs[', r.pos - 1, '].start_command')) admitted,
+                        SELECT mutation_revision, pos FROM (
+                          SELECT NULL AS mutation_revision, r.pos,
                                  r.accepted_revision, r.created_at, r.run_id
                           FROM {store._table('sessions')} s, JSON_TABLE(s.compact_state, '$.runs[*]'
                             COLUMNS (pos FOR ORDINALITY,
@@ -88,8 +87,7 @@ class MysqlHistoryQueries:
                                      run_id VARCHAR(128) PATH '$.run_id')) r
                           WHERE s.session_id = %s
                           UNION ALL
-                          SELECT JSON_EXTRACT(m.mutation,
-                                   CONCAT('$.upserts.runs[', r.pos - 1, '].start_command')) admitted,
+                          SELECT m.revision, r.pos,
                                  r.accepted_revision, r.created_at, r.run_id
                           FROM {store._table('session_mutations')} m, JSON_TABLE(m.mutation, '$.upserts.runs[*]'
                             COLUMNS (pos FOR ORDINALITY,
@@ -99,6 +97,24 @@ class MysqlHistoryQueries:
                           WHERE m.session_id = %s
                         ) commands ORDER BY accepted_revision DESC, created_at DESC, run_id DESC LIMIT 1
                     """, (session_id, session_id))
+                    location = await cursor.fetchone()
+                    if location is None:
+                        return None
+                    revision, pos = location
+                    # Both reads share the authorized repeatable-read snapshot,
+                    # so compaction cannot invalidate this array position.
+                    if revision is None:
+                        await cursor.execute(
+                            f"SELECT JSON_EXTRACT(compact_state, %s) FROM {store._table('sessions')} "
+                            "WHERE session_id = %s",
+                            (f"$.runs[{pos - 1}].start_command", session_id),
+                        )
+                    else:
+                        await cursor.execute(
+                            f"SELECT JSON_EXTRACT(mutation, %s) FROM {store._table('session_mutations')} "
+                            "WHERE session_id = %s AND revision = %s",
+                            (f"$.upserts.runs[{pos - 1}].start_command", session_id, revision),
+                        )
                     row = await cursor.fetchone()
                     return StartRun.model_validate(_decode(row[0])) if row and row[0] is not None else None
         await store.authorize_session_actor(session_id, context)

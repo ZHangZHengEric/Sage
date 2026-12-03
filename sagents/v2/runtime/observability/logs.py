@@ -131,6 +131,7 @@ _ROUTINE_TIMINGS = frozenset(
     {
         "agent.state.commit",
         "session.redis.commit",
+        "session.redis.guard_released",
         "agent.preparation.completed",
         "server.admission.phase",
         "session.mysql.archived",

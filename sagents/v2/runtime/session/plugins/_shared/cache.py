@@ -16,7 +16,7 @@ from sagents.v2.contracts.run_state import RunState, TERMINAL_RUN_STATES
 def cached_session_operation(function):
     @wraps(function)
     async def protected(self, *args, **kwargs):
-        async with self._session_cache.operation():
+        async with self._session_cache.operation(function.__name__):
             return await function(self, *args, **kwargs)
 
     return protected
@@ -46,19 +46,24 @@ class IdleSessionCache:
         self._timer: asyncio.TimerHandle | None = None
         self._task: asyncio.Task[None] | None = None
         self._closed = False
-        self._current: ContextVar[tuple[asyncio.Task[Any] | None, set[str]] | None] = (
+        self._current: ContextVar[tuple[asyncio.Task[Any] | None, set[str], str | None] | None] = (
             ContextVar("durable_session_cache_operation", default=None)
         )
 
+    @property
+    def operation_name(self):
+        scope = self._current.get()
+        return scope[2] if scope and scope[0] is asyncio.current_task() else None
+
     @asynccontextmanager
-    async def operation(self):
+    async def operation(self, name=None):
         task = asyncio.current_task()
         previous = self._current.get()
         if previous is not None and previous[0] is task:
             yield
             return
         pinned = set()
-        token = self._current.set((task, pinned))
+        token = self._current.set((task, pinned, name))
         try:
             yield
         finally:

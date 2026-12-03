@@ -492,9 +492,9 @@ def test_version_route_rejects_old_run_even_when_new_admission_timestamp_is_earl
         assert current.json()["data"]["files"] == 1
 
 
-async def test_mysql_latest_command_query_orders_admission_before_clock_and_run_identity(monkeypatch):
+@pytest.mark.parametrize("revision, path", [(None, "$.runs[2]"), (17, "$.upserts.runs[2]")])
+async def test_mysql_latest_command_query_orders_admission_before_clock_and_run_identity(monkeypatch, revision, path):
     from contextlib import asynccontextmanager
-    import json
     from unittest.mock import AsyncMock
     from sagents.v2.runtime.session.plugins.mysql.state import _MysqlSessionState
     from tests.sagents.v2.test_mysql_session_store_matrix import command, CONTEXT
@@ -502,7 +502,7 @@ async def test_mysql_latest_command_query_orders_admission_before_clock_and_run_
     store = _MysqlSessionState("mysql://unused/test")
     cursor = AsyncMock()
     expected = command("latest-admission")
-    cursor.fetchone.return_value = (json.dumps(expected.model_dump(mode="json")),)
+    cursor.fetchone.side_effect = [(revision, 3), (expected.model_dump_json(),)]
 
     @asynccontextmanager
     async def selected_session(session_id, context):
@@ -513,9 +513,46 @@ async def test_mysql_latest_command_query_orders_admission_before_clock_and_run_
     monkeypatch.setattr(store, "_history_query", selected_session)
     actual = await store.latest_authorized_session_command("project-session", CONTEXT)
     assert actual == expected
-    statement, params = cursor.execute.await_args.args
+    locate, fetch = cursor.execute.await_args_list
+    assert "start_command" not in locate.args[0]
+    assert "order by" not in fetch.args[0].lower()
+    args = (path + ".start_command", "project-session")
+    assert fetch.args[1] == (args if revision is None else (*args, revision))
+    statement, params = locate.args
     normalized = " ".join(statement.split()).lower()
     revisions = re.findall(r"(\w+) bigint path '\$\.accepted_session_revision'", normalized)
     assert len(revisions) == 2 and revisions[0] == revisions[1]
     assert f"order by {revisions[0]} desc, created_at desc, run_id desc limit 1" in normalized
     assert params == ("project-session", "project-session")
+
+
+def test_file_conflict_records_code_and_request_identity(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+    from app.v2.server.routers import exceptions
+    from sagents.v2.runtime.distributed.redis_coordination import coordination_error
+    from sagents.v2.runtime.observability.logs import StructuredLogger
+
+    records = []
+    logger = StructuredLogger(SimpleNamespace(write=records.append), "test")
+    monkeypatch.setattr(exceptions, "get_logger", lambda _: logger)
+    with TestClient(create_app(make_host(tmp_path))) as client:
+        setup_agent(client)
+        agent = client.headers["SAGE-AGENT-ID"]
+        assert _run(client, agent).status_code == 200
+        assert _run(client, agent, run_id="run-b").status_code == 200
+        path = f"/api/agents/{agent}/runs/thread-a/run-a/files"
+        stale = client.get(path, headers={**_headers(), "X-Request-ID": "old-run-poll"})
+
+        async def busy(*args, **kwargs):
+            raise coordination_error("Timed out", code="runtime.coordination_busy")
+
+        monkeypatch.setattr(conversations.access, "current_run_workspace", busy)
+        busy_response = client.get(path, headers={**_headers(), "X-Request-ID": "busy-poll"})
+        assert stale.status_code == busy_response.status_code == 409
+        assert stale.json()["error_detail"] == "stale_workspace"
+        assert busy_response.json()["error_detail"] == "runtime.coordination_busy"
+        assert [(r.request_id, r.attributes["error_code"]) for r in records] == [
+            ("old-run-poll", "server.external_runs.stale_workspace"), ("busy-poll", "runtime.coordination_busy"),
+        ]
+        assert all(r.attributes["path"] == path and r.attributes["agent_id"] == agent
+                   and r.attributes["thread_id"] == "thread-a" and r.run_id == "run-a" for r in records)

@@ -1407,3 +1407,41 @@ async def test_finish_retries_tree_deleted_during_last_scan_page(stores):
         assert not await reader._redis.sismember(pending, handle.session_id)
     assert await reader._redis.scard(pending) == len(unrelated)
     await writer._redis.srem(pending, *unrelated)
+
+
+async def test_file_command_queries_do_not_hold_mutation_guard_and_discard_stale_sql(stores, monkeypatch):
+    writer, reader = stores
+    writer.archive_batch_rows = 1
+    first = command("first", session_id="project")
+    run = (await writer.create_run(first, CONTEXT)).handle
+    await writer._archive_session(run.session_id)
+    query_entered = [asyncio.Event(), asyncio.Event()]
+    release = asyncio.Event()
+
+    async def exact(*args):
+        query_entered[0].set()
+        await release.wait()
+        return True, None  # A stale miss must also be discarded.
+
+    async def latest(*args):
+        query_entered[1].set()
+        await release.wait()
+        return first
+
+    monkeypatch.setattr(reader._archive, "_query_find_start_run", exact, raising=False)
+    monkeypatch.setattr(reader._archive, "latest_authorized_session_command", latest, raising=False)
+    lookups = asyncio.gather(reader.find_start_run("project", "first", CONTEXT),
+                             reader.latest_authorized_session_command("project", CONTEXT))
+    try:
+        await asyncio.wait_for(asyncio.gather(*(event.wait() for event in query_entered)), 5)
+        writer.coordination_wait_seconds = 0.2
+        await transition(writer, run.run_id, RunState.RUNNING, "execute")
+        await publish_preview(writer, run.run_id, "working")
+        await transition(writer, run.run_id, RunState.CANCELLED, "finish")
+        second = command("second", session_id="project")
+        await writer.create_run(second, CONTEXT)
+    finally:
+        release.set()
+        found, newest = await lookups
+    assert found[1] == first
+    assert newest == second

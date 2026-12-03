@@ -126,7 +126,7 @@ class RedisSessionCoordination:
             self._worker = asyncio.create_task(self._archive_loop())
 
     @asynccontextmanager
-    async def _guard(self, identity):
+    async def _guard(self, identity, operation="session_operation"):
         await self._ensure_ready()
         key = self._key("guard:" + identity)
         if any(guard.key == key for guard in self._guards.get()):
@@ -137,6 +137,8 @@ class RedisSessionCoordination:
             key,
             ttl_seconds=self.coordination_ttl_seconds,
             wait_seconds=self.coordination_wait_seconds,
+            operation=self._session_cache.operation_name or operation,
+            identity=identity,
         ) as guard:
             token = self._guards.set((*self._guards.get(), guard))
             try:
@@ -204,7 +206,7 @@ class RedisSessionCoordination:
         if sid is None:
             yield None
             return
-        async with self._guard("session:" + sid):
+        async with self._guard("session:" + sid, "indexed_reader"):
             names = ("revision", "archived_revision", "deleted")
             if through_sequence is not None:
                 names += ("archived_prefix",)
@@ -248,7 +250,7 @@ class RedisSessionCoordination:
             if reader is not None:
                 return await query(session_id, through_sequence, max_turns, max_bytes)
         key = self._session_key(session_id)
-        async with self._guard("session:" + session_id):
+        async with self._guard("session:" + session_id, "read_recent_context_window"):
             revision, archived, deleted, prefix = await self._redis.hmget(
                 key, ("revision", "archived_revision", "deleted", "archived_prefix"),
             )
@@ -340,7 +342,7 @@ class RedisSessionCoordination:
         if not callable(query):
             return None
         key = self._session_key(session_id)
-        async with self._guard("session:" + session_id):
+        async with self._guard("session:" + session_id, "read_indexed_session_page"):
             revision, archived, deleted, prefix, sequence = await self._redis.hmget(
                 key, ("revision", "archived_revision", "deleted", "archived_prefix", "last_sequence"),
             )
@@ -388,11 +390,58 @@ class RedisSessionCoordination:
                 (*page.events, *(RuntimeEvent.model_validate(suffix[n]) for n in sorted(suffix))), total, start,
             )
 
+    async def _read_archived_command(self, session_id, query, *args):
+        """Use SQL only while its acknowledged Redis generation remains current."""
+        from redis.exceptions import WatchError
+
+        if query is None:
+            return False, None
+        await self._ensure_ready()
+        key = self._session_key(session_id)
+        async with self._redis.pipeline() as pipe:
+            # WATCH is read-only here. Writers never wait for the SQL query.
+            # Watching the key also detects delete/restore at the same revision.
+            await pipe.watch(key)
+            revision, archived, deleted = await pipe.hmget(key, ("revision", "archived_revision", "deleted"))
+            if deleted == "1" or revision != archived:
+                return False, None
+            if revision is None and await pipe.sismember(self._key("resident"), session_id):
+                return False, None
+            result = None
+            try:
+                result = await query(session_id, *args)
+            except SageV2Error as exc:
+                # A concurrent delete/restore may have changed ownership.
+                error = exc
+            else:
+                error = None
+            pipe.multi()
+            pipe.exists(key)
+            try:
+                await pipe.execute()
+            except WatchError:
+                return False, None
+            if error is not None:
+                raise error
+            return True, result
+
+    async def _find_indexed_start_run(self, session_id, idempotency_key, context):
+        verified, lookup = await self._read_archived_command(
+            session_id, getattr(self._archive, "_query_find_start_run", None), idempotency_key, context,
+        )
+        return lookup if verified else (False, None)
+
+    @cached_session_operation
     async def latest_authorized_session_command(self, session_id, context):
-        async with self._indexed_reader("session_id", session_id) as reader:
-            if reader is not None:
-                return await reader.latest_authorized_session_command(session_id, context)
-        return await super().latest_authorized_session_command(session_id, context)
+        from sagents.v2.runtime.session.state import SessionStoreCoordinator
+
+        verified, command = await self._read_archived_command(
+            session_id, getattr(self._archive, "latest_authorized_session_command", None), context,
+        )
+        if verified:
+            return command
+        await self._ensure_session_loaded(session_id)
+        return await SessionStoreCoordinator.latest_authorized_session_command(self, session_id, context)
 
     @cached_session_operation
     async def read_interrupted_run_recovery_state(self, run_id):
@@ -406,7 +455,7 @@ class RedisSessionCoordination:
         if sid is None:
             return None
         key = self._session_key(sid)
-        async with self._guard("session:" + sid):
+        async with self._guard("session:" + sid, "read_interrupted_run_recovery_state"):
             revision, archived, deleted = await self._redis.hmget(
                 key, ("revision", "archived_revision", "deleted"),
             )
@@ -490,8 +539,8 @@ class RedisSessionCoordination:
                 or command.background_of_run_id
                 or command.session_concurrency_mode.value == "fork"
             ):
-                await stack.enter_async_context(self._guard("topology"))
-            await stack.enter_async_context(self._guard("start:" + identity))
+                await stack.enter_async_context(self._guard("topology", "create_run"))
+            await stack.enter_async_context(self._guard("start:" + identity, "create_run"))
             # Admission's key is global to the actor, including requests which
             # have not chosen a Session yet. Session revision CAS alone cannot
             # deduplicate two independently generated Session identities.
@@ -526,7 +575,7 @@ class RedisSessionCoordination:
             self._authorize_session_owner(None if owner == "null" else ActorRef.model_validate_json(owner), context)
             return
         if revision is None and callable(getattr(self._archive, "archived_cleanup_head", None)):
-            async with self._guard("session:" + session_id):
+            async with self._guard("session:" + session_id, "authorize_session_actor"):
                 if not await self._redis.exists(self._session_key(session_id)) and not await self._redis.sismember(self._key("resident"), session_id):
                     async with self._archive.session_guard(session_id):
                         head = await self._archive.archived_cleanup_head(session_id)
@@ -536,7 +585,7 @@ class RedisSessionCoordination:
         await super().authorize_session_actor(session_id, context)
 
     async def delete_session(self, session_id, *, context=None, expected_sessions=None):
-        async with self._guard("topology"):
+        async with self._guard("topology", "delete_session"):
             if context is not None or expected_sessions is not None:
                 # Conditional deletion needs the canonical tree/owner checks under
                 # the existing distributed and local Session operation guards.
@@ -555,7 +604,7 @@ class RedisSessionCoordination:
         # through the coordinator's full cleanup protocol.
         async with AsyncExitStack() as stack:
             for sid in ids:
-                await stack.enter_async_context(self._guard("session:" + sid))
+                await stack.enter_async_context(self._guard("session:" + sid, "delete_indexed_tree"))
             fields = ("revision", "cleanup_revision", "cleanup_lookups", "deleted", "commit_id", "activity_commit")
             headers = await _read_redis_fields_batched(
                 self, [("hmget", self._session_key(sid), fields) for sid in ids])
@@ -627,14 +676,14 @@ class RedisSessionCoordination:
             for scope in probe._start_idempotency:
                 identity = hashlib.sha256(_json(scope).encode()).hexdigest()
                 starts[identity] = (sid, scope)
-        async with self._guard("topology"), AsyncExitStack() as stack:
+        async with self._guard("topology", "restore_session_backup"), AsyncExitStack() as stack:
             # Admission acquires start guards before Session guards. Restoration
             # follows the same order and cannot overwrite a concurrently reused
             # global start key from an otherwise unrelated Session.
             for identity in sorted(starts):
-                await stack.enter_async_context(self._guard("start:" + identity))
+                await stack.enter_async_context(self._guard("start:" + identity, "restore_session_backup"))
             for sid in ids:
-                await stack.enter_async_context(self._guard("session:" + sid))
+                await stack.enter_async_context(self._guard("session:" + sid, "restore_session_backup"))
             for sid, scope in starts.values():
                 tenant_id, principal_type, principal_id, key = scope
                 actor = ActorRef(
@@ -848,7 +897,7 @@ class RedisSessionCoordination:
         # then read immutable delta fields without blocking live Run commits.
         key = self._session_key(sid)
         async with AsyncExitStack() as archive_stack:
-            async with self._guard("session:" + sid):
+            async with self._guard("session:" + sid, "archive_session"):
                 if not await self._redis.sismember(self._key("pending"), sid):
                     return
                 await archive_stack.enter_async_context(self._archive.session_guard(sid))
@@ -862,7 +911,7 @@ class RedisSessionCoordination:
             await self._write_archive_snapshot(sid, fields)
         # Release SQL before taking Redis again, so a concurrent restore which
         # owns Redis and waits for SQL cannot deadlock with acknowledgement.
-        async with self._guard("session:" + sid):
+        async with self._guard("session:" + sid, "archive_session"):
             await self._ack_archive_snapshot(sid, fields)
             current = await self._read_hot_header(key)
             if current.get("deleted") == "1":
@@ -887,7 +936,7 @@ class RedisSessionCoordination:
         # The publication below reloads and authorizes the Run under that guard.
         await self._ensure_resource_loaded("runs", "run_id", run_id)
         session_id = self._runs[run_id].session_id
-        async with self._guard("session:" + session_id):
+        async with self._guard("session:" + session_id, "publish_stream_preview"):
             key = self._key("previews:" + run_id)
             index = self._key("preview-events:" + run_id)
             epoch, stored, indexed = await self._redis.hmget(key, _PREVIEW_HEADER)
