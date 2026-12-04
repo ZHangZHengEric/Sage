@@ -8,6 +8,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 
 from sagents.v2.runtime.execution.ownership import (
+    delegation_branch_scope,
     is_lease_loss,
     require_execution_ownership,
 )
@@ -186,15 +187,18 @@ class MultiAgentCoordinator:
                         "child session belongs to a different agent",
                     )
 
-        async def one(task, descriptor):
-            async with self._concurrency_limiter.slot(context.actor.tenant_id):
-                result = await self.executor.run_child(
-                    descriptor,
-                    task,
-                    parent_run_id=parent_run_id,
-                    workspace_policy=self.workspace_policy,
-                    context=context,
-                )
+        active = set(range(len(batch.tasks)))
+
+        async def one(index, task, descriptor):
+            with delegation_branch_scope(active, index):
+                async with self._concurrency_limiter.slot(context.actor.tenant_id):
+                    result = await self.executor.run_child(
+                        descriptor,
+                        task,
+                        parent_run_id=parent_run_id,
+                        workspace_policy=self.workspace_policy,
+                        context=context,
+                    )
             async with self._session_lock:
                 if result.child_session_id is not None:
                     self._session_owners[result.child_session_id] = descriptor.agent_id
@@ -203,8 +207,8 @@ class MultiAgentCoordinator:
         async with self._concurrency_limiter.awaiting_children():
             settled = await asyncio.gather(
                 *(
-                    one(task, descriptor)
-                    for task, descriptor in zip(batch.tasks, descriptors, strict=True)
+                    one(index, task, descriptor)
+                    for index, (task, descriptor) in enumerate(zip(batch.tasks, descriptors, strict=True))
                 ),
                 return_exceptions=True,
             )

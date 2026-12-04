@@ -22,6 +22,37 @@ class ExecutionOwnership:
 _INLINE_DEFER: ContextVar[bool | None] = ContextVar("sage_inline_defer", default=None)
 
 
+# Each entry tracks the runnable siblings of one delegation ancestor.
+_DELEGATION_BRANCHES: ContextVar[tuple[tuple[set[int], int], ...]] = ContextVar(
+    "sage_delegation_branches", default=(),
+)
+
+
+@contextmanager
+def delegation_branch_scope(active: set[int], index: int):
+    token = _DELEGATION_BRANCHES.set((*_DELEGATION_BRANCHES.get(), (active, index)))
+    try:
+        yield
+    finally:
+        active.discard(index)
+        _DELEGATION_BRANCHES.reset(token)
+
+
+@contextmanager
+def model_retry_wait_scope():
+    """A branch in model backoff does not keep its sibling in the worker."""
+    branches = _DELEGATION_BRANCHES.get()
+    if not branches:
+        yield
+        return
+    active, index = branches[-1]
+    active.discard(index)
+    try:
+        yield
+    finally:
+        active.add(index)
+
+
 @contextmanager
 def deferred_work_scope(enabled: bool):
     token = _INLINE_DEFER.set(enabled)
@@ -31,13 +62,20 @@ def deferred_work_scope(enabled: bool):
         _INLINE_DEFER.reset(token)
 
 
-def can_defer_run(run_id: str) -> bool:
+def can_defer_run(run_id: str, *, model_retry: bool = False) -> bool:
     ownership = ACTIVE_OWNERSHIP.get()
     inline = _INLINE_DEFER.get()
     return bool(
         ownership is not None and not ownership.revoked
         and ownership.supports_deferred_work
         and (inline if inline is not None else ownership.run_id == run_id)
+        and (
+            not model_retry
+            or not any(
+                any(peer != index for peer in active)
+                for active, index in _DELEGATION_BRANCHES.get()
+            )
+        )
     )
 
 

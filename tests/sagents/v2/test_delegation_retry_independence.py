@@ -118,3 +118,63 @@ async def test_child_model_retry_progresses_before_sibling_returns(tmp_path, nes
             await asyncio.gather(task, return_exceptions=True)
         await app.close()
         await bindings.close()
+
+
+@pytest.mark.asyncio
+async def test_child_stage_continuation_still_defers_to_parent(tmp_path):
+    release_sibling = asyncio.Event()
+    sibling_started = asyncio.Event()
+
+    async def before_stream(role, request):
+        if role == "outsider":
+            sibling_started.set()
+            await release_sibling.wait()
+
+    models = Models({
+        "root": (delegate("maker", "outsider"),),
+        "maker": (("file_write", {"file_path": "result.txt", "content": "once"}),),
+    }, before_stream=before_stream)
+    app, bindings, _ = await open_app(tmp_path, models)
+    task = None
+    try:
+        maker_package = package("maker")
+        maker_definition = maker_package.agents["assistant"]
+        maker_definition = maker_definition.model_copy(update={
+            "budgets": maker_definition.budgets.model_copy(update={"max_steps": 1}),
+        })
+        maker = await app.load_agent(maker_package.model_copy(update={
+            "agents": {"assistant": maker_definition},
+        }))
+        outsider = await app.load_agent(package("outsider"))
+        children = {"maker": maker, "outsider": outsider}
+        root = await app.load_agent(package("root", tuple(children)), subagents=children)
+        task = asyncio.create_task(run(app, root, config=RunConfig(
+            automatic_stage_continuation=True, max_stages=2,
+        )))
+        await asyncio.wait_for(sibling_started.wait(), 10)
+
+        async def scheduled_stage():
+            for role, request in models.seen:
+                if role == "maker":
+                    events = await app.runtime.session_store.read_events(request.run_id)
+                    return next((event for event in events
+                                 if event.type == "step.retry_scheduled"
+                                 and event.data.state == "stage_scheduled"), None)
+            return None
+
+        await wait_until(scheduled_stage)
+        assert sum(role == "maker" for role, _ in models.seen) == 1
+        release_sibling.set()
+        parent, _ = await asyncio.wait_for(task, 10)
+        assert parent.state.value == "completed"
+        parent_events = await app.runtime.session_store.read_events(parent.run_id)
+        assert any(event.type == "step.retry_scheduled" and event.data.state == "delegation_wait"
+                   for event in parent_events)
+        assert sum(role == "maker" for role, _ in models.seen) == 2
+    finally:
+        release_sibling.set()
+        if task is not None and not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
+        await app.close()
+        await bindings.close()

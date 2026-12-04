@@ -237,12 +237,7 @@ class _DelegationMethods:
             )
             for index, value in enumerate(tasks, start=1)
         )
-        # Inline children have no independent scheduler lease. Deferring one
-        # returns it to the batch gather, so its retry cannot be scheduled until
-        # every sibling yields (possibly after the recovery deadline). Keep the
-        # existing control-aware recovery loop running in each child instead;
-        # its asynchronous backoff does not block siblings or the event loop.
-        with deferred_work_scope(False):
+        with deferred_work_scope(True):
             results = await self.coordinator.delegate(
                 DelegationBatch(tasks=values),
                 parent_run_id=invocation.call.owner_run_id,

@@ -20,6 +20,7 @@ from typing import cast
 from sagents.v2.runtime.execution.ownership import (
     can_defer_run,
     is_lease_loss,
+    model_retry_wait_scope,
     require_execution_ownership,
 )
 from sagents.v2.runtime.observability.timing import measure_framework_phase
@@ -517,7 +518,7 @@ class AgentLoopEngine:
                             await self.runtime.get_run(run.run_id), state,
                             new_id("step_preparation"), error, command, context,
                         )
-                        if can_defer_run(run.run_id):
+                        if can_defer_run(run.run_id, model_retry=True):
                             return run
                         return await self._drive(run, state, context)
                     return await self._fail(
@@ -1819,14 +1820,17 @@ class AgentLoopEngine:
             delay = max(0, (state.provider_retry_at - self.clock()).total_seconds())
             if budget.deadline is not None:
                 delay = min(delay, max(0, (budget.deadline - self.clock()).total_seconds()))
-            if delay > 0 and can_defer_run(run.run_id):
+            transient = state.model_recovery.pending_action == ModelRecoveryAction.RETRY_SAME_REQUEST
+            if delay > 0 and can_defer_run(run.run_id, model_retry=transient):
                 return _DriveIteration(run, state, empty_response_retries, context_overflow_retries, stop=True)
             if command.config.deadline_seconds is not None:
                 remaining = command.config.deadline_seconds - max(
                     0, (self.clock() - run.created_at).total_seconds()
                 )
                 delay = min(delay, max(0, remaining))
-            await self._wait_for_model_retry(run.run_id, delay)
+            deferred = await self._wait_for_model_retry(run.run_id, delay, transient=transient)
+            if deferred:
+                return _DriveIteration(run, state, empty_response_retries, context_overflow_retries, stop=True)
             current = await self.runtime.get_run(run.run_id)
             if current.state == RunState.SUSPEND_REQUESTED:
                 return _DriveIteration(await self._suspend_at_safe_point(current, state, context), state, empty_response_retries, context_overflow_retries, stop=True)
@@ -1862,7 +1866,10 @@ class AgentLoopEngine:
                 metadata={"model_failure": ModelFailure(kind=state.model_recovery.pending_kind or ModelFailureKind.UNKNOWN).model_dump(mode="json")})
             run, state, recovered = await self._recover_model_failure(run, state, None, error, command, context)
             return _DriveIteration(run, state, empty_response_retries, context_overflow_retries,
-                stop=not recovered or can_defer_run(run.run_id))
+                stop=not recovered or can_defer_run(
+                    run.run_id,
+                    model_retry=state.model_recovery.pending_action == ModelRecoveryAction.RETRY_SAME_REQUEST,
+                ))
         if state.model_recovery.pending_action == ModelRecoveryAction.REPAIR_REQUEST and state.rejected_input_characters is not None:
             request_compression = getattr(self.context_assembler, "request_compression", None)
             if callable(request_compression):
@@ -1981,7 +1988,7 @@ class AgentLoopEngine:
                     run, state = await self._schedule_provider_retry(
                         run, state, step_id, exc.info, command, context
                     )
-                    if can_defer_run(run.run_id):
+                    if can_defer_run(run.run_id, model_retry=True):
                         return _DriveIteration(run, state, empty_response_retries, context_overflow_retries, stop=True)
                     return _DriveIteration(run, state, empty_response_retries, context_overflow_retries)
                 return _DriveIteration(await self._fail(run, state, step_id, exc.info, context), state, empty_response_retries, context_overflow_retries, stop=True)
@@ -2037,7 +2044,10 @@ class AgentLoopEngine:
                         **exc.info.metadata, "request_characters": request_size}}), command, context
                 )
                 return _DriveIteration(run, state, empty_response_retries, context_overflow_retries,
-                    stop=not recovered or can_defer_run(run.run_id))
+                    stop=not recovered or can_defer_run(
+                    run.run_id,
+                    model_retry=state.model_recovery.pending_action == ModelRecoveryAction.RETRY_SAME_REQUEST,
+                ))
             except Exception as exc:
                 return _DriveIteration(await self._fail(run, state, step_id, RuntimeErrorInfo(code='model.provider_error', category=ErrorCategory.PROVIDER_PERMANENT, message=str(exc), safe_to_resume=True), context), state, empty_response_retries, context_overflow_retries, stop=True)
             finally:
@@ -2918,12 +2928,16 @@ class AgentLoopEngine:
         run, state, _ = await self._recover_model_failure(run, state, step_id, error, command, context)
         return run, state
 
-    async def _wait_for_model_retry(self, run_id, delay) -> None:
+    async def _wait_for_model_retry(self, run_id, delay, *, transient: bool) -> bool:
         until = asyncio.get_running_loop().time() + delay
-        while (remaining := until - asyncio.get_running_loop().time()) > 0:
-            await asyncio.sleep(min(0.1, remaining))
-            if (await self.runtime.get_run(run_id)).state != RunState.RUNNING:
-                return
+        with model_retry_wait_scope():
+            while (remaining := until - asyncio.get_running_loop().time()) > 0:
+                await asyncio.sleep(min(0.1, remaining))
+                if (await self.runtime.get_run(run_id)).state != RunState.RUNNING:
+                    return False
+                if transient and can_defer_run(run_id, model_retry=True):
+                    return True
+        return False
 
     async def _control_aware_model_events(self, stream, run, command, recovery_deadline=None) -> AsyncGenerator[tuple[ModelStreamEvent | None, RunSnapshot | None], None]:
         """Poll durable control/deadline state without cancelling socket reads."""
