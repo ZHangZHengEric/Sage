@@ -174,3 +174,16 @@ uses `https://api.you.com/mcp` and sends `Authorization: Bearer`. It is also an
 explicit host-side call demo. It does not change the built-in provider list,
 default search behavior, or fallback. Its page lists what is sent to the hosted
 service and links official MCP, authentication, rate-limit, and privacy docs.
+
+## Keyless WebRouter search example
+
+The [WebRouter example](../../examples/v2/WEBROUTER_SEARCH.md) starts WebRouter's
+local MCP server (`web-router-mcp`) over stdio and executes search and page
+extract through the v2 bridge without any API key. WebRouter falls back across
+several free search and extract tiers and names the service that answered. The
+server is installed in its own environment, and the example starts it with an
+empty temporary config home and WebRouter's key-file switches off, so no key
+from Sage's environment or working-directory `.env` reaches it; an explicit
+`--env-file` is the only way to add keys. It is also an explicit host-side call
+demo and does not change the built-in provider list, default search behavior, or
+fallback.

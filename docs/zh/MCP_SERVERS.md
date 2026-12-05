@@ -152,3 +152,12 @@ SDK 的 stdio 清理或抑制取消的自定义会话工厂可能超过宿主等
 `Authorization: Bearer`。该示例同样由宿主显式调用，不会改动内置 provider 列表、
 默认搜索行为或回退逻辑。示例页面说明了会发送到托管服务的内容，并链接了官方
 MCP、鉴权、速率限制与隐私说明。
+
+## 免 Key 的 WebRouter 搜索示例
+
+[WebRouter 示例](../../examples/v2/WEBROUTER_SEARCH.md)通过 stdio 启动 WebRouter 的本地
+MCP 服务（`web-router-mcp`），在不提供任何 API Key 的情况下，经 v2 桥接调用网页搜索和
+页面抓取。WebRouter 会在多个免费的搜索与抓取服务之间自动回退，并标明实际响应的服务。
+该服务安装在独立环境中；示例以空的临时配置目录启动它，并关闭 WebRouter 的密钥文件开关，
+因此 Sage 进程环境或工作目录 `.env` 中的密钥都不会传给它；只有显式传入 `--env-file`
+才会使用密钥。该示例同样由宿主显式调用，不会改动内置 provider 列表、默认搜索行为或回退逻辑。
