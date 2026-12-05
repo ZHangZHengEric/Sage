@@ -1,3 +1,14 @@
+---
+layout: default
+title: 按需工具搜索
+parent: 架构
+nav_order: 23
+lang: zh
+ref: v2-detail-sagents-v2-tool-search
+---
+
+{% include lang_switcher.html %}
+
 # 按需工具搜索
 
 `sage.tool-selection.search` 是可选工具选择策略。主模型调用 `tool_search` 后，下一请求直接获得命中工具的完整参数，无需辅助筛选模型或 `tool_expand_tools`。默认仍为 `llm`。
@@ -27,10 +38,9 @@ agent = AgentDefinition(
     tools=("file_read", "file_write"),
     direct_tools=("file_read",),
 )
-# selection 绑定 runtime.capabilities["tool.selection-policy"]。
 ```
 
-系统与 Agent 的策略页面只配置数量。具体直接工具在 Agent 的工具范围下选择，MCP 与普通工具使用同一选择范围。应用层可初始化默认名单；平台新建 Agent 将默认工具中的非定时任务工具直接展示，新增 MCP 工具也默认直接展示，用户可取消。
+将 `selection` 绑定到 `runtime.capabilities["tool.selection-policy"]`。系统与 Agent 的策略页面只配置数量。具体直接工具在 Agent 的工具范围下选择，MCP 与普通工具使用同一选择范围。应用层可初始化默认名单；平台新建 Agent 将默认工具中的非定时任务工具直接展示，新增 MCP 工具也默认直接展示，用户可取消。
 
 ## 搜索与上下文
 
