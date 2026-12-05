@@ -63,11 +63,26 @@ def recover(manifest, marker):
     subprocess.run(['docker', 'restart', '--time', '65', container_id], check=True, timeout=100)
 
 
-if __name__ == '__main__':
-    # Cutover and rollback own this same lock. Read the pointer only after acquiring it.
+def recover_current(pointer, marker):
+    # A healthy poll must not contend with the release tool's nonblocking lock.
+    release = json.loads(pointer.read_text())['release']
+    try:
+        container = inspect_container('sage-server-v2-' + release)
+    except subprocess.CalledProcessError:
+        if json.loads(pointer.read_text())['release'] != release:
+            return
+        raise
+    if not unresponsive(container, release):
+        return
     with RELEASE_LOCK.open('a') as lock:
         try:
             fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
         except BlockingIOError:
-            sys.exit(0)
-        recover(json.loads(Path(sys.argv[1]).read_text()), Path('/run/sage-v2-recovery/last-restart'))
+            return
+        current = json.loads(pointer.read_text())
+        if current['release'] == release:
+            recover(current, marker)
+
+
+if __name__ == '__main__':
+    recover_current(Path(sys.argv[1]), Path('/run/sage-v2-recovery/last-restart'))

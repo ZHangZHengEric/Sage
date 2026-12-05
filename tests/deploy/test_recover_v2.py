@@ -58,3 +58,21 @@ def test_recheck_incarnation_and_cooldown(monitor, container, monkeypatch, tmp_p
     monitor.recover(manifest, marker)
     restart.assert_called_once_with(['docker', 'restart', '--time', '65', 'backend-id'],
                                     check=True, timeout=100)
+
+
+def test_healthy_poll_skips_release_lock_and_stale_probe_cannot_restart(monitor, container, monkeypatch, tmp_path):
+    pointer = tmp_path / 'current.json'
+    pointer.write_text('{"release":"green"}')
+    lock = tmp_path / 'release.lock'
+    monkeypatch.setattr(monitor, 'RELEASE_LOCK', lock)
+    monkeypatch.setattr(monitor, 'inspect_container', lambda _: container)
+    recover = Mock()
+    monkeypatch.setattr(monitor, 'recover', recover)
+    container['State']['Health']['Status'] = 'healthy'
+    monitor.recover_current(pointer, tmp_path / 'marker')
+    assert not lock.exists()
+    container['State']['Health']['Status'] = 'unhealthy'
+    monkeypatch.setattr(monitor.fcntl, 'flock', lambda *_: pointer.write_text('{"release":"blue"}'))
+    monitor.recover_current(pointer, tmp_path / 'marker')
+    assert lock.exists()
+    recover.assert_not_called()
