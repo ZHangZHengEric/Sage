@@ -174,29 +174,37 @@ def test_settings_reject_invalid_logging_choices(
         ServerSettings.from_env(data_root=tmp_path)
 
 
-def test_main_preserves_server_logging_configuration(monkeypatch, tmp_path: Path):
+@pytest.fixture
+def server_configs(monkeypatch):
+    configs = []
+
+    def capture_run(server):
+        configs.append(server.config)
+        server.started = True
+
+    monkeypatch.setattr("app.v2.server.main.SageServer.run", capture_run)
+    return configs
+
+
+def test_main_preserves_server_logging_configuration(monkeypatch, tmp_path: Path, server_configs):
     monkeypatch.setenv("SAGE_SERVER_JWT_SECRET", "tests-only-32-byte-secret-abcdef012345")
     monkeypatch.setenv("SAGE_SERVER_MYSQL_URL", "mysql://sage@127.0.0.1/sage")
     monkeypatch.setenv("SAGE_SERVER_LOG_LEVEL", "warning")
-    captured = {}
     monkeypatch.setattr("app.v2.server.main.load_dotenv", lambda *args, **kwargs: None)
     monkeypatch.setattr("app.v2.server.main.create_app", lambda service: object())
-
-    def fake_run(application, **kwargs):
-        captured.update(kwargs)
-
-    monkeypatch.setattr("app.v2.server.main.uvicorn.run", fake_run)
 
     assert (
         main(["--data-root", str(tmp_path), "--host", "0.0.0.0", "--port", "9001"]) == 0
     )
-    assert captured["host"] == "0.0.0.0"
-    assert captured["port"] == 9001
-    assert captured["log_level"] == "warning"
-    assert captured["log_config"] is None
+    config, = server_configs
+    assert config.host == "0.0.0.0"
+    assert config.port == 9001
+    assert config.log_level == "warning"
+    assert config.log_config is None
+    assert config.timeout_graceful_shutdown == 15
 
 
-def test_main_loads_dotenv_from_package_root(tmp_path: Path, monkeypatch):
+def test_main_loads_dotenv_from_package_root(tmp_path: Path, monkeypatch, server_configs):
     env_file = tmp_path / ".env"
     env_file.write_text(
         "\n".join(
@@ -217,7 +225,6 @@ def test_main_loads_dotenv_from_package_root(tmp_path: Path, monkeypatch):
         "app.v2.server.main.create_app",
         lambda service: captured.setdefault("settings", service.settings),
     )
-    monkeypatch.setattr("app.v2.server.main.uvicorn.run", lambda *args, **kwargs: None)
 
     monkeypatch.setenv("SAGE_SERVER_LANGUAGE", "temporary")
     monkeypatch.delenv("SAGE_SERVER_LANGUAGE")
@@ -296,19 +303,14 @@ def test_login_sets_session_cookie(client: TestClient):
     assert logout.status_code == 200
 
 
-def test_create_app_wires_mysql(tmp_path: Path, monkeypatch):
+def test_create_app_wires_mysql(tmp_path: Path, monkeypatch, server_configs):
     monkeypatch.setenv("SAGE_SERVER_JWT_SECRET", "tests-only-32-byte-secret-abcdef012345")
     monkeypatch.setenv(
         "SAGE_SERVER_MYSQL_URL", "mysql://root:sage@127.0.0.1:3306/sage_v2"
     )
     monkeypatch.delenv("SAGE_SERVER_JAEGER_URL", raising=False)
-    captured = {}
-    monkeypatch.setattr(
-        "app.v2.server.main.uvicorn.run",
-        lambda app, **kwargs: captured.setdefault("app", app),
-    )
     assert main(["--data-root", str(tmp_path)]) == 0
-    app = captured["app"]
+    app = server_configs[0].app
     runtime = app.state.service
     assert runtime.database is not None
     assert runtime.database.name == "database"

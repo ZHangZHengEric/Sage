@@ -1,0 +1,10 @@
+[Unit]
+Description=Recover an unresponsive active Sage v2 backend
+After=docker.service
+
+[Service]
+Type=oneshot
+ExecStart=/usr/bin/python3 /opt/sage-release/deploy/recover_v2.py /opt/sage-release/current.json
+RuntimeDirectory=sage-v2-recovery
+RuntimeDirectoryPreserve=yes
+TimeoutStartSec=140

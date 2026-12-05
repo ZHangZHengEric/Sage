@@ -23,6 +23,7 @@ from app.v2.server.observability import (
     init_logging,
 )
 from app.v2.server.config.settings import ServerSettings
+from app.v2.server.shutdown import HTTP_DRAIN_SECONDS, SageServer, shutdown_phase
 
 
 def create_app(service: ServerHost) -> FastAPI:
@@ -49,7 +50,8 @@ def create_app(service: ServerHost) -> FastAPI:
             try:
                 await service.close()
             finally:
-                await database.stop()
+                with shutdown_phase("database"):
+                    await database.stop()
 
     app = FastAPI(
         title="Sage Server v2",
@@ -90,14 +92,22 @@ def main(argv: list[str] | None = None) -> int:
 
     database = Database(DatabaseSettings(url=settings.database_url()))
     service = ServerHost(settings, database=database)
-    uvicorn.run(
+    config = uvicorn.Config(
         create_app(service),
         host=settings.host,
         port=settings.port,
         log_level=settings.log_level,
         log_config=None,
+        timeout_graceful_shutdown=HTTP_DRAIN_SECONDS,
     )
-    return 0
+    if config.workers != 1:
+        parser.error("Sage Server expects a single worker per process")
+    server = SageServer(config)
+    try:
+        server.run()
+    except KeyboardInterrupt:
+        pass
+    return 0 if server.started else 3  # Uvicorn startup failure
 
 
 if __name__ == "__main__":

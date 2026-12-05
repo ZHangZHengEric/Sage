@@ -47,6 +47,7 @@ from app.v2.server.catalog.repository import CatalogStore, DatabaseCatalogStore
 from app.v2.server.skills.repository import DatabaseSkillStore, SkillStore
 from app.v2.server.conversations.repository import DatabaseThreadIndex, ThreadIndex
 from app.v2.server.storage import prepare_server_v2_storage
+from app.v2.server.shutdown import shutdown_phase
 from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
 
 LOGGER = get_logger(__name__)
@@ -434,32 +435,40 @@ class ServerHost:
     async def close(self) -> None:
         self._background_closing = True
         if self.rsi is not None:
-            await self.rsi.close()
+            with shutdown_phase("rsi"):
+                await self.rsi.close()
             self.rsi = None
         if self.im is not None:
-            await self.im.close()
-        await self.identity.close()
-        while self._tasks:
-            pending = tuple(self._tasks)
-            for task in pending:
-                task.cancel()
-            await asyncio.gather(*pending, return_exceptions=True)
-            self._tasks.difference_update(pending)
+            with shutdown_phase("im"):
+                await self.im.close()
+        with shutdown_phase("identity"):
+            await self.identity.close()
+        with shutdown_phase("background_tasks"):
+            while self._tasks:
+                pending = tuple(self._tasks)
+                for task in pending:
+                    task.cancel()
+                await asyncio.gather(*pending, return_exceptions=True)
+                self._tasks.difference_update(pending)
         # Stop acceptance/handoff before taking the product observer snapshot.
-        await self.execution.close()
+        with shutdown_phase("execution"):
+            await self.execution.close()
         # Managed applications share host Jobs and model pool: close them first.
         if self.agent_management is not None:
-            await self.agent_management.close()
+            with shutdown_phase("agent_management"):
+                await self.agent_management.close()
             self.agent_management = None
         self.package_queries = None
         self.conversations = None
         self.admin = None
         self.a2a = None
         if self._application is not None:
-            await self._application.close()
+            with shutdown_phase("application"):
+                await self._application.close()
         self._application = None
-        for index in self.skill_search_indexes.values():
-            await asyncio.to_thread(index.close)
+        with shutdown_phase("skill_indexes"):
+            for index in self.skill_search_indexes.values():
+                await asyncio.to_thread(index.close)
         self.skill_search_indexes.clear()
         self.im = None
         self.observability = None

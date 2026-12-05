@@ -1,0 +1,10 @@
+[Unit]
+Description=Check the active Sage v2 backend for liveness failures
+
+[Timer]
+OnBootSec=90
+OnUnitInactiveSec=30
+AccuracySec=2
+
+[Install]
+WantedBy=timers.target

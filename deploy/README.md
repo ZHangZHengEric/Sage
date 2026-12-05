@@ -72,6 +72,14 @@ V2 镜像自动创建 `sage-sandbox` 用户（UID/GID `10001:10001`），服务�
 Server 本地沙箱的预装前端测试环境、离线调用及隔离限制见
 [前端测试环境说明](images/frontend-test/README.md)。
 
+## withling 后端自动恢复
+
+Sage 收到停止信号后给 HTTP 连接 15 秒排空。进程的总退出期限为 60 秒，超时会向标准错误写出线程栈并退出，由 Docker 的 `restart: always` 拉起。
+
+withling 的 `sage-v2-recovery.timer` 每 30 秒检查当前发布。后端容器连续至少三次未通过 `/livez` 且宿主机直接复核失败时，巡检会重启该容器，给进程 65 秒退出。同一容器两次巡检重启至少间隔 10 分钟。巡检与切流使用同一把锁。数据库、Redis 和公网入口就绪状态仍由 `sage-v2-verify.timer` 独立检查。
+
+安装时将 `recover_v2.py` 放在宿主机 `release_v2.py` 旁，将本目录的 `sage-v2-recovery.service` 和 `sage-v2-recovery.timer` 安装到 `/etc/systemd/system/`，执行 `systemctl daemon-reload` 和 `systemctl enable --now sage-v2-recovery.timer`。可用 `journalctl -u sage-v2-recovery.service` 查阅重启记录。
+
 ## withling 蓝绿发布（包括后端热修复）
 
 统一使用 `release_v2.py`，不再单独替换在线后端容器。每个 release 创建独立 Compose 项目和网络，前后端名称及 Web upstream 从同一个 release ID 生成。需要 Linux、Python 3、Docker Compose v2、Caddy 和 root 权限。使用不可变镜像 tag（推荐 digest）；先在构建环境构建并将两份镜像放到部署主机。
