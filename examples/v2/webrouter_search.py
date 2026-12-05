@@ -1,9 +1,10 @@
 """Keyless search/extract through Sage's v2 MCP catalog and executor with WebRouter.
 
-Run from the repository root: python -m examples.v2.webrouter_search
+Run from an empty directory (see WEBROUTER_SEARCH.md):
+python -m examples.v2.webrouter_search
 This is an explicit host-side tool call demo, without a model or agent loop.
 WebRouter's MCP server runs locally over stdio in its own environment; it is not
-installed into Sage's environment (see WEBROUTER_SEARCH.md).
+installed into Sage's environment.
 """
 from __future__ import annotations
 
@@ -12,8 +13,8 @@ import asyncio
 import json
 import os
 import shutil
-import sys
 import tempfile
+from contextlib import asynccontextmanager
 from uuid import uuid4
 
 from mcp import ClientSession, StdioServerParameters
@@ -45,6 +46,10 @@ KEY_SOURCE_SWITCHES = {
 CONFIG_ROOT_VARS = ("HOME", "XDG_CONFIG_HOME", "APPDATA", "USERPROFILE")
 
 
+class KeySourceError(RuntimeError):
+    """The server is not the tested release, or its key report fails the check."""
+
+
 def server_env(config_home: str, env_file: str | None = None) -> dict[str, str]:
     """Environment for the server process: no inherited keys, an empty config home.
 
@@ -59,46 +64,85 @@ def server_env(config_home: str, env_file: str | None = None) -> dict[str, str]:
     return env
 
 
+def check_key_report(version: str, capabilities: str, env_file: str | None) -> list[str]:
+    """Fail closed unless the tested release reports keys only from ``env_file``.
+
+    ``capabilities`` is the text of WebRouter's ``web-router://capabilities``
+    resource. Its ``env`` field names the variables the server loaded from files
+    (``loaded``: name -> file) and from its environment (``from_environment``),
+    never their values. Returns the loaded variable names.
+    """
+    if version != TESTED_VERSION:
+        raise KeySourceError(
+            f"web-router-mcp reports version {version!r}; this example is tested "
+            f"only with {TESTED_VERSION}: {INSTALL_HINT}"
+        )
+    try:
+        env = json.loads(capabilities)["env"]
+        loaded, from_environment = env["loaded"], env["from_environment"]
+    except (ValueError, KeyError, TypeError) as exc:
+        raise KeySourceError("web-router-mcp did not report its key sources") from exc
+    if not isinstance(loaded, dict) or not isinstance(from_environment, list) or not all(
+        isinstance(item, str) for item in [*loaded, *loaded.values(), *from_environment]
+    ):
+        raise KeySourceError("web-router-mcp reported malformed key sources")
+    if from_environment:
+        raise KeySourceError(
+            f"web-router-mcp has keys in its environment: {', '.join(sorted(from_environment))}"
+        )
+    foreign = sorted(name for name, path in loaded.items() if path != env_file)
+    if foreign:
+        raise KeySourceError(
+            f"web-router-mcp loaded keys from outside --env-file: {', '.join(foreign)}"
+        )
+    return sorted(loaded)
+
+
+@asynccontextmanager
+async def checked_session(config: McpServerConfig):
+    """Open the server, check its key report on this same process, then hand it over.
+
+    ``McpToolPlugin`` opens one session for discovery and one per tool call, each
+    through this factory, so every process that discovers tools or serves a call
+    is checked before it receives a query.
+    """
+    parameters = StdioServerParameters(
+        command=config.command, args=list(config.args), env=dict(config.env),
+    )
+    refused = None
+    async with mcp_stdio.stdio_client(parameters) as (read, write), \
+            ClientSession(read, write) as session:
+        info = await asyncio.wait_for(session.initialize(), config.timeout_seconds)
+        resource = await asyncio.wait_for(
+            session.read_resource(CAPABILITIES_URI), config.timeout_seconds,
+        )
+        text = getattr(resource.contents[0], "text", None) if resource.contents else None
+        try:
+            check_key_report(info.serverInfo.version, text, config.env.get(ENV_FILE_VAR))
+        except KeySourceError as exc:
+            refused = exc  # raised once the process is closed, outside the SDK's task group
+        else:
+            yield session
+    if refused is not None:
+        raise refused
+
+
 def create_plugin(
     config_home: str,
     command: str = DEFAULT_COMMAND,
     args: tuple[str, ...] = (),
     env_file: str | None = None,
 ) -> McpToolPlugin:
-    """Keyless by default; the server reads keys only from an explicit env_file."""
-    return McpToolPlugin((McpServerConfig(
-        name="webrouter", protocol="stdio", command=command, args=args,
-        env=server_env(config_home, env_file),
-        timeout_seconds=STARTUP_TIMEOUT_SECONDS,
-        call_timeout_seconds=CALL_TIMEOUT_SECONDS,
-    ),))
-
-
-async def key_report(config: McpServerConfig) -> tuple[str, dict]:
-    """Ask the server itself, offline, for its version and the keys it loaded.
-
-    WebRouter's ``web-router://capabilities`` resource lists the key files it
-    searched, which ones it read and the variable names it loaded (never the
-    values). This starts the server once more with the same settings and makes
-    no web request.
-    """
-    parameters = StdioServerParameters(
-        command=config.command, args=list(config.args), env=dict(config.env),
+    """Keyless by default; the server may load keys only from an explicit env_file."""
+    return McpToolPlugin(
+        (McpServerConfig(
+            name="webrouter", protocol="stdio", command=command, args=args,
+            env=server_env(config_home, env_file),
+            timeout_seconds=STARTUP_TIMEOUT_SECONDS,
+            call_timeout_seconds=CALL_TIMEOUT_SECONDS,
+        ),),
+        session_factory=checked_session,
     )
-    try:
-        async with asyncio.timeout(config.timeout_seconds):
-            async with mcp_stdio.stdio_client(parameters) as (read, write), \
-                    ClientSession(read, write) as session:
-                info = await session.initialize()
-                resource = await session.read_resource(CAPABILITIES_URI)
-    except Exception as exc:
-        raise RuntimeError(f"could not start or query {config.command}: {exc!r}") from exc
-    return info.serverInfo.version, json.loads(resource.contents[0].text).get("env", {})
-
-
-def loaded_keys(report: dict) -> list[str]:
-    names = set(report.get("loaded") or {}) | set(report.get("from_environment") or [])
-    return sorted(names)
 
 
 def resolve_command(command: str) -> str:
@@ -121,21 +165,6 @@ async def run(
     results = []
     with tempfile.TemporaryDirectory(prefix="sage-webrouter-") as config_home:
         plugin = create_plugin(config_home, command, args, env_file)
-        version, report = await key_report(plugin.servers[0])
-        if version != TESTED_VERSION:
-            print(
-                f"warning: web-router-mcp {version} is not the tested version "
-                f"{TESTED_VERSION}; the key checks below still apply",
-                file=sys.stderr,
-            )
-        keys = loaded_keys(report)
-        if keys and not env_file:
-            raise RuntimeError(
-                "WebRouter loaded provider keys without --env-file "
-                f"({', '.join(keys)}); stopping before any search"
-            )
-        if keys:
-            print(f"Using keys from --env-file: {', '.join(keys)}", file=sys.stderr)
         run_id = str(uuid4())
         context = RequestContext(actor=ActorRef(
             principal_id="webrouter-example", principal_type=PrincipalType.USER,
