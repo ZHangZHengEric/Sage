@@ -178,12 +178,13 @@ service and links official MCP, authentication, rate-limit, and privacy docs.
 ## Keyless WebRouter search example
 
 The [WebRouter example](../../examples/v2/WEBROUTER_SEARCH.md) starts WebRouter's
-local MCP server (`web-router-mcp`) over stdio and executes search and page
-extract through the v2 bridge without any API key. WebRouter falls back across
-several free search and extract tiers and names the service that answered. The
-server is installed in its own environment, and the example starts it with an
-empty temporary config home and WebRouter's key-file switches off, so no key
-from Sage's environment or working-directory `.env` reaches it; an explicit
-`--env-file` is the only way to add keys. It is also an explicit host-side call
-demo and does not change the built-in provider list, default search behavior, or
-fallback.
+local MCP server (`web-router-mcp`, tested with `0.17.0`) over stdio and executes
+search and page extract through the v2 bridge without any API key. WebRouter
+falls back across several free search and extract tiers, Nimble first, and names
+the service that answered; the query or URL may be sent to each service it
+attempts. The server is a trusted local executable installed in its own
+environment. The example starts it with an empty temporary config home and
+WebRouter's key-file switches off, then asks the server which keys it loaded and
+stops if any were loaded without an explicit `--env-file`. Tool calls are bounded
+at 120 seconds. It is also an explicit host-side call demo and does not change
+the built-in provider list, default search behavior, or fallback.
