@@ -429,6 +429,10 @@ class SessionHistoryLedgerBuilder:
     def storage_base(self, run_id: str) -> tuple[ModelMessage, ...] | None:
         return self._storage_bases.get(run_id)
 
+    def release_history(self, run_id: str) -> None:
+        self._storage_bases.pop(run_id, None)
+        self._window_starts.pop(run_id, None)
+
     def restore_storage_base(self, run_id: str, base: tuple[ModelMessage, ...]) -> None:
         self._storage_bases[run_id] = base
         self._storage_bases.move_to_end(run_id)

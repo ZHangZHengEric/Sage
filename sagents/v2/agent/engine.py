@@ -11,6 +11,7 @@ import asyncio
 import hashlib
 import inspect
 import json
+import os
 from datetime import timedelta, datetime, timezone
 from dataclasses import dataclass
 from collections.abc import Callable, AsyncGenerator, Awaitable
@@ -26,6 +27,7 @@ from sagents.v2.runtime.execution.ownership import (
 from sagents.v2.runtime.observability.timing import measure_framework_phase
 from sagents.v2.contracts.conversation import order_tool_context
 from sagents.v2.agent.progress import inspection_progress, repeated_cycles, tool_cycle_fingerprint
+from sagents.v2.agent.checkpoint_history import CheckpointHistory
 from sagents.v2.agent.state import AgentLoopCheckpointCodec, AgentLoopCheckpointState
 from sagents.v2.agent.stream_batcher import StreamEventBatcher
 from sagents.v2.agent.model_recovery import (
@@ -363,6 +365,10 @@ class AgentLoopEngine:
         )
         self._last_skill_states: dict[str, dict] = {}
         self.runtime = runtime
+        self._checkpoint_history = CheckpointHistory(
+            runtime.session_store,
+            write_references=os.environ.get("SAGE_V2_CHECKPOINT_HISTORY_REFERENCES") == "1",
+        )
         self.model = model
         self.tool_catalog = tool_catalog
         self.tool_executor = tool_executor
@@ -862,7 +868,7 @@ class AgentLoopEngine:
                     and checkpoint.state.get("execution_checkpoint") is True
                     and "recovery_run_prefix" in checkpoint.state
                     and checkpoint.run_sequence <= run.last_run_sequence):
-                saved_state = AgentLoopCheckpointCodec.decode(checkpoint.state)
+                saved_state = await self._checkpoint_history.decode(checkpoint, context)
                 events = await read_current_events(checkpoint.run_sequence)
                 delta_only = (
                     saved_state.storage_history_base is not None
@@ -902,7 +908,7 @@ class AgentLoopEngine:
                     run.resolved_spec_hash,
                     checkpoint_hash=checkpoint.resolved_spec_hash,
                 )
-                state = saved_state or AgentLoopCheckpointCodec.decode(checkpoint.state)
+                state = saved_state or await self._checkpoint_history.decode(checkpoint, context)
                 if delta_only:
                     self.ledger_rebuilder.restore_storage_base(run_id, state.storage_history_base)
                     prefix = (*state.storage_history_base, *state.recovery_run_prefix)
@@ -1325,7 +1331,7 @@ class AgentLoopEngine:
                     message="checkpoint is not an Agent Loop checkpoint",
                 )
             )
-        state = AgentLoopCheckpointCodec.decode(checkpoint.state)
+        state = await self._checkpoint_history.decode(checkpoint, context)
         await self._restore_skill_state(
             run_id, checkpoint_state=state.skill_state, legacy=True
         )
@@ -4415,6 +4421,7 @@ class AgentLoopEngine:
         checkpoint, suspension = await self._checkpoint_records(
             run,
             state,
+            context,
             reason=SuspensionReason.INPUT_REQUIRED,
             interaction_id=interaction_id,
         )
@@ -5019,6 +5026,7 @@ class AgentLoopEngine:
         checkpoint, suspension = await self._checkpoint_records(
             run,
             pending_state,
+            context,
             reason=SuspensionReason.POLICY_HOLD,
             interaction_id=interaction_id,
         )
@@ -5072,6 +5080,7 @@ class AgentLoopEngine:
         checkpoint, suspension = await self._checkpoint_records(
             run,
             state,
+            context,
             reason=SuspensionReason.APPROVAL_REQUIRED,
             interaction_id=interaction_id,
         )
@@ -5154,6 +5163,7 @@ class AgentLoopEngine:
         checkpoint, suspension = await self._checkpoint_records(
             run,
             state.model_copy(update={"step_number": next_step}),
+            context,
             reason=SuspensionReason.INPUT_REQUIRED,
             interaction_id=interaction_id,
         )
@@ -5187,7 +5197,7 @@ class AgentLoopEngine:
         """Commit a manual-pause checkpoint between externally visible actions."""
 
         checkpoint, suspension = await self._checkpoint_records(
-            run, state, reason=SuspensionReason.MANUAL_PAUSE
+            run, state, context, reason=SuspensionReason.MANUAL_PAUSE
         )
         return await self.runtime.commit_suspension(
             run_id=run.run_id,
@@ -5198,7 +5208,7 @@ class AgentLoopEngine:
             idempotency_key=f"manual-suspend:{suspension.suspension_id}",
         )
 
-    async def _checkpoint_records(self, run, state, *, reason, interaction_id=None) -> tuple[Checkpoint, Suspension]:
+    async def _checkpoint_records(self, run, state, context, *, reason, interaction_id=None) -> tuple[Checkpoint, Suspension]:
         """Build matching Checkpoint/Suspension records for one atomic commit."""
 
         if self._checkpoint_skills and self.skill_loader is not None:
@@ -5208,8 +5218,8 @@ class AgentLoopEngine:
                 }
             )
         checkpoint_id = new_id("checkpoint")
-        checkpoint_state = AgentLoopCheckpointCodec.encode(
-            state.model_copy(update={"execution_checkpoint": False}),
+        checkpoint_state = await self._checkpoint_history.encode(
+            run.session_id, state.model_copy(update={"execution_checkpoint": False}), context,
             ledger_digest=self._ledger_digest(state.messages),
         )
         checkpoint = Checkpoint(
@@ -5516,6 +5526,9 @@ class AgentLoopEngine:
         """Best-effort cleanup after the durable Run reached a terminal state."""
 
         self._prepared_tool_selection_runs.discard(run_id)
+        release_history = getattr(self.ledger_rebuilder, "release_history", None)
+        if callable(release_history):
+            release_history(run_id)
         providers = (
             self.tool_selection_policy,
             self.tool_catalog,
@@ -5561,8 +5574,8 @@ class AgentLoopEngine:
                     update={"skill_state": snapshot}
                 )
             with measure_framework_phase("agent_checkpoint_encode"):
-                encoded = AgentLoopCheckpointCodec.encode(
-                    recovery_state.model_copy(update={"execution_checkpoint": True}),
+                encoded = await self._checkpoint_history.encode(
+                    run.session_id, recovery_state.model_copy(update={"execution_checkpoint": True}), context,
                     ledger_digest=ledger_digest or self._ledger_digest(recovery_state.messages),
                 )
             checkpoint = Checkpoint(

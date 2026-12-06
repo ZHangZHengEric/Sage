@@ -124,22 +124,24 @@ class AgentLoopCheckpointCodec:
     version = "agent-loop/4"
 
     @staticmethod
-    def encode(state: AgentLoopCheckpointState, *, ledger_digest: str) -> dict:
-        payload = state.model_dump(
-            mode="json",
-            exclude={
-                "messages",
-                "pending_tool_call",
-                "pending_tool_policy",
-                "pending_tool_phase",
-                "pending_tool_step_id",
-                "pending_tool_error",
-                "pending_tool_result",
-                "pending_child_interactions",
-                "retry_model_step",
-                "recovery_run_prefix",
-            },
-        )
+    def encode(
+        state: AgentLoopCheckpointState, *, ledger_digest: str, include_history_base: bool = True,
+    ) -> dict:
+        excluded = {
+            "messages",
+            "pending_tool_call",
+            "pending_tool_policy",
+            "pending_tool_phase",
+            "pending_tool_step_id",
+            "pending_tool_error",
+            "pending_tool_result",
+            "pending_child_interactions",
+            "retry_model_step",
+            "recovery_run_prefix",
+        }
+        if not include_history_base:
+            excluded.add("storage_history_base")
+        payload = state.model_dump(mode="json", exclude=excluded)
         payload["state_version"] = "4"
         payload["ledger_digest"] = ledger_digest
         if state.storage_history_base is None:

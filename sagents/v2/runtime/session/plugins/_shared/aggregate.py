@@ -5,12 +5,13 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from contextlib import contextmanager
 from operator import itemgetter
 from typing import Any
 from weakref import WeakValueDictionary
 
 from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
-from sagents.v2.runtime.session.aggregate import SessionAggregate
+from sagents.v2.runtime.session.aggregate import SessionAggregateReplay
 from sagents.v2.runtime.session.journal import (
     SessionAggregateSnapshotV2,
     SessionRowSnapshot,
@@ -397,57 +398,74 @@ class DurableAggregateCache:
 
     @staticmethod
     def _replay_mutations(compact, mutation_rows, revision, last_sequence):
-        try:
-            aggregate = SessionAggregate(
-                SessionAggregateSnapshotV2.model_validate(compact)
-            )
-            current_revision = aggregate.revision
-            revision_sequences = dict(aggregate.snapshot.sessions[0].revision_sequences)
+        replay = SessionJournalReplay(compact)
+        replay.apply_rows(mutation_rows)
+        return replay.finish(revision, last_sequence)
 
-            def mutations():
-                nonlocal current_revision
-                for next_revision, encoded in mutation_rows:
-                    if int(next_revision) != current_revision + 1:
-                        raise ValueError("non-contiguous Session mutation revisions")
-                    delta = dict(_decode_json(encoded))
-                    session_rows = delta.get("upserts", {}).get("sessions", ())
-                    if len(session_rows) != 1 or int(
-                        session_rows[0]["revision"]
-                    ) != int(next_revision):
-                        raise ValueError("Session mutation has an invalid head")
-                    head = SessionRowSnapshot.model_validate(session_rows[0])
-                    revision_sequences.update(head.revision_sequences)
-                    current_revision = int(next_revision)
-                    yield SessionStateDeltaMutation(**delta)
-
-            aggregate = aggregate.apply_many(mutations())
-            state = aggregate.snapshot.model_dump(mode="json")
-            state["sessions"][0]["revision_sequences"] = revision_sequences
-            if (
-                current_revision != revision
-                or state["sessions"][0]["last_sequence"] != last_sequence
-            ):
-                raise ValueError("Session head disagrees with its mutations")
-            return state
-        except (KeyError, TypeError, ValueError) as exc:
-            raise SessionStoreCorruptionError(
-                RuntimeErrorInfo(
-                    code="session_store.aggregate_corrupt",
-                    category=ErrorCategory.CORRUPT_STATE,
-                    message=f"SQL Session mutations are invalid: {exc}",
-                    safe_to_resume=False,
-                )
-            ) from exc
-
-    def _decode_session_rows(self, row, mutation_rows, event_rows):
-        payload = self._replay_mutations(
-            dict(_decode_json(row[0])), mutation_rows, int(row[1]), int(row[2])
-        )
-        payload["_mutation_count"] = len(mutation_rows)
+    @staticmethod
+    def _decode_event_rows(event_rows):
         run_events: dict[str, list[dict[str, Any]]] = {}
         # MySQL filesort can exhaust sort_buffer_size on a single large JSON
         # event. Order row references by the durable key in this decode worker.
         for run_id, _, event in sorted(event_rows, key=itemgetter(0, 1)):
             run_events.setdefault(run_id, []).append(_decode_json(event))
-        payload["run_events"] = run_events
-        return payload
+        return run_events
+
+
+
+@contextmanager
+def _validate_journal():
+    try:
+        yield
+    except (KeyError, TypeError, ValueError) as exc:
+        raise SessionStoreCorruptionError(
+            RuntimeErrorInfo(
+                code="session_store.aggregate_corrupt",
+                category=ErrorCategory.CORRUPT_STATE,
+                message=f"Session mutations are invalid: {exc}",
+                safe_to_resume=False,
+            )
+        ) from exc
+
+
+class SessionJournalReplay:
+    def __init__(self, compact):
+        with _validate_journal():
+            snapshot = SessionAggregateSnapshotV2.model_validate(_decode_json(compact))
+            head, = snapshot.sessions
+            self.replay = SessionAggregateReplay(snapshot)
+            self.session_id = head.session_id
+            self.revision = head.revision
+            self.last_sequence = head.last_sequence
+            self.revision_sequences = dict(head.revision_sequences)
+            self.count = 0
+
+    def apply_rows(self, rows):
+        with _validate_journal():
+            for revision, encoded in rows:
+                revision = int(revision)
+                if revision != self.revision + 1:
+                    raise ValueError("non-contiguous Session mutation revisions")
+                delta = dict(_decode_json(encoded))
+                head, = delta.get("upserts", {}).get("sessions", ())
+                head = SessionRowSnapshot.model_validate(head)
+                if head.revision != revision or head.session_id != self.session_id:
+                    raise ValueError("Session mutation has an invalid head")
+                self.replay.apply(SessionStateDeltaMutation(**delta))
+                self.revision_sequences.update(head.revision_sequences)
+                self.revision = revision
+                self.last_sequence = head.last_sequence
+                self.count += 1
+
+    def finish(self, revision, last_sequence):
+        with _validate_journal():
+            if self.revision != revision or self.last_sequence != last_sequence:
+                raise ValueError("Session head disagrees with its mutations")
+            state = self.replay.finish().snapshot.model_dump(mode="json")
+            head, = state["sessions"]
+            if (head["session_id"], head["revision"], head["last_sequence"]) != (
+                self.session_id, revision, last_sequence,
+            ):
+                raise ValueError("Replayed Session head disagrees with its mutations")
+            head["revision_sequences"] = self.revision_sequences
+            return state

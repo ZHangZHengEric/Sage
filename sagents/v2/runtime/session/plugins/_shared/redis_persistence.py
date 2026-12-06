@@ -26,7 +26,7 @@ from sagents.v2.contracts.run_state import RunState, TERMINAL_RUN_STATES
 from sagents.v2.runtime.observability.logs import get_logger
 from sagents.v2.runtime.observability.timing import record_framework_phase
 from .aggregate import (
-    _DEFER_TERMINAL_EVENT_COUNT, _LARGE_AGGREGATE_EVENT_COUNT, _aggregate_json_parts, _has_large_event_history, _json,
+    SessionJournalReplay, _DEFER_TERMINAL_EVENT_COUNT, _LARGE_AGGREGATE_EVENT_COUNT, _aggregate_json_parts, _has_large_event_history, _json,
     _principal_lookup_key,
 )
 from .redis_heads import RedisManagedSessionHeads
@@ -753,18 +753,39 @@ class RedisSessionPersistence(RedisArchiveProtocol, RedisManagedSessionHeads):
             decoded.append((number, delta))
         return self._replay_mutations(payload, decoded, revision, last_sequence)
 
-    async def _fetch_session(self, sid, *, initial_header=None):
-        key = self._session_key(sid)
-        fields = (
-            await self._read_hot(key)
-            if initial_header is None else await self._read_hot(key, initial_header=initial_header)
+    async def _replay_hot(self, key, *, initial_header=None):
+        """Replay immutable delta pages and retry if a compactor replaced their base."""
+        for attempt in range(5):
+            fields = initial_header if attempt == 0 and initial_header is not None else await self._read_hot_header(key)
+            if fields.get("deleted") == "1" or "revision" not in fields:
+                return fields, None
+            base = await self._read_snapshot_base(key, fields)
+            if base is None:
+                continue
+            replay = await asyncio.to_thread(SessionJournalReplay, base)
+            del base
+            revision = int(fields["revision"])
+            first = replay.revision + 1
+            for start in range(first, revision + 1, 8):
+                revisions = range(start, min(start + 8, revision + 1))
+                rows = await self._read_hash_fields(key, [f"d:{number}" for number in revisions])
+                if any(row is None for row in rows):
+                    break
+                await asyncio.to_thread(replay.apply_rows, zip(revisions, rows, strict=True))
+                del rows
+            current = await self._redis.hmget(key, ("base_snapshot", "base_revision", "deleted"))
+            if replay.revision == revision and current == [
+                fields.get("base_snapshot"), fields.get("base_revision"), fields.get("deleted"),
+            ]:
+                return fields, await asyncio.to_thread(replay.finish, revision, int(fields["last_sequence"]))
+        raise self._conflict(
+            "session.revision_conflict", "Redis Session base changed during loading"
         )
+
+    async def _fetch_session(self, sid, *, initial_header=None):
+        fields, payload = await self._replay_hot(self._session_key(sid), initial_header=initial_header)
         if fields:
-            return (
-                None
-                if fields.get("deleted") == "1"
-                else await asyncio.to_thread(self._decode_hot, fields)
-            )
+            return payload
         if await self._redis.sismember(self._key("resident"), sid):
             raise self._storage_error(
                 f"Unarchived Redis Session data is missing: {sid}"
@@ -775,35 +796,26 @@ class RedisSessionPersistence(RedisArchiveProtocol, RedisManagedSessionHeads):
         return await self._seed_archived_session(sid, payload)
 
     async def _fetch_sessions(self, session_ids):
-        from sagents.v2.runtime.session.plugins._shared.redis_metadata import (
-            read_redis_metadata_batch,
-        )
-
         await self._ensure_ready()
-        ids = tuple(dict.fromkeys(session_ids))
-        result = {}
-        for start in range(0, len(ids), 128):
-            batch = ids[start : start + 128]
-            snapshots = await read_redis_metadata_batch(self, batch)
-            absent = [sid for sid, fields in snapshots.items() if not fields]
-            if absent:
-                resident = await self._redis.smismember(self._key("resident"), absent)
-                for sid, hot in zip(absent, resident):
-                    if hot:
-                        raise self._storage_error(
-                            f"Unarchived Redis Session data is missing: {sid}"
-                        )
-            for sid, fields in snapshots.items():
-                if fields and fields.get("deleted") != "1":
-                    result[sid] = await asyncio.to_thread(self._decode_hot, fields)
-            if absent:
-                archived = await self._archive._fetch_sessions(absent)
-                for sid, payload in archived.items():
-                    # A later commit requires a published Redis revision. Reuse
-                    # the existing CAS publication, including deletion checks.
-                    loaded = await self._seed_archived_session(sid, payload)
-                    if loaded is not None:
-                        result[sid] = loaded
+        result, absent = {}, []
+        for sid in dict.fromkeys(session_ids):
+            fields, payload = await self._replay_hot(self._session_key(sid))
+            if payload is not None:
+                result[sid] = payload
+            elif not fields:
+                absent.append(sid)
+        if absent:
+            resident = await self._redis.smismember(self._key("resident"), absent)
+            for sid, hot in zip(absent, resident, strict=True):
+                if hot:
+                    raise self._storage_error(
+                        f"Unarchived Redis Session data is missing: {sid}"
+                    )
+            archived = await self._archive._fetch_sessions(absent)
+            for sid, payload in archived.items():
+                loaded = await self._seed_archived_session(sid, payload)
+                if loaded is not None:
+                    result[sid] = loaded
         return result
 
     async def _seed_archived_session(self, sid, payload):
@@ -873,12 +885,8 @@ class RedisSessionPersistence(RedisArchiveProtocol, RedisManagedSessionHeads):
                 return payload
         else:
             await self._redis.delete(snapshot_key)
-        fields = await self._read_hot(key)
-        return (
-            None
-            if not fields or fields.get("deleted") == "1"
-            else await asyncio.to_thread(self._decode_hot, fields)
-        )
+        _, latest = await self._replay_hot(key)
+        return latest
 
     async def _ensure_sessions_loaded(self, session_ids):
         await self._ensure_ready()

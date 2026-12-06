@@ -12,6 +12,7 @@ from .aggregate import (
     _decode_json,
     _principal_lookup_key,
     SessionStoreCorruptionError,
+    SessionJournalReplay,
 )
 from .cache import cached_session_operation
 from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
@@ -577,50 +578,73 @@ class SqlSessionPersistence(SqlSessionCommit, SqlRunReads):
                 row = await cursor.fetchone()
                 if row is None:
                     return None
-                await cursor.execute(
-                    f"""
-                    SELECT revision, mutation FROM {self._table("session_mutations")}
-                    WHERE session_id = %s ORDER BY revision
-                    """,
-                    (session_id,),
+                return await self._load_session_row(
+                    cursor, session_id, row, validate_events=validate_events,
+                    defer_terminal_events=defer_terminal_events,
+                    resident_runs=resident_runs, execution_view=execution_view,
                 )
-                mutation_rows = await cursor.fetchall()
-                event_count = int(row[2])
-                if (event_count >= _LARGE_AGGREGATE_EVENT_COUNT
-                        or defer_terminal_events and event_count >= _DEFER_TERMINAL_EVENT_COUNT):
-                    payload = await asyncio.to_thread(
-                        self._decode_session_rows, row, mutation_rows, (),
-                    )
-                    del mutation_rows
-                    if defer_terminal_events and payload["sessions"][0].get("owner") is not None:
-                        terminal = {state.value for state in TERMINAL_RUN_STATES}
-                        retained = resident_runs or set()
-                        deferred = [
-                            run["run_id"] for run in payload["runs"]
-                            if run["state"] in terminal and run["run_id"] not in retained
-                        ]
-                        if deferred:
-                            payload["_deferred_run_events"] = deferred
-                            if execution_view and row[3]:
-                                payload["_deferred_command_receipts"] = True
-                    # The default drivers buffer a full SQL result. Read each
-                    # Run by its indexed sequence to avoid a second, unbounded
-                    # buffer of raw history beside the reconstructed state.
-                    await self._load_session_event_pages(
-                        cursor, session_id, payload, validate_events=validate_events,
-                    )
-                    return payload
-                await cursor.execute(
-                    f"""
-                    SELECT run_id, run_sequence, event FROM {self._table("run_events")}
-                    WHERE session_id = %s
-                    """,
-                    (session_id,),
+
+    async def _replay_sql_journal(self, cursor, session_id, compact, through_revision):
+        replay = await asyncio.to_thread(SessionJournalReplay, compact)
+        while replay.revision < through_revision:
+            page_end = min(replay.revision + 32, through_revision)
+            await cursor.execute(
+                f"SELECT revision, mutation FROM {self._table('session_mutations')} "
+                "WHERE session_id = %s AND revision > %s AND revision <= %s ORDER BY revision",
+                (session_id, replay.revision, page_end),
+            )
+            rows = await cursor.fetchall()
+            if not rows:
+                break  # finish() reports a missing journal suffix.
+            await asyncio.to_thread(replay.apply_rows, rows)
+            del rows
+        return replay
+
+    async def _load_session_row(
+        self, cursor, session_id, row, *, validate_events=False,
+        defer_terminal_events=False, resident_runs=None, execution_view=False,
+    ):
+        revision, event_count = int(row[1]), int(row[2])
+        replay = await self._replay_sql_journal(cursor, session_id, row[0], revision)
+        payload = await asyncio.to_thread(replay.finish, revision, event_count)
+        payload["_mutation_count"] = replay.count
+        payload["run_events"] = {}
+        del replay
+        if payload["sessions"][0]["session_id"] != session_id:
+            raise SessionStoreCorruptionError(
+                RuntimeErrorInfo(
+                    code="session_store.aggregate_corrupt",
+                    category=ErrorCategory.CORRUPT_STATE,
+                    message="SQL Session snapshot identity disagrees with its row",
+                    safe_to_resume=False,
                 )
-                event_rows = await cursor.fetchall()
-        return await asyncio.to_thread(
-            self._decode_session_rows, row, mutation_rows, event_rows
+            )
+        paged = event_count >= _LARGE_AGGREGATE_EVENT_COUNT or (
+            defer_terminal_events and event_count >= _DEFER_TERMINAL_EVENT_COUNT
         )
+        if paged:
+            if defer_terminal_events and payload["sessions"][0].get("owner") is not None:
+                retained = resident_runs or set()
+                deferred = [
+                    run["run_id"] for run in payload["runs"]
+                    if run["state"] in TERMINAL_RUN_STATES and run["run_id"] not in retained
+                ]
+                if deferred:
+                    payload["_deferred_run_events"] = deferred
+                    if execution_view and row[3]:
+                        payload["_deferred_command_receipts"] = True
+            await self._load_session_event_pages(
+                cursor, session_id, payload, validate_events=validate_events,
+            )
+        else:
+            await cursor.execute(
+                f"SELECT run_id, run_sequence, event FROM {self._table('run_events')} "
+                "WHERE session_id = %s",
+                (session_id,),
+            )
+            rows = await cursor.fetchall()
+            payload["run_events"] = await asyncio.to_thread(self._decode_event_rows, rows)
+        return payload
 
     async def _load_session_event_pages(
         self, cursor, session_id, payload, *, validate_events, measure_bytes=False,
@@ -658,60 +682,21 @@ class SqlSessionPersistence(SqlSessionCommit, SqlRunReads):
         return byte_count
 
     async def _fetch_sessions(self, session_ids) -> dict[str, dict[str, Any]]:
-        """Read canonical aggregates with three SELECTs per 128 Session IDs."""
+        """Read canonical aggregates within a shared SQL snapshot."""
         ids = tuple(dict.fromkeys(session_ids))
-        result = {}
         if not ids:
-            return result
+            return {}
+        result = {}
         async with self._reader_connection() as connection:
+            await self._begin_snapshot(connection)
             async with connection.cursor() as cursor:
-                await self._begin_snapshot(connection)
-                for start in range(0, len(ids), 128):
-                    batch = ids[start : start + 128]
-                    marks = ",".join(["%s"] * len(batch))
+                for sid in ids:
                     await cursor.execute(
-                        f"SELECT session_id, compact_state, revision, last_sequence "
-                        f"FROM {self._table('sessions')} WHERE session_id IN ({marks})",
-                        batch,
+                        f"SELECT compact_state, revision, last_sequence FROM {self._table('sessions')} "
+                        "WHERE session_id = %s",
+                        (sid,),
                     )
-                    bases = await cursor.fetchall()
-                    await cursor.execute(
-                        f"SELECT session_id, revision, mutation FROM {self._table('session_mutations')} "
-                        f"WHERE session_id IN ({marks}) ORDER BY session_id, revision",
-                        batch,
-                    )
-                    mutations = await cursor.fetchall()
-                    await cursor.execute(
-                        f"SELECT session_id, run_id, run_sequence, event FROM {self._table('run_events')} "
-                        f"WHERE session_id IN ({marks})",
-                        batch,
-                    )
-                    events = await cursor.fetchall()
-
-                    def decode():
-                        mutation_rows, event_rows = {}, {}
-                        for sid, revision, mutation in mutations:
-                            mutation_rows.setdefault(sid, []).append(
-                                (revision, mutation)
-                            )
-                        for sid, rid, sequence, event in events:
-                            event_rows.setdefault(sid, []).append((rid, sequence, event))
-                        decoded = {}
-                        for sid, *row in bases:
-                            payload = self._decode_session_rows(
-                                row, mutation_rows.get(sid, ()), event_rows.get(sid, ())
-                            )
-                            if payload["sessions"][0]["session_id"] != sid:
-                                raise SessionStoreCorruptionError(
-                                    RuntimeErrorInfo(
-                                        code="session_store.aggregate_corrupt",
-                                        category=ErrorCategory.CORRUPT_STATE,
-                                        message="SQL Session snapshot identity disagrees with its row",
-                                        safe_to_resume=False,
-                                    )
-                                )
-                            decoded[sid] = payload
-                        return decoded
-
-                    result.update(await asyncio.to_thread(decode))
+                    row = await cursor.fetchone()
+                    if row is not None:
+                        result[sid] = await self._load_session_row(cursor, sid, row)
         return result
