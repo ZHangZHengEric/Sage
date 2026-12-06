@@ -1957,11 +1957,11 @@ async def test_delete_rechecks_child_admitted_between_tree_discovery_and_locks(t
     operation = store._session_operation
 
     @asynccontextmanager
-    async def pause_delete(*session_ids):
+    async def pause_delete(*session_ids, **options):
         if session_ids == (root.session_id,) and not discovered.is_set():
             discovered.set()
             await resume.wait()
-        async with operation(*session_ids):
+        async with operation(*session_ids, **options):
             yield
 
     try:

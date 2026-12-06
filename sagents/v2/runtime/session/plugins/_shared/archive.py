@@ -3,7 +3,7 @@
 import asyncio
 from sagents.v2.contracts.run_state import TERMINAL_RUN_STATES
 from .aggregate import _json, _decode_json, _LOCATION_KINDS, _principal_lookup_key, _reference_command_events
-from . import archive_history_index
+import sagents.v2.runtime.session.plugins._shared.archive_history_index as archive_history_index
 
 NAMESPACE = "sage.workspace.lifecycle.v1"
 _COMPACT_ARCHIVE_EVERY = 16
@@ -180,33 +180,40 @@ class SqlSessionArchive:
             try:
                 async with connection.cursor() as cursor:
                     await cursor.execute(
-                        f"SELECT revision, {self._compact_revision_expression()} "
-                        f"FROM {self._table('sessions')} src WHERE session_id = %s FOR UPDATE",
+                        f"SELECT revision FROM {self._table('sessions')} WHERE session_id = %s FOR UPDATE",
                         (sid,),
                     )
                     row = await cursor.fetchone()
                     if row is None:
                         raise ValueError("Session archive base is missing")
                     current = int(row[0])
-                    compact_revision = int(row[1])
-                    index = await self._read_archive_history_index(cursor, sid, current)
-                    await cursor.execute(
-                        f"SELECT value FROM {self._table('derived_state')} WHERE session_id = %s AND namespace = %s AND {self.key_column} = 'runs'",
-                        (sid, NAMESPACE),
+                    compact_revision = await self._archive_replay_boundary(cursor, sid, current)
+                    index = await self._read_archive_history_index(
+                        cursor, sid, current, key=archive_history_index.RECENT_KEY,
                     )
-                    cached = await cursor.fetchone()
-                    projection = _decode_json(cached[0]) if cached else None
-                    states = (
-                        dict(projection["states"])
-                        if (
-                            isinstance(projection, dict)
-                            and projection.get("revision") == current
-                            and isinstance(projection.get("states"), dict)
+                    if not archive_history_index.can_extend_recent(index, prepared, current):
+                        index = await self._read_archive_history_index(cursor, sid, current)
+                    patch_states = self.json_type == "JSON" and bool(index and index.get("suffix_only"))
+                    if patch_states:
+                        states = {}
+                    else:
+                        await cursor.execute(
+                            f"SELECT value FROM {self._table('derived_state')} WHERE session_id = %s AND namespace = %s AND {self.key_column} = 'runs'",
+                            (sid, NAMESPACE),
                         )
-                        else None
-                    )
+                        cached = await cursor.fetchone()
+                        projection = _decode_json(cached[0]) if cached else None
+                        states = (
+                            dict(projection["states"])
+                            if (
+                                isinstance(projection, dict)
+                                and projection.get("revision") == current
+                                and isinstance(projection.get("states"), dict)
+                            )
+                            else None
+                        )
                     initial_revision = current
-                    closed_run = False
+                    closed_revision = None
                     mutations_to_insert = []
                     last_head = None
                     for revision, head, delta, encoded, events, removed, facts in prepared:
@@ -254,12 +261,13 @@ class SqlSessionArchive:
                                 ),
                             )
                         current, last_head = revision, head
-                        closed_run = closed_run or any(
+                        if any(
                             row.get("state") in TERMINAL_RUN_STATES
                             for collection in ("upserts", "patches")
                             for row in delta[collection].get("runs", ())
                             if "state" in row
-                        )
+                        ):
+                            closed_revision = revision
                         if index is not None:
                             archive_history_index.advance(index, current, delta, facts, removed)
                         if states is not None:
@@ -285,15 +293,32 @@ class SqlSessionArchive:
                                 last_head["last_sequence"], self._storage_datetime(last_head["updated_at"]), sid,
                             ),
                         )
-                    if states is not None:
-                        await self._write_workspace_projection(
-                            cursor, sid, current, states
+                    if patch_states and current > initial_revision:
+                        # can_extend_recent excluded deletions. Only transfer
+                        # changed states and preserve the complete roster in SQL.
+                        await cursor.execute(
+                            f"UPDATE {self._table('derived_state')} "
+                            "SET value = JSON_MERGE_PATCH(value, CAST(%s AS JSON)) "
+                            f"WHERE session_id = %s AND namespace = %s AND {self.key_column} = 'runs' "
+                            "AND CAST(value->>'$.revision' AS UNSIGNED) = %s",
+                            (_json({"revision": current, "states": states}), sid, NAMESPACE, initial_revision),
                         )
+                    elif states is not None and not patch_states:
+                        await self._write_workspace_projection(cursor, sid, current, states)
                     if current > initial_revision:
                         journal_size = current - compact_revision
-                        if journal_size >= _COMPACT_ARCHIVE_EVERY or closed_run and head["last_sequence"] >= 512:
-                            through_revision = min(current, compact_revision + _MAX_ARCHIVE_COMPACTION_REVISIONS)
-                            await self._compact_archive_metadata(cursor, sid, current, through_revision)
+                        if journal_size >= _COMPACT_ARCHIVE_EVERY or closed_revision and last_head["last_sequence"] >= 512:
+                            # A batch may contain acceptance of the next Run.
+                            # Keep that mutable suffix outside the archived prefix.
+                            through_revision = min(closed_revision or current, compact_revision + _MAX_ARCHIVE_COMPACTION_REVISIONS)
+                            appended = await self._compact_serial_suffix(
+                                cursor, sid, current, compact_revision, through_revision,
+                            )
+                            if not appended:
+                                durable = await SqlSessionArchive._archive_replay_boundary(self, cursor, sid, current)
+                                await self._compact_archive_metadata(
+                                    cursor, sid, current, min(through_revision, durable + _MAX_ARCHIVE_COMPACTION_REVISIONS),
+                                )
                         if index is None:
                             # Backfill once during archival even if a legacy
                             # metadata journal exceeds the compaction budget.
@@ -313,6 +338,17 @@ class SqlSessionArchive:
                 await connection.rollback()
                 raise
 
+    async def _archive_replay_boundary(self, cursor, sid, current):
+        # The first journal row follows the compact snapshot immediately.
+        await cursor.execute(
+            f"SELECT MIN(revision) FROM {self._table('session_mutations')} WHERE session_id = %s", (sid,),
+        )
+        first, = await cursor.fetchone()
+        return int(first) - 1 if first is not None else current
+
+    async def _compact_serial_suffix(self, cursor, sid, revision, compact_revision, through_revision):
+        return False
+
     async def _compact_archive_metadata(self, cursor, sid, revision, through_revision):
         await cursor.execute(
             f"SELECT compact_state FROM {self._table('sessions')} WHERE session_id = %s", (sid,),
@@ -322,11 +358,11 @@ class SqlSessionArchive:
         if not replay.count and replay.revision >= through_revision:
             return None
 
-        def compact_prefix():
+        def compact_prefix(replay):
             compact = self._compact_state(replay.finish(through_revision, replay.last_sequence))
             return compact, _json(compact)
 
-        compact, compact_json = await asyncio.to_thread(compact_prefix)
+        compact, compact_json = await asyncio.to_thread(compact_prefix, replay)
         del replay
         await cursor.execute(
             f"UPDATE {self._table('sessions')} SET compact_state = CAST(%s AS {self.json_type}) "
@@ -336,16 +372,15 @@ class SqlSessionArchive:
             f"DELETE FROM {self._table('session_mutations')} WHERE session_id = %s AND revision <= %s",
             (sid, through_revision),
         )
-        terminal = {run["run_id"] for run in compact["runs"] if run["state"] in TERMINAL_RUN_STATES}
-        if terminal and compact["sessions"][0].get("owner") is not None:
-            execution = {
-                **compact,
-                "command_results": [row for row in compact["command_results"] if row["run_id"] not in terminal],
-            }
+        await self._write_execution_snapshot(cursor, sid, compact)
+        return compact
+
+    async def _write_execution_snapshot(self, cursor, sid, compact):
+        execution = archive_history_index.execution_snapshot(compact)
+        if execution is not None:
             await cursor.execute(self._derived_upsert_sql(), (
                 sid, archive_history_index.EXECUTION_NAMESPACE, archive_history_index.EXECUTION_KEY, _json(execution),
             ))
-        return compact
 
     async def _fetch_execution_session_for_install(self, session_id):
         return await self._fetch_session(
@@ -353,9 +388,15 @@ class SqlSessionArchive:
         )
 
     async def _write_archive_history_index(self, cursor, sid, index):
-        await cursor.execute(
-            self._derived_upsert_sql(), (sid, archive_history_index.NAMESPACE, archive_history_index.KEY, _json(index)),
-        )
+        recent = archive_history_index.recent_index(index)
+        if recent is not None:
+            await cursor.execute(self._derived_upsert_sql(), (
+                sid, archive_history_index.NAMESPACE, archive_history_index.RECENT_KEY, _json(recent),
+            ))
+        if not index.get("suffix_only"):
+            await cursor.execute(
+                self._derived_upsert_sql(), (sid, archive_history_index.NAMESPACE, archive_history_index.KEY, _json(index)),
+            )
 
     async def _fetch_session(self, session_id, **options):
         await self._ensure_ready()
@@ -496,6 +537,7 @@ class SqlSessionArchive:
                             for run in payload.get("runs", ())
                         },
                     )
+                    await self._write_execution_snapshot(cursor, sid, self._compact_state(payload))
                     index = archive_history_index.from_snapshot(payload)
                     if index["serial"]:
                         for events in payload.get("run_events", {}).values():

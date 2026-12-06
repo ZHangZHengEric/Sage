@@ -256,7 +256,7 @@ async def test_memory_transaction_rolls_back_and_closes_on_failure(
         await provider.sync((record(0, "changed"), record(1, "fail")))
     with closing(connect()) as connection:
         rows = connection.execute(
-            "SELECT payload_json FROM session_memory_records"
+            "SELECT payload_json FROM session_memory_text_records"
         ).fetchall()
     assert [SessionMemoryRecord.model_validate_json(row[0]) for row in rows] == [
         record(0)

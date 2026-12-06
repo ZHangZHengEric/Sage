@@ -127,6 +127,10 @@ def prepare(m, directory):
     server_env['SAGE_V2_CHECKPOINT_HISTORY_REFERENCES'] = (
         '1' if m.get('checkpoint_history_references') else '0'
     )
+    # Enable SQL-backed Redis baselines only after legacy readers drain.
+    server_env['SAGE_V2_REDIS_ARCHIVE_BASE_REFERENCES'] = (
+        '1' if m.get('redis_archive_base_references') else '0'
+    )
     nginx = (ROOT / 'standalone/nginx.conf').read_text().replace(
         'set $sage_backend sage-server:8090;',
         f"set $sage_backend sage-server-v2-{m['release']}:8090;")

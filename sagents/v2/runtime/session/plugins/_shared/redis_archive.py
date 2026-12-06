@@ -5,6 +5,7 @@ from __future__ import annotations
 import asyncio
 import base64
 import json
+import uuid
 from typing import TYPE_CHECKING, cast
 
 if TYPE_CHECKING:
@@ -26,6 +27,8 @@ class RedisArchiveProtocol:
             except asyncio.CancelledError:
                 raise
             except Exception as exc:
+                if (task := asyncio.current_task()) is not None and task.cancelling():
+                    raise asyncio.CancelledError from exc
                 LOGGER.warning(
                     "session.redis.worker_failed",
                     "Session archive worker will retry",
@@ -54,6 +57,10 @@ class RedisArchiveProtocol:
                 try:
                     await self._archive_session(sid)
                 except Exception as exc:
+                    # Some SQL drivers report a cancelled query as a driver
+                    # error. Let cancellation reach the archive worker.
+                    if (task := asyncio.current_task()) is not None and task.cancelling():
+                        raise asyncio.CancelledError from exc
                     LOGGER.warning(
                         f"session.{self.archive_backend}.archive_failed",
                         "SQL Session archive will retry",
@@ -168,10 +175,19 @@ class RedisArchiveProtocol:
         else:
             key = self._session_key(sid)
             previous = await self._archive.revision(sid)
+            revision = int(fields["revision"])
             base = None
             if fields.get("base_revision") is None:
-                base = await self._archive_base(key, fields)
-                base_revision = int(base["sessions"][0]["revision"])
+                # Inline snapshots predate the base revision field. An
+                # acknowledged SQL head plus its next delta already locates
+                # the journal suffix without downloading the old baseline.
+                if previous is not None and (
+                    previous == revision or await self._redis.hexists(key, f"d:{previous + 1}")
+                ):
+                    base_revision = previous
+                else:
+                    base = await self._archive_base(key, fields)
+                    base_revision = int(base["sessions"][0]["revision"])
             else:
                 base_revision = int(fields["base_revision"])
             attachment_key = self._key(f"attachments:{sid}")
@@ -179,6 +195,8 @@ class RedisArchiveProtocol:
             if missing and previous is not None:
                 missing.difference_update(await self._archive.archived_attachment_ids(sid, missing))
             if previous is None or previous < base_revision:
+                if "base_archive" in fields:
+                    raise self._storage_error("Redis archive baseline is missing from SQL")
                 # New sessions have a small initial base. Legacy compact snapshots
                 # need a one-time baseline before their retained journal can append.
                 if base is None:
@@ -196,7 +214,7 @@ class RedisArchiveProtocol:
                 await self._archive.archive_attachments(sid, {identity: content})
 
             batch, size = [], 0
-            async for revision, encoded in self._archive_delta_rows(key, sid, previous, int(fields["revision"])):
+            async for number, encoded in self._archive_delta_rows(key, sid, previous, revision):
                 encoded_size = len(encoded.encode("utf-8"))
                 if batch and (
                     len(batch) >= self.archive_batch_rows
@@ -205,7 +223,7 @@ class RedisArchiveProtocol:
                     await self._archive.archive_batch(sid, batch)
                     batch, size = [], 0
                     await asyncio.sleep(0)
-                batch.append((revision, encoded))
+                batch.append((number, encoded))
                 size += encoded_size
             if batch:
                 await self._archive.archive_batch(sid, batch)
@@ -246,7 +264,7 @@ class RedisArchiveProtocol:
 
     async def _read_compaction_input(self, key, fields):
         """Only materialize small Redis aggregates for opportunistic compaction."""
-        if fields.get("deleted") == "1" or "base_revision" not in fields:
+        if fields.get("deleted") == "1" or "base_archive" in fields or "base_revision" not in fields:
             return None
         first = int(fields["base_revision"]) + 1
         last = int(fields["revision"])
@@ -283,15 +301,22 @@ class RedisArchiveProtocol:
             async with self._redis.pipeline() as pipe:
                 await cast("RedisSessionCoordination", self)._owned(pipe)
                 await pipe.watch(key)
-                revision, current_deleted, quiescent, base_snapshot = await pipe.hmget(
-                    key, ("revision", "deleted", "quiescent", "base_snapshot")
+                revision, current_deleted, quiescent, base_snapshot, base_archive, base_revision = await pipe.hmget(
+                    key, ("revision", "deleted", "quiescent", "base_snapshot", "base_archive", "base_revision")
                 )
                 if revision != fields.get("revision") or current_deleted != fields.get(
                     "deleted"
-                ) or base_snapshot != fields.get("base_snapshot"):
+                ) or (base_snapshot, base_archive, base_revision) != (
+                    fields.get("base_snapshot"), fields.get("base_archive"), fields.get("base_revision"),
+                ):
                     return
+                if "commit_id" in fields and await pipe.hget(key, "commit_id") != fields["commit_id"]:
+                    return False
                 token = base_snapshot
                 parent = await pipe.hget(self._key("parents"), sid) if deleted else None
+                replace_baseline = (
+                    base_archive is None and base_revision is not None and self._archive_base_writes_enabled()
+                )
                 pipe.multi()
                 pipe.srem(self._key("pending"), sid)
                 if deleted:
@@ -312,6 +337,19 @@ class RedisArchiveProtocol:
                         "archived_revision": fields["revision"],
                         "archived_prefix": f'{fields["revision"]}:{fields["last_sequence"]}',
                     })
+                    if base_archive is not None or replace_baseline:
+                        # Advance the baseline and release acknowledged Redis journal
+                        # fields in the same transaction.
+                        pipe.hset(key, "base_revision", revision)
+                        for start in range(int(base_revision) + 1, int(revision) + 1, 128):
+                            stop = min(start + 128, int(revision) + 1)
+                            pipe.hdel(key, *(f"d:{number}" for number in range(start, stop)))
+                    if replace_baseline:
+                        pipe.hset(key, "base_archive", uuid.uuid4().hex)
+                        pipe.hdel(key, "base", "base_snapshot", "base_parts")
+                        if token is not None:
+                            pipe.delete(self._key(f"snapshot:{token}"))
+                            token = None
                 if deleted or quiescent == "1":
                     pipe.srem(self._key("resident"), sid)
                     pipe.srem(self._key("dispatch_sessions"), sid)
@@ -329,5 +367,6 @@ class RedisArchiveProtocol:
                         for cached in cached_keys:
                             pipe.expire(cached, self.retention_seconds)
                 await pipe.execute()
+                return True
         except WatchError:
-            return
+            return False

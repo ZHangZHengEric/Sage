@@ -299,6 +299,7 @@ class DurableAggregateCache:
         prepared = SessionStoreCoordinator()
         prepared._load_state_locked(
             payload, deferred_run_events=frozenset(payload.get("_deferred_run_events", ())),
+            archived_serial_prefix=bool(payload.get("_archived_serial_prefix")),
         )
         return prepared, cache_bytes
 
@@ -318,15 +319,15 @@ class DurableAggregateCache:
         self._remember_persisted_session(
             session_id,
             int(payload["sessions"][0]["revision"]),
-            {
-                row["run_id"]: int(row["last_run_sequence"])
-                for row in payload.get("runs", ())
-            },
+            self._installed_run_sequences(payload),
             self._location_rows(session_id, payload),
             self._start_key_rows(session_id, payload),
             int(payload.get("_mutation_count", 0)),
         )
         self._session_cache.touch(session_id, size=cache_bytes)
+
+    def _installed_run_sequences(self, payload):
+        return {row["run_id"]: int(row["last_run_sequence"]) for row in payload.get("runs", ())}
 
     @staticmethod
     def _compact_state(state: dict[str, Any]) -> dict[str, Any]:
@@ -433,12 +434,31 @@ class SessionJournalReplay:
         with _validate_journal():
             snapshot = SessionAggregateSnapshotV2.model_validate(_decode_json(compact))
             head, = snapshot.sessions
-            self.replay = SessionAggregateReplay(snapshot)
+            self._snapshot: SessionAggregateSnapshotV2 | None = snapshot
+            self._replay: SessionAggregateReplay | None = None
             self.session_id = head.session_id
             self.revision = head.revision
             self.last_sequence = head.last_sequence
             self.revision_sequences = dict(head.revision_sequences)
+            self.revision_sequences.setdefault(str(head.revision), head.last_sequence)
             self.count = 0
+
+    @property
+    def replay(self):
+        if self._replay is None:
+            assert self._snapshot is not None
+            self._replay = SessionAggregateReplay(self._snapshot)
+            self._snapshot = None
+        return self._replay
+
+    def install_run_history(self, run_id, events, receipts):
+        self.replay.state["run_events"][run_id] = events
+        current = self.replay._index("command_results")
+        for row in receipts:
+            current.setdefault((run_id, row["idempotency_key"]), row)
+
+    def run_event_boundary(self, run_id):
+        return self.replay._index("runs")[(run_id,)]["last_run_sequence"]
 
     def apply_rows(self, rows):
         with _validate_journal():
@@ -453,6 +473,9 @@ class SessionJournalReplay:
                     raise ValueError("Session mutation has an invalid head")
                 self.replay.apply(SessionStateDeltaMutation(**delta))
                 self.revision_sequences.update(head.revision_sequences)
+                # Legacy checkpoint-only mutations may omit the map entry.
+                # The validated head provides the exact boundary for this row.
+                self.revision_sequences.setdefault(str(revision), head.last_sequence)
                 self.revision = revision
                 self.last_sequence = head.last_sequence
                 self.count += 1
@@ -461,7 +484,11 @@ class SessionJournalReplay:
         with _validate_journal():
             if self.revision != revision or self.last_sequence != last_sequence:
                 raise ValueError("Session head disagrees with its mutations")
-            state = self.replay.finish().snapshot.model_dump(mode="json")
+            # Fully compacted Sessions have no journal suffix. The validated
+            # snapshot can be emitted directly without building replay maps.
+            snapshot = self._snapshot if self._replay is None else self._replay.finish().snapshot
+            assert snapshot is not None
+            state = snapshot.model_dump(mode="json")
             head, = state["sessions"]
             if (head["session_id"], head["revision"], head["last_sequence"]) != (
                 self.session_id, revision, last_sequence,

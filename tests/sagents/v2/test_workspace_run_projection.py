@@ -41,9 +41,10 @@ async def test_target_tree_probe_includes_children_but_not_unrelated_runs(tmp_pa
 async def test_mysql_probe_reads_only_latest_state_projection(busy):
     state = _MysqlSessionState("mysql://unused/test")
     cursor, connection = AsyncMock(), AsyncMock()
-    cursor.fetchall.return_value = [('root', 'run', 10, {
-        'revision': 10, 'states': {'run': 'running' if busy else 'completed'},
-    })]
+    cursor.fetchall.side_effect = [
+        [('root', 10, {'revision': 10, 'states': {'run': 'running' if busy else 'completed', 'old': 'completed'}})],
+        [('root', 'old'), ('root', 'run')],
+    ]
     connection.cursor = MagicMock()
     connection.cursor.return_value.__aenter__.return_value = cursor
     @asynccontextmanager
@@ -52,8 +53,10 @@ async def test_mysql_probe_reads_only_latest_state_projection(busy):
     state._reader_connection = reader
     state._fetch_session = AsyncMock(side_effect=AssertionError("workspace probe installed full history"))
     assert await state.has_nonterminal_session_trees(["root"]) is busy
-    statement = cursor.execute.await_args.args[0]
+    statement, roster = (call.args[0] for call in cursor.execute.await_args_list[-2:])
     assert "RECURSIVE" in statement and "derived_state" in statement
+    assert "locations" not in statement and "locations" in roster
+    assert "derived_state" not in roster
     assert "JSON_TABLE" not in statement and "session_mutations" not in statement
     assert "run_events" not in statement
     assert not state._sessions

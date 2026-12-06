@@ -27,6 +27,7 @@ class SqliteBm25SessionMemoryProvider:
     name = "SQLite BM25 Session Memory provider"
     description = "Durable per-session BM25 index over canonical Session history."
     api_version = "2"
+    text_content_only = True
     _tokenize = staticmethod(tokenize_bm25)
 
     def __init__(self, root: str | Path) -> None:
@@ -57,11 +58,21 @@ class SqliteBm25SessionMemoryProvider:
         await bounded_to_thread("memory-io", write, lock=self._lock)
 
     async def recall(self, query: SessionMemoryQuery) -> tuple[SessionMemoryHit, ...]:
+        return await self._recall(query)
+
+    async def recall_with_history_ids(
+        self, query: SessionMemoryQuery, history_ids: Iterable[str],
+    ) -> tuple[SessionMemoryHit, ...]:
+        return await self._recall(query, history_ids)
+
+    async def _recall(
+        self, query: SessionMemoryQuery, history_ids: Iterable[str] | None = None,
+    ) -> tuple[SessionMemoryHit, ...]:
         tokens = self._tokenize(query.text)
         if not tokens:
             return ()
         rows = await bounded_to_thread(
-            "memory-io", lambda: self._search(query, tokens), lock=self._lock
+            "memory-io", lambda: self._search(query, tokens, history_ids), lock=self._lock
         )
         if not rows:
             return ()
@@ -96,9 +107,11 @@ class SqliteBm25SessionMemoryProvider:
     def _initialize(self) -> None:
         with closing(self._connect()) as connection, connection:
             connection.execute("PRAGMA journal_mode = WAL")
+            # The prior derived index may contain serialized tool arguments.
+            # Rebuild text records from canonical messages as they are observed.
             connection.execute(
                 """
-                CREATE TABLE IF NOT EXISTS session_memory_records (
+                CREATE TABLE IF NOT EXISTS session_memory_text_records (
                     session_id TEXT NOT NULL,
                     record_id TEXT NOT NULL,
                     payload_json TEXT NOT NULL,
@@ -110,7 +123,7 @@ class SqliteBm25SessionMemoryProvider:
             )
             connection.execute(
                 """
-                CREATE VIRTUAL TABLE IF NOT EXISTS session_memory_fts
+                CREATE VIRTUAL TABLE IF NOT EXISTS session_memory_text_fts
                 USING fts5(
                     session_id UNINDEXED,
                     record_id UNINDEXED,
@@ -129,7 +142,7 @@ class SqliteBm25SessionMemoryProvider:
                 search_text = " ".join(self._tokenize(record.content))
                 payload = record.model_dump_json()
                 current = connection.execute(
-                    "SELECT payload_json, search_text FROM session_memory_records "
+                    "SELECT payload_json, search_text FROM session_memory_text_records "
                     "WHERE session_id = ? AND record_id = ?",
                     (record.session_id, record.record_id),
                 ).fetchone()
@@ -141,7 +154,7 @@ class SqliteBm25SessionMemoryProvider:
                     continue
                 connection.execute(
                     """
-                    INSERT INTO session_memory_records(
+                    INSERT INTO session_memory_text_records(
                         session_id, record_id, payload_json, search_text, position
                     ) VALUES (?, ?, ?, ?, ?)
                     ON CONFLICT(session_id, record_id) DO UPDATE SET
@@ -161,25 +174,28 @@ class SqliteBm25SessionMemoryProvider:
                     if current["search_text"] == search_text:
                         continue
                     connection.execute(
-                        "DELETE FROM session_memory_fts WHERE session_id = ? AND record_id = ?",
+                        "DELETE FROM session_memory_text_fts WHERE session_id = ? AND record_id = ?",
                         (record.session_id, record.record_id),
                     )
                 connection.execute(
-                    "INSERT INTO session_memory_fts(session_id, record_id, search_text) "
+                    "INSERT INTO session_memory_text_fts(session_id, record_id, search_text) "
                     "VALUES (?, ?, ?)",
                     (record.session_id, record.record_id, search_text),
                 )
 
     def _search(
-        self, query: SessionMemoryQuery, tokens: list[str]
+        self, query: SessionMemoryQuery, tokens: list[str], history_ids: Iterable[str] | None = None,
     ) -> list[tuple[SessionMemoryRecord, float]]:
         match_query = " OR ".join(f'"{token}"' for token in tokens)
         with closing(self._connect()) as connection, connection:
+            if history_ids is not None:
+                connection.execute("PRAGMA temp_store=FILE")
             # Temporary tables avoid SQLite's bind-parameter limit for long
             # histories. Filter before LIMIT and before decoding record JSON.
             predicates = []
             for name, values, negate in (
-                ("included_records", query.included_record_ids, False),
+                ("included_records", chain(query.included_record_ids, history_ids)
+                 if history_ids is not None else query.included_record_ids, False),
                 ("excluded_records", query.excluded_record_ids, True),
             ):
                 if not values:
@@ -197,13 +213,13 @@ class SqliteBm25SessionMemoryProvider:
                 )
             rows = connection.execute(
                 """
-                SELECT records.payload_json, bm25(session_memory_fts) AS raw_score
-                FROM session_memory_fts
-                JOIN session_memory_records AS records
-                  ON records.session_id = session_memory_fts.session_id
-                 AND records.record_id = session_memory_fts.record_id
-                WHERE session_memory_fts MATCH ?
-                  AND session_memory_fts.session_id = ?
+                SELECT records.payload_json, bm25(session_memory_text_fts) AS raw_score
+                FROM session_memory_text_fts
+                JOIN session_memory_text_records AS records
+                  ON records.session_id = session_memory_text_fts.session_id
+                 AND records.record_id = session_memory_text_fts.record_id
+                WHERE session_memory_text_fts MATCH ?
+                  AND session_memory_text_fts.session_id = ?
                 """
                 + " ".join(predicates)
                 + """
@@ -222,11 +238,11 @@ class SqliteBm25SessionMemoryProvider:
 
     def _forget_session(self, session_id: str) -> None:
         with closing(self._connect()) as connection, connection:
-            connection.execute(
-                "DELETE FROM session_memory_records WHERE session_id = ?",
-                (session_id,),
-            )
-            connection.execute(
-                "DELETE FROM session_memory_fts WHERE session_id = ?",
-                (session_id,),
-            )
+            for table in (
+                "session_memory_text_records", "session_memory_text_fts",
+                "session_memory_records", "session_memory_fts",
+            ):
+                if connection.execute(
+                    "SELECT 1 FROM sqlite_schema WHERE type = 'table' AND name = ?", (table,),
+                ).fetchone():
+                    connection.execute(f"DELETE FROM {table} WHERE session_id = ?", (session_id,))

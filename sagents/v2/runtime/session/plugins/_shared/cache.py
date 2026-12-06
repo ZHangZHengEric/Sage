@@ -141,6 +141,9 @@ class IdleSessionCache:
     async def prune(self):
         state = self.state
         async with state._lock:
+            release_archived = getattr(state, "_release_pending_archived_ledgers_locked", None)
+            if release_archived is not None:
+                release_archived()
             now = time.monotonic()
             if not self.entries:
                 return

@@ -40,6 +40,23 @@ async def snapshot(key):
     return created.handle, await source.export_session_state(created.handle.session_id)
 
 
+async def test_legacy_checkpoint_mutations_recover_only_their_own_event_boundaries():
+    from sagents.v2.runtime.session.plugins._shared.aggregate import SessionJournalReplay
+
+    _, payload = await snapshot("legacy-checkpoints")
+    head, = payload["sessions"]
+    revision, last = head["revision"], head["last_sequence"]
+    head["revision_sequences"] = {"0": 0}
+    replay = SessionJournalReplay(payload)
+    for offset in (1, 2):
+        updated = {**head, "revision": revision + offset, "last_sequence": last + offset - 1}
+        replay.apply_rows(((revision + offset, {"upserts": {"sessions": [updated]}}),))
+    result = replay.finish(revision + 2, last + 1)
+    assert result["sessions"][0]["revision_sequences"] == {
+        "0": 0, str(revision): last, str(revision + 1): last, str(revision + 2): last + 1,
+    }
+
+
 async def test_install_preserves_unrelated_live_row_identity_and_never_exports_global_state():
     first, payload = await snapshot("first")
     second, other = await snapshot("second")
@@ -197,8 +214,133 @@ async def test_large_archive_compacts_old_checkpoints_in_pages():
     assert compact["runs"][0]["checkpoint_id"] == f"checkpoint-{last}"
     checkpoint, = compact["checkpoints"]
     assert checkpoint["state"]["storage_history_base"] == checkpoint_body
-    assert [sql.split()[0] for sql, _ in writes] == ["UPDATE", "DELETE"]
-    assert writes[-1][1] == (sid, last)
+    assert [sql.split()[0] for sql, _ in writes] == ["UPDATE", "DELETE", "DELETE"]
+    assert writes[1][1] == (sid, last)
+    assert "derived_state" in writes[2][0] and writes[2][1][0] == sid
+
+
+async def test_old_run_receipt_hydrates_only_its_events():
+    source = SessionStoreCoordinator()
+    first = await source.create_run(command("old-receipt-first"), CONTEXT)
+    sid = first.handle.session_id
+
+    async def cancel(run, key):
+        return await source.commit_run(
+            run_id=run.run_id, expected_revision=run.run_revision,
+            expected_states={RunState.QUEUED}, new_state=RunState.CANCELLED,
+            drafts=(EventDraft(type="run.cancelled", data=RunEventData(state="cancelled")),),
+            context=CONTEXT, idempotency_key=key,
+        )
+
+    await cancel(first.handle, "first-cancel")
+    second = await source.create_run(
+        command("old-receipt-second").model_copy(update={"session_id": sid}), CONTEXT,
+    )
+    await cancel(second.handle, "second-cancel")
+    complete = await source.export_session_state(sid)
+    deferred = {first.handle.run_id, second.handle.run_id}
+    projection = {
+        **complete, "run_events": {}, "command_results": [],
+        "_deferred_run_events": list(deferred), "_deferred_command_receipts": True,
+    }
+    state = _MysqlSessionState("mysql://unused/test")
+    state._install_session_locked(projection)
+    state._fetch_session_for_install = AsyncMock(side_effect=AssertionError("loaded all receipts"))
+    state._read_run_command_receipts = AsyncMock(side_effect=lambda _, _sid, rid: [
+        row for row in complete["command_results"] if row["run_id"] == rid
+    ])
+    cursor, connection = AsyncMock(), MagicMock()
+    connection.begin = AsyncMock()
+    connection.cursor.return_value.__aenter__.return_value = cursor
+
+    @asynccontextmanager
+    async def reader():
+        yield connection
+
+    state._reader_connection = reader
+
+    async def load_events(_cursor, session_id, payload, **options):
+        assert session_id == sid and options["validate_events"]
+        from sagents.v2.contracts.events import RuntimeEvent
+        for row in payload["runs"]:
+            run_id = row["run_id"]
+            payload["run_events"][run_id] = [
+                RuntimeEvent.model_validate(event) for event in complete["run_events"][run_id]
+            ]
+        return 100
+
+    state._load_session_event_pages = AsyncMock(side_effect=load_events)
+    state._ensure_ready = AsyncMock()
+    state._commit_storage_locked = AsyncMock()
+    resumed = await state.create_run(command("old-receipt-continue").model_copy(update={
+        "session_id": sid,
+        "input": (),
+        "continuation_of_run_id": first.handle.run_id,
+        "continuation_instruction": "Continue from the preceding Run.",
+    }), CONTEXT)
+    assert resumed.handle.session_id == sid
+    assert state._deferred_run_events[sid] == {second.handle.run_id}
+    assert (first.handle.run_id, "first-cancel") in state._command_results
+    assert (second.handle.run_id, "second-cancel") not in state._command_results
+    assert not state._run_events[second.handle.run_id]
+    await state._ensure_resource_loaded("runs", "run_id", second.handle.run_id)
+    assert sid not in state._deferred_run_events
+    assert sid not in state._deferred_command_receipts
+    assert (second.handle.run_id, "second-cancel") in state._command_results
+    assert len(state._session_events[sid]) == state._sessions[sid].last_sequence
+    await state._session_cache.close()
+
+
+async def test_short_archived_runs_share_one_query_and_keep_event_order():
+    source = SessionStoreCoordinator()
+    first = (await source.create_run(command("short-first"), CONTEXT)).handle
+    sid = first.session_id
+    terminal = await source.commit_run(
+        run_id=first.run_id, expected_revision=first.run_revision, expected_states={RunState.QUEUED},
+        new_state=RunState.CANCELLED,
+        drafts=(EventDraft(type="run.cancelled", data=RunEventData(state="cancelled")),),
+        context=CONTEXT, idempotency_key="short-first-end",
+    )
+    second = (await source.create_run(
+        command("short-second").model_copy(update={"session_id": sid}), CONTEXT,
+    )).handle
+    events = {
+        run_id: list(await source.read_events(run_id)) for run_id in (first.run_id, second.run_id)
+    }
+    assert events[first.run_id][-1] == terminal.events[-1]
+    rows = [
+        (run_id, event.run_sequence, event.model_dump_json())
+        for run_id, ledger in events.items() for event in ledger
+    ]
+    cursor = AsyncMock()
+    cursor.fetchall.return_value = tuple(reversed(rows))
+    state = _MysqlSessionState("mysql://unused/test")
+    boundaries = {rid: len(ledger) for rid, ledger in events.items()}
+    assert await state._read_short_run_ledgers(cursor, sid, boundaries) == events
+    cursor.execute.assert_awaited_once()
+    sql, params = cursor.execute.await_args.args
+    assert "ORDER BY" not in sql
+    assert params == (sid, first.run_id, boundaries[first.run_id], second.run_id, boundaries[second.run_id])
+    cursor.fetchall.return_value = rows[1:]
+    with pytest.raises(ValueError, match="sequence gap"):
+        await state._read_short_run_ledgers(cursor, sid, boundaries)
+
+
+async def test_sql_receipt_replay_keeps_revision_order_and_deletions():
+    state = _MysqlSessionState("mysql://unused/test")
+    cursor = AsyncMock()
+    base = {"run_id": "target", "idempotency_key": "base", "result": "legacy"}
+    changed = {"run_id": "target", "idempotency_key": "base", "result": "changed"}
+    live = {"run_id": "target", "idempotency_key": "latest", "result": "latest"}
+    cursor.fetchall.side_effect = [
+        [(2, 4, json.dumps(base))],
+        [(4, json.dumps(live)), (3, json.dumps(changed))],
+        [(3, "base")],
+    ]
+    assert await state._read_run_command_receipts(cursor, "session", "target") == (live,)
+    assert [call.args[1] for call in cursor.execute.await_args_list] == [
+        ("target", "session"), ("target", "session", 2, 4), ("target", "session", 2, 4),
+    ]
 
 
 async def test_bulk_loading_shares_existing_single_session_load_lock():
@@ -515,3 +657,79 @@ async def test_real_mysql_eviction_keeps_durable_projection_and_attachment(mysql
         assert not store._attachment_payloads
     finally:
         await store.close()
+
+
+@pytest.mark.parametrize("replaced", [False, True])
+async def test_long_checkpoint_journal_backfill_is_revision_fenced(monkeypatch, replaced):
+    from sagents.v2.runtime.session.plugins.mysql.archive import MysqlSessionArchive
+
+    source = SessionStoreCoordinator()
+    handle = (await source.create_run(command("old-journal"), CONTEXT)).handle
+    sid = handle.session_id
+    await source.commit_run(
+        run_id=handle.run_id, expected_revision=handle.run_revision,
+        expected_states={RunState.QUEUED}, new_state=RunState.CANCELLED,
+        drafts=(), context=CONTEXT, idempotency_key="cancel",
+    )
+    payload = await source.export_session_state(sid)
+    head, = payload["sessions"]
+    head["revision"] = 3032
+    head["revision_sequences"]["3032"] = head["last_sequence"]
+    payload["_mutation_count"] = 3030
+    archive = MysqlSessionArchive("mysql://unused/test")
+    monkeypatch.setattr(archive, "_fetch_session", AsyncMock(return_value=payload))
+    cursor, connection = AsyncMock(), AsyncMock()
+    cursor.fetchone.return_value = (3032, head["last_sequence"], 3032 if replaced else 2)
+    connection.cursor = MagicMock()
+    connection.cursor.return_value.__aenter__.return_value = cursor
+
+    @asynccontextmanager
+    async def writer():
+        yield connection
+
+    monkeypatch.setattr(archive, "_writer_connection", writer)
+    assert await archive._fetch_execution_session_for_install(sid) is payload
+    statements = [call.args[0].strip() for call in cursor.execute.await_args_list]
+    writes = [sql for sql in statements if not sql.startswith("SELECT")]
+    assert bool(writes) is not replaced
+    assert all("derived_state" in sql for sql in writes)
+    connection.commit.assert_awaited_once()
+
+
+async def test_serial_execution_projection_keeps_only_live_work_and_preserves_archive():
+    from sagents.v2.runtime.session.plugins._shared.archive_history_index import execution_snapshot
+    from sagents.v2.runtime.session.plugins.mysql.redis import _RedisMysqlSessionState
+
+    source = SessionStoreCoordinator()
+    sid = None
+    for number in range(130):
+        request = command(f"archived-{number}").model_copy(update={"session_id": sid})
+        handle = (await source.create_run(request, CONTEXT)).handle
+        sid = handle.session_id
+        await source.commit_run(
+            run_id=handle.run_id, expected_revision=handle.run_revision,
+            expected_states={RunState.QUEUED}, new_state=RunState.CANCELLED,
+            drafts=(EventDraft(type="run.cancelled", data=RunEventData(state="cancelled")),),
+            context=CONTEXT, idempotency_key="cancel",
+        )
+    active = (await source.create_run(command("live").model_copy(update={"session_id": sid}), CONTEXT)).handle
+    complete = await source.export_session_state(sid)
+    state = _RedisMysqlSessionState("mysql://unused/test", redis_url="redis://unused/0")
+    compact = state._compact_state(complete)
+    original = json.dumps(compact)
+    projection = execution_snapshot(compact)
+    assert json.dumps(compact) == original
+    assert projection is not None
+    assert [row["run_id"] for row in projection["runs"]] == [active.run_id]
+    assert [row["run_id"] for row in projection["start_idempotency"]] == [active.run_id]
+    assert projection["command_results"] == []
+    head, = projection["sessions"]
+    assert len(head["revision_sequences"]) == 2
+    projection["_archived_serial_prefix"] = head["revision"]
+    projection["run_events"] = {active.run_id: complete["run_events"][active.run_id]}
+    state._install_session_locked(projection)
+    assert set(state._runs) == {active.run_id}
+    assert state._sessions[sid].last_sequence == head["last_sequence"]
+    assert state._run_snapshot(state._runs[active.run_id]) == await source.get_run(active.run_id)
+    compact["runs"][0]["concurrency_mode"] = "snapshot_isolated"
+    assert execution_snapshot(compact) is None

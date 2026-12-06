@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 import json
+import sqlite3
 from collections import OrderedDict
 from collections.abc import AsyncIterable
-from contextlib import aclosing
+from contextlib import aclosing, closing
 from datetime import datetime
 from dataclasses import dataclass
 from typing import Protocol
@@ -89,6 +90,18 @@ class _ProjectedMessage:
     step_key: tuple[str, str | None, str | None]
 
 
+class _SeenHistoryItems:
+    """Preserve first-snapshot semantics across pages with a disk-backed set."""
+
+    def __init__(self, connection):
+        self.connection = connection
+        connection.execute("PRAGMA cache_size = -512")
+        connection.execute("CREATE TABLE seen (id TEXT PRIMARY KEY) WITHOUT ROWID")
+
+    def first(self, item_id):
+        return self.connection.execute("INSERT OR IGNORE INTO seen VALUES (?)", (item_id,)).rowcount == 1
+
+
 class SessionEventModelProjector:
     """Convert authoritative completed Items into ordered ModelMessages.
 
@@ -165,9 +178,13 @@ class SessionEventModelProjector:
             if data.operation not in {"completed", "snapshot"}:
                 continue
             item = data.item
-            if item.item_id in seen_items:
+            if isinstance(seen_items, _SeenHistoryItems):
+                if not seen_items.first(item.item_id):
+                    continue
+            elif item.item_id in seen_items:
                 continue
-            seen_items.add(item.item_id)
+            else:
+                seen_items.add(item.item_id)
             if item.status not in self._MODEL_VISIBLE_STATUSES:
                 continue
             if item.visibility not in self._MODEL_VISIBLE_VISIBILITIES:
@@ -482,6 +499,55 @@ class SessionHistoryLedgerBuilder:
             start = window.history_start(messages, accepted_at=run.created_at, item_times=item_times)
             return messages[start:]
         return messages
+
+    async def iter_omitted_memory(self, run_id, retained):
+        """Project complete serial Runs, carrying a split Run across page boundaries."""
+        read = getattr(self.reader, "iter_serial_memory_pages", None)
+        run = await self._history_anchor(run_id)
+        if (not callable(read) or type(self.projector) is not SessionEventModelProjector
+                or run.concurrency_mode != SessionConcurrencyMode.SERIAL):
+            yield await self.omitted_storage_base(run_id, retained)
+            return
+
+        def identity(message):
+            return (message.metadata.get("source_run_id"), message.metadata.get("source_item_id"),
+                    message.role, message.tool_call_id)
+
+        retained_ids = {identity(message) for message in retained}
+        pending = []
+        batch = []
+
+        def finish_run():
+            # Memory records only read provenance, content and calls. Frozen
+            # request time is inference metadata and needs no per-Run SQL lookup.
+            projected, cancelled = [], set()
+            self.projector._append(pending, projected, seen, cancelled)
+            batch.extend(message for message in self.projector._finish(projected, cancelled)
+                         if identity(message) not in retained_ids)
+            pending.clear()
+
+        with closing(sqlite3.connect("")) as connection:
+            seen = _SeenHistoryItems(connection)
+            async with aclosing(read(
+                run.session_id, through_sequence=run.base_session_sequence, page_size=self._CONTEXT_PAGE_SIZE,
+            )) as pages:
+                async for page in pages:
+                    if page is None:
+                        break
+                    for event in page:
+                        if pending and pending[-1].run_id != event.run_id:
+                            finish_run()
+                            if len(batch) >= self._CONTEXT_PAGE_SIZE:
+                                yield tuple(batch)
+                                batch.clear()
+                        pending.append(event)
+                else:
+                    if pending:
+                        finish_run()
+                    if batch:
+                        yield tuple(batch)
+                    return
+        yield await self.omitted_storage_base(run_id, retained)
 
     async def omitted_storage_base(self, run_id: str, retained: tuple[ModelMessage, ...]):
         run = await self._history_anchor(run_id)

@@ -17,7 +17,7 @@ from collections.abc import AsyncGenerator, Callable, Collection, Coroutine, Seq
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime
-from typing import Literal, Any
+from typing import Literal, Any, cast
 
 from sagents.v2.runtime.session.attachments import SessionAttachmentMixin
 from sagents.v2.runtime.session.run_metadata import RunMetadataQueries
@@ -204,10 +204,28 @@ class _SessionUndo:
     attachment_payloads: dict[str, bytes] = field(default_factory=dict)
 
 
+_MISSING = object()
+
+
+@dataclass
+class _RunMutationUndo:
+    session: _SessionRow
+    run_id: str
+    run: _RunRow | None
+    run_event_count: int
+    session_event_count: int
+    next_revision_sequence: int | object
+    rows: dict[str, dict[Any, Any]] = field(default_factory=dict)
+
+    def record(self, collection: str, mapping: dict[Any, Any], key: Any) -> None:
+        self.rows.setdefault(collection, {}).setdefault(key, mapping.get(key, _MISSING))
+
+
 @dataclass
 class _SessionOperation:
     undos: dict[str, _SessionUndo] | None
     cancellation: asyncio.CancelledError | None = None
+    scoped_run: _RunMutationUndo | None = None
 
 
 class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, SessionReadQueries, SessionAttachmentMixin):
@@ -220,6 +238,7 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
 
     api_version = "2"
     supports_steer_revision_snapshot = True
+    _uses_scoped_run_deltas = False
 
     @staticmethod
     def _backup_probe():
@@ -309,7 +328,7 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
         )
 
     @asynccontextmanager
-    async def _session_operation(self, *session_ids: str, run_id: str | None = None):
+    async def _session_operation(self, *session_ids: str, run_id: str | None = None, scoped_run: bool = False):
         """Serialize one or more aggregates without blocking unrelated I/O."""
 
         ordered = tuple(sorted(set(session_ids)))
@@ -334,7 +353,7 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                     session_id: self._capture_session_undo_locked(session_id)
                     for session_id in ordered
                 }
-                if self._persistence_can_fail
+                if self._persistence_can_fail and not (scoped_run and ordered[0] in self._sessions)
                 else None
             )
             operation = _SessionOperation(undos)
@@ -342,7 +361,9 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
             try:
                 yield
             except BaseException:
-                if undos is not None:
+                if operation.scoped_run is not None:
+                    self._restore_run_mutation_locked(operation.scoped_run)
+                elif undos is not None:
                     self._restore_session_undos_locked(undos)
                 raise
             finally:
@@ -407,13 +428,13 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
             yield
 
     @asynccontextmanager
-    async def _run_session_operation(self, run_id: str):
+    async def _run_session_operation(self, run_id: str, *, scoped_run: bool = False):
         async with self._lock:
             row = self._runs.get(run_id)
             if row is None:
                 raise self._not_found("run.not_found", run_id)
             session_id = row.session_id
-        async with self._session_operation(session_id, run_id=run_id):
+        async with self._session_operation(session_id, run_id=run_id, scoped_run=scoped_run):
             current = self._runs.get(run_id)
             if current is None or current.session_id != session_id:
                 raise self._not_found("run.not_found", run_id)
@@ -437,7 +458,7 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
             row.run_id for row in self._runs.values() if row.session_id == session_id
         }
 
-    def _prune_session_checkpoints_locked(self, session_id: str) -> None:
+    def _prune_session_checkpoints_locked(self, session_id: str, *, undo: _RunMutationUndo | None = None) -> None:
         """Keep recovery points referenced by Runs and Suspension records."""
         run_ids = self._session_run_ids_locked(session_id)
         referenced = {self._runs[run_id].checkpoint_id for run_id in run_ids}
@@ -452,7 +473,99 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
             if checkpoint.run_id in run_ids and checkpoint_id not in referenced
         ]
         for checkpoint_id in obsolete:
+            if undo is not None:
+                undo.record("checkpoints", self._checkpoints, checkpoint_id)
             del self._checkpoints[checkpoint_id]
+
+    def _remember_run_mutation_locked(self, session: _SessionRow, run_id: str, run: _RunRow | None) -> _RunMutationUndo:
+        operation = self._operation.get()
+        assert operation is not None and operation.undos is None
+        undo = _RunMutationUndo(
+            session=replace(session), run_id=run_id, run=replace(run) if run is not None else None,
+            run_event_count=len(self._run_events.get(run_id, ())),
+            session_event_count=len(self._session_events[session.session_id]),
+            next_revision_sequence=session.revision_sequences.get(session.revision + 1, _MISSING),
+        )
+        operation.scoped_run = undo
+        return undo
+
+    def _restore_run_mutation_locked(self, undo: _RunMutationUndo) -> None:
+        sid, rid = undo.session.session_id, undo.run_id
+        self._sessions[sid] = undo.session
+        if undo.run is None:
+            self._runs.pop(rid, None)
+            self._run_events.pop(rid, None)
+            self._fork_base_events.pop(rid, None)
+            self._steer_inbox.pop(rid, None)
+        else:
+            self._runs[rid] = undo.run
+            del self._run_events[rid][undo.run_event_count:]
+        next_revision = undo.session.revision + 1
+        if undo.next_revision_sequence is _MISSING:
+            undo.session.revision_sequences.pop(next_revision, None)
+        else:
+            undo.session.revision_sequences[next_revision] = cast(int, undo.next_revision_sequence)
+        del self._session_events[sid][undo.session_event_count:]
+        for collection, rows in undo.rows.items():
+            current = getattr(self, "_" + collection)
+            for key, previous in rows.items():
+                if previous is _MISSING:
+                    current.pop(key, None)
+                else:
+                    current[key] = previous
+
+    def _run_delta_locked(self, undo: _RunMutationUndo, *, latest_revision_only: bool) -> SessionStateDeltaMutation:
+        sid, rid = undo.session.session_id, undo.run_id
+        upserts = {"sessions": [self._session_row_payload(
+            self._sessions[sid], latest_revision_only=latest_revision_only,
+        )]}
+        deletes, replacements = {}, {}
+        events = self._run_events[rid][undo.run_event_count:]
+        encoded_events = [event.model_dump(mode="json") for event in events]
+        encoded_by_id = {id(event): encoded for event, encoded in zip(events, encoded_events, strict=True)}
+        for collection, rows in undo.rows.items():
+            if collection in {"command_digests", "start_idempotency_digests"}:
+                continue
+            current = getattr(self, "_" + collection)
+            for key, previous in rows.items():
+                value = current.get(key, _MISSING)
+                if value is previous:
+                    continue
+                if collection == "steer_inbox":
+                    replacements[collection] = {rid: [entry.model_dump(mode="json") for entry in value]}
+                elif collection == "start_idempotency":
+                    upserts[collection] = [{
+                        "tenant_id": key[0], "principal_type": key[1].value, "principal_id": key[2],
+                        "idempotency_key": key[3], "run_id": rid,
+                        "request_digest": self._start_idempotency_digests[key],
+                    }]
+                elif collection == "command_results":
+                    upserts[collection] = [{
+                        "run_id": rid,
+                        "idempotency_key": key[1],
+                        "request_digest": self._command_digests[key],
+                        "result": {
+                            "run": value.run.model_dump(mode="json"),
+                            "session": value.session.model_dump(mode="json"),
+                            **self._receipt_payload(value, lambda event: encoded_by_id[id(event)]),
+                        },
+                    }]
+                elif value is _MISSING:
+                    deletes.setdefault(collection, []).append([key])
+                else:
+                    upserts.setdefault(collection, []).append(value.model_dump(mode="json"))
+        patches = {}
+        if undo.run is None:
+            upserts["runs"] = [self._run_row_payload(self._runs[rid])]
+            replacements["fork_base_events"] = {rid: []}
+            replacements["steer_inbox"] = {rid: []}
+        else:
+            patches["runs"] = [self._run_row_payload(self._runs[rid], include_request=False)]
+        return SessionStateDeltaMutation(
+            upserts=upserts, patches=patches,
+            deletes=deletes, replacements=replacements,
+            appends={"run_events": {rid: encoded_events}} if events else {},
+        )
 
     def _capture_session_undo_locked(self, session_id: str) -> _SessionUndo:
         session = self._sessions.get(session_id)
@@ -733,6 +846,8 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
         """Serialize only rows and events changed since the operation watermark."""
 
         operation = self._operation.get()
+        if operation is not None and operation.scoped_run is not None:
+            return self._run_delta_locked(operation.scoped_run, latest_revision_only=latest_revision_only)
         undo = (operation.undos or {}).get(session_id) if operation else None
         if undo is None:
             payload = self._dump_session_state_locked(session_id)
@@ -1300,7 +1415,13 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                 and command.session_id is not None
             ):
                 lock_session_ids.append(command.session_id)
-            async with self._session_operation(*lock_session_ids):
+            scoped = (
+                self._uses_scoped_run_deltas
+                and command.session_id == planned_session_id
+                and command.session_concurrency_mode == SessionConcurrencyMode.SERIAL
+                and origin is None
+            )
+            async with self._session_operation(*lock_session_ids, scoped_run=scoped):
                 return await self._create_run_locked(
                     command,
                     context,
@@ -1389,10 +1510,10 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                         "session.revision_in_future",
                         f"fork base revision {fork_base_revision} exceeds parent revision {parent.revision}",
                     )
-                fork_base_sequence = self._sequence_at_revision(
+                fork_base_sequence = await self._resolve_sequence_at_revision(
                     parent, fork_base_revision
                 )
-                fork_base_events = self._canonical_history_events_locked(
+                fork_base_events = await self._fork_history_events_locked(
                     parent.session_id, fork_base_sequence
                 )
                 session_id = planned_session_id
@@ -1462,12 +1583,20 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
             base_sequence = (
                 fork_base_sequence
                 if fork_base_sequence is not None
-                else self._sequence_at_revision(session, base_revision)
+                else await self._resolve_sequence_at_revision(session, base_revision)
             )
 
             # Keep Run directories naturally ordered and make their creation
             # time visible without giving up the UUID collision guard.
             run_id = new_sortable_id("run", created_at=now)
+            operation = self._operation.get()
+            if (
+                self._uses_scoped_run_deltas and operation is not None and operation.undos is None
+                and session_id in self._session_events
+            ):
+                undo = self._remember_run_mutation_locked(session, run_id, None)
+                undo.record("start_idempotency", self._start_idempotency, idempotency_scope)
+                undo.record("start_idempotency_digests", self._start_idempotency_digests, idempotency_scope)
             session.revision += 1
             session.updated_at = now
             row = _RunRow(
@@ -1879,7 +2008,7 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
         validated before any row or sequence is changed.
         """
 
-        async with self._run_session_operation(run_id):
+        async with self._run_session_operation(run_id, scoped_run=self._uses_scoped_run_deltas):
             command_key = (run_id, idempotency_key)
             command_digest = self._digest(
                 {
@@ -2015,6 +2144,19 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                 context.actor,
                 context.trace.correlation_id,
             )
+            undo = None
+            if self._uses_scoped_run_deltas:
+                undo = self._remember_run_mutation_locked(session, run_id, row)
+                undo.record("command_results", self._command_results, command_key)
+                undo.record("command_digests", self._command_digests, command_key)
+                if suspension is not None:
+                    undo.record("suspensions", self._suspensions, suspension.suspension_id)
+                if checkpoint is not None:
+                    undo.record("checkpoints", self._checkpoints, checkpoint.checkpoint_id)
+                if interaction is not None:
+                    undo.record("interactions", self._interactions, interaction.interaction_id)
+                if rejected_steers:
+                    undo.record("steer_inbox", self._steer_inbox, run_id)
             now = self._clock()
             row.state = new_state
             # A successful commit advances both Run and Session revisions even
@@ -2043,7 +2185,7 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                 row.checkpoint_id = checkpoint.checkpoint_id
                 # Checkpoints are recovery state; canonical events retain history.
                 # Prune in this CAS so rollback and delta replay include deletions.
-                self._prune_session_checkpoints_locked(row.session_id)
+                self._prune_session_checkpoints_locked(row.session_id, undo=undo)
             if interaction is not None:
                 self._interactions[interaction.interaction_id] = interaction
             if rejected_steers:
@@ -3959,6 +4101,7 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
 
     def _load_state_locked(
         self, payload: dict[str, Any], *, deferred_run_events: frozenset[str] = frozenset(),
+        archived_serial_prefix: bool = False,
     ) -> None:
         """Validate and replace reference Session state from a trusted storage snapshot."""
 
@@ -4051,7 +4194,7 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                     message="fork history references a missing Run",
                 )
             )
-        partial_sessions: set[str] = set()
+        partial_sessions: set[str] = set(sessions) if archived_serial_prefix else set()
         for run_id, run_row in runs.items():
             events = run_events.setdefault(run_id, [])
             if run_id in deferred_run_events:
@@ -4471,8 +4614,12 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
         }
         return tuple(sorted(conflicts))
 
+    async def _fork_history_events_locked(self, session_id: str, through_sequence: int):
+        return self._canonical_history_events_locked(session_id, through_sequence)
+
     def _canonical_history_events_locked(
-        self, session_id: str, through_sequence: int
+        self, session_id: str, through_sequence: int, events: Sequence[RuntimeEvent] | None = None,
+        *, archived_serial: bool = False,
     ) -> tuple[RuntimeEvent, ...]:
         """Freeze the model-visible canonical prefix used by a child Session.
 
@@ -4500,9 +4647,9 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
         }
         return tuple(
             event
-            for event in self._session_events.get(session_id, ())
+            for event in (self._session_events.get(session_id, ()) if events is None else events)
             if (event.session_sequence or 0) <= through_sequence
-            and event.run_id in canonical_run_ids
+            and (event.run_id in canonical_run_ids or (archived_serial and event.run_id not in self._runs))
         )
 
     @staticmethod
@@ -4524,6 +4671,9 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
             conflicting_run_ids=proposal.conflicting_run_ids,
             reason=proposal.rejection_reason,
         )
+
+    async def _resolve_sequence_at_revision(self, session: _SessionRow, revision: int) -> int:
+        return self._sequence_at_revision(session, revision)
 
     @staticmethod
     def _sequence_at_revision(session: _SessionRow, revision: int) -> int:

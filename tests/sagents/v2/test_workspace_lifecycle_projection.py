@@ -12,7 +12,9 @@ def probe(roster, pages=(), compact=None):
     for conn, cursor in [(reader, read_cursor), (writer, write_cursor)]:
         conn.cursor = MagicMock()
         conn.cursor.return_value.__aenter__.return_value = cursor
-    read_cursor.fetchall.side_effect = [roster, *pages]
+    heads = {sid: (sid, revision, value) for sid, _, revision, value in roster}
+    locations = [(sid, rid) for sid, rid, _, _ in roster]
+    read_cursor.fetchall.side_effect = [list(heads.values()), locations, *pages]
     read_cursor.fetchone.return_value = (json.dumps(compact),) if compact is not None else None
     @asynccontextmanager
     async def read(): yield reader

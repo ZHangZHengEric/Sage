@@ -945,7 +945,8 @@ async def test_cold_writer_defers_archived_terminal_events_without_rewriting_red
         assert restarted.state == RunState.QUEUED
         assert cold._deferred_run_events[sid] == {old_id}
         assert not cold._run_events[old_id]
-        assert cold._persisted_run_sequences[old_id] == len(old_events)
+        assert (await cold.get_run(old_id)).last_run_sequence == len(old_events)
+        assert old_id not in cold._persisted_run_sequences
         await transition(cold, chosen, RunState.RUNNING, "cold-execution")
         cold._read_snapshot_base.assert_not_awaited()
         # A worker with the old read path still replays the whole original log.

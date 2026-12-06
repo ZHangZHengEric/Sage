@@ -12,6 +12,7 @@ from .cache import cached_session_operation
 
 
 class DurableSessionLoading(DurableAggregateCache):
+    _supports_archived_fork_prefix = False
     @asynccontextmanager
     async def _indexed_reader(self, identity_key, identity):
         yield None
@@ -29,9 +30,16 @@ class DurableSessionLoading(DurableAggregateCache):
             await self._ensure_session_loaded(command.session_id, missing_ok=True)
             if (
                 command.session_concurrency_mode == SessionConcurrencyMode.FORK
-                or command.continuation_of_run_id is not None
+                and not self._supports_archived_fork_prefix
             ):
                 await self._ensure_session_history_loaded(command.session_id)
+            elif (
+                command.continuation_of_run_id is not None
+                and self._run_events_are_deferred(command.continuation_of_run_id)
+            ):
+                run = self._runs[command.continuation_of_run_id]
+                if run.session_id == command.session_id:
+                    await self._ensure_run_history_loaded(command.session_id, run.run_id)
         else:
             lookup = await self._read_start_lookup(command, context)
             if lookup is not None:
@@ -523,6 +531,10 @@ class DurableSessionLoading(DurableAggregateCache):
     async def _ensure_session_history_loaded(self, session_id: str) -> None:
         """Adapters that defer event payloads provide a full-history fallback."""
 
+    async def _ensure_run_history_loaded(self, session_id: str, run_id: str) -> None:
+        async with self._session_read(session_id):
+            await self._prepare_run_event_access_locked(session_id, run_id)
+
     def _run_events_are_deferred(self, run_id: str) -> bool:
         row = self._runs.get(run_id)
         return row is not None and run_id in self._deferred_run_events.get(row.session_id, ())
@@ -535,19 +547,26 @@ class DurableSessionLoading(DurableAggregateCache):
             sid = getattr(row, "session_id", None) or self._runs[row.run_id].session_id
             self._session_cache.pin(sid)
             target_run_id = getattr(row, "run_id", None)
-            if require_events and target_run_id in self._deferred_run_events.get(sid, ()):
-                await self._ensure_session_history_loaded(sid)
+            if require_events and target_run_id is not None and target_run_id in self._deferred_run_events.get(sid, ()):
+                await self._ensure_run_history_loaded(sid, target_run_id)
             return
         await self._ensure_ready()
         session_id = await self._locate_session(identity_key, identity)
         if session_id is None:
             raise self._not_found(f"{identity_key}.not_found", identity)
         await self._ensure_session_loaded(session_id)
+        if session_id in getattr(self, "_archived_serial_prefix", ()) and not self._resource_is_loaded(collection, identity):
+            async with self._session_read(session_id):
+                await self._expand_serial_prefix_locked(session_id)
         if not self._resource_is_loaded(collection, identity):
             raise self._not_found(f"{identity_key}.not_found", identity)
         row = getattr(self, "_" + collection)[identity]
-        if require_events and getattr(row, "run_id", None) in self._deferred_run_events.get(session_id, ()):
-            await self._ensure_session_history_loaded(session_id)
+        target_run_id = getattr(row, "run_id", None)
+        if (
+            require_events and target_run_id is not None
+            and target_run_id in self._deferred_run_events.get(session_id, ())
+        ):
+            await self._ensure_run_history_loaded(session_id, target_run_id)
 
     def _resource_is_loaded(self, collection: str, identity: str) -> bool:
         mappings = {

@@ -22,7 +22,7 @@ from sagents.v2.runtime.session.journal import expand_command_event_references
 
 from .commit import SqlSessionCommit
 from .run_reads import SqlRunReads
-from . import archive_history_index
+import sagents.v2.runtime.session.plugins._shared.archive_history_index as archive_history_index
 
 
 class SqlSessionPersistence(SqlSessionCommit, SqlRunReads):
@@ -477,32 +477,41 @@ class SqlSessionPersistence(SqlSessionCommit, SqlRunReads):
 
     async def _prepare_run_event_access_locked(self, session_id: str, run_id: str) -> None:
         if run_id in self._deferred_run_events.get(session_id, ()):
-            await self._materialize_session_history_locked(session_id)
+            await self._materialize_session_history_locked(session_id, run_id=run_id)
 
     def _history_event_reader(self):
         return self
 
-    async def _materialize_session_history_locked(self, session_id: str) -> None:
+    async def _materialize_session_history_locked(self, session_id: str, *, run_id: str | None = None) -> None:
         deferred = self._deferred_run_events.get(session_id)
         if not deferred:
+            return
+        selected = deferred if run_id is None else deferred.intersection((run_id,))
+        remaining = deferred - selected
+        if not selected:
             return
         payload: dict[str, Any] = {
             "runs": [
                 {"run_id": run_id, "last_run_sequence": self._runs[run_id].last_run_sequence}
-                for run_id in deferred
+                for run_id in selected
             ],
             "run_events": {},
         }
         reader = self._history_event_reader()
+        targeted_receipts = None
         async with reader._reader_connection() as connection:
             await reader._begin_snapshot(connection)
             async with connection.cursor() as cursor:
                 byte_count = await reader._load_session_event_pages(
                     cursor, session_id, payload, validate_events=True, measure_bytes=True,
                 )
+                if run_id is not None and session_id in self._deferred_command_receipts:
+                    targeted_receipts = await reader._read_run_command_receipts(
+                        cursor, session_id, run_id,
+                    )
         stored = payload["run_events"]
         history = list(self._session_events[session_id])
-        for run_id in deferred:
+        for run_id in selected:
             events = stored.setdefault(run_id, [])
             if (
                 len(events) != self._runs[run_id].last_run_sequence
@@ -514,26 +523,37 @@ class SqlSessionPersistence(SqlSessionCommit, SqlRunReads):
                 raise self._event_sequence_corrupt("run", run_id)
             history.extend(event for event in events if event.session_sequence is not None)
         history.sort(key=lambda event: event.session_sequence or 0)
-        if (
-            len(history) != self._sessions[session_id].last_sequence
-            or any(event.session_sequence != sequence for sequence, event in enumerate(history, 1))
-        ):
+        last_sequence = self._sessions[session_id].last_sequence
+        sequences = (event.session_sequence for event in history)
+        previous = 0
+        for sequence in sequences:
+            if sequence is None or not previous < sequence <= last_sequence:
+                raise self._event_sequence_corrupt("session", session_id)
+            previous = sequence
+        partial = session_id in getattr(self, "_archived_serial_prefix", ())
+        if not remaining and not partial and len(history) != last_sequence:
             raise self._event_sequence_corrupt("session", session_id)
         if session_id in self._deferred_command_receipts:
-            archived = await reader._fetch_session_for_install(session_id)
-            if archived is None or not deferred.issubset({row["run_id"] for row in archived["runs"]}):
-                raise self._event_sequence_corrupt("session", session_id)
+            if targeted_receipts is None:
+                archived = await reader._fetch_session_for_install(session_id)
+                if archived is None or not selected.issubset({row["run_id"] for row in archived["runs"]}):
+                    raise self._event_sequence_corrupt("session", session_id)
+                targeted_receipts = archived["command_results"]
             receipts = {}
-            for row in archived["command_results"]:
+            for row in targeted_receipts:
                 key = (row["run_id"], row["idempotency_key"])
-                if row["run_id"] in deferred and key not in self._command_results:
+                if row["run_id"] in selected and key not in self._command_results:
                     receipts[key] = (self._decode_command_receipt(row["result"]), row["request_digest"])
             self._command_results.update({key: value for key, (value, _) in receipts.items()})
             self._command_digests.update({key: digest for key, (_, digest) in receipts.items()})
-            self._deferred_command_receipts.remove(session_id)
+            if not remaining:
+                self._deferred_command_receipts.remove(session_id)
         self._run_events.update(stored)
         self._session_events[session_id] = history
-        self._deferred_run_events.pop(session_id)
+        if remaining or partial:
+            self._deferred_run_events[session_id] = remaining
+        else:
+            self._deferred_run_events.pop(session_id)
         self._session_cache.touch(session_id, charge=4 * byte_count)
 
     @staticmethod
@@ -560,22 +580,40 @@ class SqlSessionPersistence(SqlSessionCommit, SqlRunReads):
         async with self._reader_connection() as connection:
             await self._begin_snapshot(connection)
             async with connection.cursor() as cursor:
+                row = None
                 if execution_view:
+                    # A matching head can be read without touching the large
+                    # compact JSON column. A suffix must start exactly where
+                    # this projection ends, even during mixed-version rollout.
                     await cursor.execute(
-                        f"SELECT COALESCE(view_head.value, src.compact_state), src.revision, src.last_sequence, "
-                        f"view_head.value IS NOT NULL FROM {self._table('sessions')} src "
-                        f"LEFT JOIN {self._table('derived_state')} view_head ON view_head.session_id = src.session_id "
-                        f"AND view_head.namespace = %s AND view_head.{self.key_column} = %s "
-                        f"AND {self._compact_revision_expression('view_head.value')} = {self._compact_revision_expression()} "
-                        "WHERE src.session_id = %s",
+                        f"SELECT d.value, s.revision, s.last_sequence, 1 FROM {self._table('sessions')} s "
+                        f"JOIN {self._table('derived_state')} d ON d.session_id = s.session_id "
+                        f"AND d.namespace = %s AND d.{self.key_column} = %s "
+                        "WHERE s.session_id = %s",
                         (archive_history_index.EXECUTION_NAMESPACE, archive_history_index.EXECUTION_KEY, session_id),
                     )
-                else:
+                    row = await cursor.fetchone()
+                    if row is not None:
+                        projection = _decode_json(row[0])
+                        head, = projection["sessions"]
+                        if head["revision"] != int(row[1]):
+                            await cursor.execute(
+                                f"SELECT 1 FROM {self._table('session_mutations')} "
+                                "WHERE session_id = %s AND revision = %s",
+                                (session_id, head["revision"] + 1),
+                            )
+                            if head["revision"] > int(row[1]) or await cursor.fetchone() is None:
+                                row = None
+                if row is None and execution_view:
+                    legacy = getattr(self, "_legacy_execution_row", None)
+                    if legacy is not None:
+                        row = await legacy(cursor, session_id)
+                if row is None:
                     await cursor.execute(
-                        f"SELECT compact_state, revision, last_sequence FROM {self._table('sessions')} WHERE session_id = %s",
+                        f"SELECT compact_state, revision, last_sequence, 0 FROM {self._table('sessions')} WHERE session_id = %s",
                         (session_id,),
                     )
-                row = await cursor.fetchone()
+                    row = await cursor.fetchone()
                 if row is None:
                     return None
                 return await self._load_session_row(
@@ -607,6 +645,8 @@ class SqlSessionPersistence(SqlSessionCommit, SqlRunReads):
         revision, event_count = int(row[1]), int(row[2])
         replay = await self._replay_sql_journal(cursor, session_id, row[0], revision)
         payload = await asyncio.to_thread(replay.finish, revision, event_count)
+        if execution_view and row[3]:
+            payload["_archived_serial_prefix"] = revision
         payload["_mutation_count"] = replay.count
         payload["run_events"] = {}
         del replay
@@ -619,7 +659,7 @@ class SqlSessionPersistence(SqlSessionCommit, SqlRunReads):
                     safe_to_resume=False,
                 )
             )
-        paged = event_count >= _LARGE_AGGREGATE_EVENT_COUNT or (
+        paged = bool(payload.get("_archived_serial_prefix")) or event_count >= _LARGE_AGGREGATE_EVENT_COUNT or (
             defer_terminal_events and event_count >= _DEFER_TERMINAL_EVENT_COUNT
         )
         if paged:
@@ -631,7 +671,15 @@ class SqlSessionPersistence(SqlSessionCommit, SqlRunReads):
                 ]
                 if deferred:
                     payload["_deferred_run_events"] = deferred
-                    if execution_view and row[3]:
+                    if execution_view:
+                        # A derived compact snapshot omits older receipts, but
+                        # replay can add more after that snapshot. All receipts
+                        # for these SQL-archived Run IDs can be loaded on demand.
+                        deferred_ids = frozenset(deferred)
+                        payload["command_results"] = [
+                            receipt for receipt in payload["command_results"]
+                            if receipt["run_id"] not in deferred_ids
+                        ]
                         payload["_deferred_command_receipts"] = True
             await self._load_session_event_pages(
                 cursor, session_id, payload, validate_events=validate_events,

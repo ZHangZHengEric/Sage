@@ -14,7 +14,7 @@ from sagents.v2.contracts.common import utc_now
 from sagents.v2.memory.contracts import MemoryCapabilities, MemoryHit
 from sagents.v2.memory.engine import LearningClaim, ManagedMemoryRecord, MemoryConflict, MemoryReceipt
 from sagents.v2.memory.indexing import scope_key
-from sagents.v2.memory.plugins.identity import session_memory_namespace, workspace_authority_scope
+from sagents.v2.memory.plugins._shared.identity import session_memory_namespace, workspace_authority_scope
 from sagents.v2.tokenization import tokenize_bm25
 
 

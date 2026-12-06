@@ -348,7 +348,7 @@ async def test_empty_guidance_reservation_survives_worker_restart(monkeypatch):
     runtime, handle, loop, executor = await native.setup_loop(first)
     waiting = asyncio.Event()
 
-    async def wait(run_id, delay):
+    async def wait(run_id, delay, *, transient):
         waiting.set()
         await asyncio.Event().wait()
 

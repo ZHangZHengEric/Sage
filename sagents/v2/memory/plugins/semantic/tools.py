@@ -68,7 +68,7 @@ class SemanticMemoryTools:
         marker = command.config.metadata.get(ENGINE_MARKER)
         if marker is not None and marker.get("auto_write" if write else "recall") is not True:
             raise PermissionError("memory operation was not granted to this Run")
-        from sagents.v2.memory.plugins.identity import semantic_command_scope
+        from sagents.v2.memory.plugins._shared.identity import semantic_command_scope
         scope = semantic_command_scope(command,session_id=boundary.run.session_id,
             session_token=boundary.session_token,scope_mode=self.service.scope_mode)
         source = MemorySource(session_id=boundary.run.session_id, run_id=invocation.call.owner_run_id,

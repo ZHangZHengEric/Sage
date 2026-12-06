@@ -7,7 +7,7 @@ from sagents.v2.memory.contracts import MemoryScope
 from sagents.v2.memory.engine import MemoryConflict
 from sagents.v2.memory.sources import ENGINE_MARKER
 from sagents.v2.memory.identity import bind_memory_identity, command_memory_scope
-from sagents.v2.memory.plugins.identity import workspace_authority_scope
+from sagents.v2.memory.plugins._shared.identity import workspace_authority_scope
 
 
 class SemanticMemoryAdmission:

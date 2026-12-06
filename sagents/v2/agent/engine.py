@@ -24,7 +24,7 @@ from sagents.v2.runtime.execution.ownership import (
     model_retry_wait_scope,
     require_execution_ownership,
 )
-from sagents.v2.runtime.observability.timing import measure_framework_phase
+from sagents.v2.runtime.framework_phases import measure_framework_phase
 from sagents.v2.contracts.conversation import order_tool_context
 from sagents.v2.agent.progress import inspection_progress, repeated_cycles, tool_cycle_fingerprint
 from sagents.v2.agent.checkpoint_history import CheckpointHistory
@@ -5526,6 +5526,10 @@ class AgentLoopEngine:
         """Best-effort cleanup after the durable Run reached a terminal state."""
 
         self._prepared_tool_selection_runs.discard(run_id)
+        self._last_skill_states.pop(run_id, None)
+        self._budget_usage_cache.pop(run_id, None)
+        if type(self.context_assembler) is DefaultContextAssembler:
+            self.context_assembler.release_run(run_id)
         release_history = getattr(self.ledger_rebuilder, "release_history", None)
         if callable(release_history):
             release_history(run_id)

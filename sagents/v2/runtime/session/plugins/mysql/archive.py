@@ -1,6 +1,12 @@
 """MySQL dialect for the shared revision-bounded SQL archive."""
 from .._shared.archive import SqlSessionArchive
+from .._shared import archive_history_index
+from .._shared.aggregate import SessionJournalReplay, _decode_json, _json
+from sagents.v2.contracts.run_state import TERMINAL_RUN_STATES
+from sagents.v2.runtime.session.journal import RunRowSnapshot
 from .state import _MysqlSessionState
+
+_RUN_NAMESPACE = "sage.session.archived-run.v1"
 
 
 class MysqlSessionArchive(SqlSessionArchive, _MysqlSessionState):
@@ -16,3 +22,233 @@ class MysqlSessionArchive(SqlSessionArchive, _MysqlSessionState):
 
     def _archive_starts_sql(self):
         return f"INSERT INTO {self._table('start_idempotency')} (tenant_id, principal_id, idempotency_key, session_id, run_id, request_digest) VALUES (%s, %s, %s, %s, %s, %s) ON DUPLICATE KEY UPDATE session_id = VALUES(session_id), run_id = VALUES(run_id), request_digest = VALUES(request_digest)"
+
+    async def _fetch_execution_session_for_install(self, session_id):
+        payload = await super()._fetch_execution_session_for_install(session_id)
+        if (not payload or payload.get("_mutation_count", 0) < 512
+                or payload.get("_archived_serial_prefix") or payload.get("_deferred_run_events")
+                or payload["sessions"][0]["last_sequence"] >= 512):
+            return payload
+        # Legacy checkpoint churn can produce hundreds of MiB with only a
+        # handful of events. Reuse this already-validated replay on restart.
+        # Only publish derived rows, never replace the source journal on read.
+        head, = payload["sessions"]
+        compact = self._compact_state(payload)
+        execution = archive_history_index.execution_snapshot(compact, long_journal=True)
+        if execution is None or execution["runs"]:
+            return payload
+        index = archive_history_index.from_snapshot(compact)
+        for events in payload["run_events"].values():
+            for event in events:
+                archive_history_index.add_event(index, event, len(_json(event).encode()))
+        revision = head["revision"]
+        async with self._writer_connection() as connection:
+            try:
+                async with connection.cursor() as cursor:
+                    await cursor.execute(
+                        "SELECT revision, last_sequence, CAST(compact_state->>'$.sessions[0].revision' AS UNSIGNED) "
+                        f"FROM {self._table('sessions')} WHERE session_id = %s FOR UPDATE", (session_id,),
+                    )
+                    current = await cursor.fetchone()
+                    # Old stores can retain rows already folded into compact_state.
+                    # Compare the actual base, not the oldest surviving mutation.
+                    expected = (revision, head["last_sequence"], revision - payload["_mutation_count"])
+                    if current and tuple(current) == expected:
+                        await self._write_execution_snapshot(cursor, session_id, compact, long_journal=True)
+                        await self._write_archive_history_index(cursor, session_id, index)
+                await connection.commit()
+            except BaseException:
+                await connection.rollback()
+                raise
+        return payload
+
+    async def _write_execution_snapshot(self, cursor, sid, compact, *, append=False, long_journal=False):
+        # The execution head certifies all indexed terminal rows as a unit.
+        # Full replacements invalidate the previous generation in this transaction.
+        if not append:
+            await cursor.execute(
+                f"DELETE FROM {self._table('derived_state')} WHERE session_id = %s AND namespace IN (%s, %s)",
+                (sid, _RUN_NAMESPACE, archive_history_index.EXECUTION_NAMESPACE),
+            )
+        execution = archive_history_index.execution_snapshot(compact, long_journal=long_journal or append)
+        if execution is None:
+            return
+        await self._insert_batches(
+            cursor,
+            f"INSERT INTO {self._table('derived_state')} (session_id, namespace, `key`, value) "
+            "VALUES (%s,%s,%s,CAST(%s AS JSON))",
+            ((sid, _RUN_NAMESPACE, run["run_id"], _json(run))
+             for run in compact["runs"] if run["state"] in TERMINAL_RUN_STATES),
+        )
+        await cursor.execute(self._derived_upsert_sql(), (
+            sid, archive_history_index.EXECUTION_NAMESPACE, archive_history_index.EXECUTION_KEY, _json(execution),
+        ))
+
+    async def _read_run_row(self, cursor, sid, run_id, *, include_command=False):
+        payload = "r.value" if include_command else "JSON_REMOVE(r.value, '$.start_command', '$.request_context')"
+        await cursor.execute(
+            f"SELECT {payload} FROM {self._table('derived_state')} r "
+            f"JOIN {self._table('derived_state')} d ON d.session_id = r.session_id "
+            "AND d.namespace = %s AND d.`key` = %s "
+            f"JOIN {self._table('sessions')} s ON s.session_id = r.session_id "
+            "WHERE r.session_id = %s AND r.namespace = %s AND r.`key` = %s "
+            "AND s.revision = CAST(d.value->>'$.sessions[0].revision' AS UNSIGNED)",
+            (archive_history_index.EXECUTION_NAMESPACE, archive_history_index.EXECUTION_KEY,
+             sid, _RUN_NAMESPACE, run_id),
+        )
+        record = await cursor.fetchone()
+        if record is not None:
+            row = RunRowSnapshot.model_validate(_decode_json(record[0]))
+            if row.session_id == sid and row.run_id == run_id and row.state in TERMINAL_RUN_STATES:
+                return row
+        return await super()._read_run_row(cursor, sid, run_id, include_command=include_command)
+
+    async def _legacy_execution_row(self, cursor, sid):
+        """Project an old, fully settled serial snapshot inside MySQL."""
+        await cursor.execute(
+            f"""SELECT JSON_SET(JSON_EXTRACT(s.compact_state, '$.sessions[0]'),
+                       '$.revision_sequences', JSON_OBJECT('0', 0, CAST(s.revision AS CHAR), s.last_sequence)),
+                       s.revision, s.last_sequence
+                FROM {self._table('sessions')} s
+                WHERE s.session_id = %s AND s.last_sequence >= 512
+                  AND s.revision = CAST(s.compact_state->>'$.sessions[0].revision' AS UNSIGNED)
+                  AND JSON_TYPE(s.compact_state->'$.sessions[0].owner') = 'OBJECT'
+                  AND COALESCE(JSON_LENGTH(s.compact_state, '$.interactions'), 0) = 0
+                  AND COALESCE(JSON_LENGTH(s.compact_state, '$.interaction_resolutions'), 0) = 0
+                  AND COALESCE(JSON_LENGTH(s.compact_state, '$.suspensions'), 0) = 0
+                  AND COALESCE(JSON_LENGTH(s.compact_state, '$.execution_resources'), 0) = 0
+                  AND COALESCE(JSON_LENGTH(s.compact_state, '$.session_commit_proposals'), 0) = 0
+                  AND COALESCE(JSON_LENGTH(s.compact_state, '$.session_commit_command_results'), 0) = 0
+                  AND NOT EXISTS (
+                      SELECT 1 FROM JSON_TABLE(s.compact_state, '$.runs[*]' COLUMNS (
+                          state VARCHAR(32) PATH '$.state', mode_name VARCHAR(32) PATH '$.concurrency_mode'
+                      )) r WHERE COALESCE(r.mode_name, '') <> 'serial'
+                        OR COALESCE(r.state, '') NOT IN ('completed', 'failed', 'cancelled')
+                  )""", (sid,),
+        )
+        row = await cursor.fetchone()
+        if row is None:
+            return None
+        head = _decode_json(row[0])
+        if head.get("active_serial_run_id") or head.get("session_id") != sid:
+            return None
+        return {"sessions": [head], "runs": []}, row[1], row[2], 1
+
+    async def _archive_replay_boundary(self, cursor, sid, current):
+        await cursor.execute(
+            f"SELECT value FROM {self._table('derived_state')} WHERE session_id = %s "
+            f"AND namespace = %s AND {self.key_column} = %s",
+            (sid, archive_history_index.EXECUTION_NAMESPACE, archive_history_index.EXECUTION_KEY),
+        )
+        row = await cursor.fetchone()
+        if row:
+            view = _decode_json(row[0])
+            boundary = view["sessions"][0]["revision"]
+            if boundary == current:
+                return boundary
+            if boundary < current:
+                await cursor.execute(
+                    f"SELECT 1 FROM {self._table('session_mutations')} WHERE session_id = %s AND revision = %s",
+                    (sid, boundary + 1),
+                )
+                if await cursor.fetchone():
+                    return boundary
+        legacy = await self._legacy_execution_row(cursor, sid)
+        if legacy is not None:
+            await cursor.execute(self._derived_upsert_sql(), (
+                sid, archive_history_index.EXECUTION_NAMESPACE, archive_history_index.EXECUTION_KEY, _json(legacy[0]),
+            ))
+            return current
+        return await super()._archive_replay_boundary(cursor, sid, current)
+
+    async def _compact_serial_suffix(self, cursor, sid, revision, compact_revision, through_revision):
+        """Fold only a closed serial suffix, keeping the durable journal replayable."""
+        await cursor.execute(
+            f"SELECT value FROM {self._table('derived_state')} WHERE session_id = %s "
+            f"AND namespace = %s AND {self.key_column} = %s",
+            (sid, archive_history_index.EXECUTION_NAMESPACE, archive_history_index.EXECUTION_KEY),
+        )
+        row = await cursor.fetchone()
+        if not row:
+            return False
+        base = _decode_json(row[0])
+        if base["sessions"][0]["revision"] != compact_revision or base["runs"]:
+            return False
+
+        replay = SessionJournalReplay(base)
+        admitted, checkpoints = set(), set()
+        while replay.revision < through_revision:
+            await cursor.execute(
+                f"SELECT revision, mutation FROM {self._table('session_mutations')} "
+                "WHERE session_id = %s AND revision > %s AND revision <= %s ORDER BY revision",
+                (sid, replay.revision, min(through_revision, replay.revision + 32)),
+            )
+            rows = await cursor.fetchall()
+            if not rows:
+                return False
+            for number, encoded in rows:
+                delta = _decode_json(encoded)
+                if not self._new_serial_rows(delta, admitted, checkpoints):
+                    return False
+                replay.apply_rows(((number, delta),))
+        compact = self._compact_state(replay.finish(through_revision, replay.last_sequence))
+        if not admitted or any(run["state"] not in TERMINAL_RUN_STATES for run in compact["runs"]):
+            return False
+        if archive_history_index.execution_snapshot(compact, long_journal=True) is None:
+            return False
+        # Older readers replay the same contiguous revision numbers. Retain
+        # each revision head and place the final rows of the newly admitted
+        # Runs in the last mutation, including the original receipt references.
+        # No command or checkpoint belonging to the prefix is overwritten.
+        upserts = {key: value for key, value in compact.items() if isinstance(value, list) and value}
+        replacements = {key: compact[key] for key in ("steer_inbox", "fork_base_events") if compact.get(key)}
+        final = _json({"upserts": upserts, "replacements": replacements,
+                       "patches": {}, "deletes": {}, "appends": {}, "map_deletes": {}})
+        if len(final.encode()) <= 4 * 1024**2:
+            await cursor.execute(
+                f"UPDATE {self._table('session_mutations')} SET mutation = JSON_OBJECT("
+                "'upserts', JSON_OBJECT('sessions', JSON_EXTRACT(mutation, '$.upserts.sessions')), "
+                "'patches', JSON_OBJECT(), 'deletes', JSON_OBJECT(), 'appends', JSON_OBJECT(), "
+                "'replacements', JSON_OBJECT(), 'map_deletes', JSON_OBJECT()) "
+                "WHERE session_id = %s AND revision > %s AND revision < %s",
+                (sid, compact_revision, through_revision),
+            )
+            await cursor.execute(
+                f"UPDATE {self._table('session_mutations')} SET mutation = CAST(%s AS JSON) "
+                "WHERE session_id = %s AND revision = %s", (final, sid, through_revision),
+            )
+        await self._write_execution_snapshot(cursor, sid, compact, append=True)
+        return True
+
+    @staticmethod
+    def _new_serial_rows(delta, admitted, checkpoints):
+        """Reject edits to older identities and cross-Run relationships."""
+        upserts = delta["upserts"]
+        for run in upserts.get("runs", ()):
+            if (run["concurrency_mode"] != "serial"
+                    or run["accepted_session_revision"] != upserts["sessions"][0]["revision"]):
+                return False
+            admitted.add(run["run_id"])
+        for operation in ("upserts", "patches"):
+            for collection, rows in delta.get(operation, {}).items():
+                if collection == "sessions":
+                    continue
+                if collection not in {"runs", "start_idempotency", "command_results", "checkpoints",
+                                       "execution_resources", "execution_resource_command_results"}:
+                    return False
+                for row in rows:
+                    if collection == "checkpoints" and operation == "patches":
+                        if row["checkpoint_id"] not in checkpoints:
+                            return False
+                    elif row.get("run_id") not in admitted:
+                        return False
+                    elif collection == "checkpoints":
+                        checkpoints.add(row["checkpoint_id"])
+        for collection, keys in delta.get("deletes", {}).items():
+            if collection != "checkpoints" or any(key[0] not in checkpoints for key in keys):
+                return False
+        return all(
+            collection in {"steer_inbox", "fork_base_events"} and admitted.issuperset(values)
+            for operation in ("appends", "replacements", "map_deletes")
+            for collection, values in delta.get(operation, {}).items()
+        )

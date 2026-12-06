@@ -5,8 +5,12 @@ from __future__ import annotations
 import asyncio
 import hashlib
 import json
+from pathlib import Path
+from tempfile import NamedTemporaryFile
+from weakref import finalize
 from collections import OrderedDict
 from collections.abc import Iterable
+from contextlib import aclosing
 from dataclasses import dataclass, field, replace
 from time import perf_counter
 
@@ -28,6 +32,41 @@ _MAX_INDEXED_RECORDS_PER_SESSION = 4_096
 _STREAM_SYNC_BATCH = 128
 
 
+class _StoredHistoricalIds:
+    """Keep a request's omitted history IDs off the Python heap."""
+
+    def __init__(self, identities: Iterable[str]) -> None:
+        file = NamedTemporaryFile(mode="w", encoding="utf-8", prefix="sage-history-ids-", delete=False)
+        self._path = Path(file.name)
+        remove = finalize(self, self._path.unlink, missing_ok=True)
+        try:
+            with file:
+                for identity in identities:
+                    file.write(json.dumps(identity) + "\n")
+        except BaseException:
+            remove()
+            raise
+
+    def append(self, records):
+        with self._path.open("a", encoding="utf-8") as stream:
+            for record in records:
+                calls = record.source.get("tool_call_ids")
+                row = (record.record_id, calls) if calls else record.record_id
+                stream.write(json.dumps(row) + "\n")
+
+    def records_for_call(self, call_id):
+        with self._path.open(encoding="utf-8") as stream:
+            return frozenset(row[0] for line in stream
+                             if isinstance(row := json.loads(line), list) and call_id in row[1])
+
+    def __iter__(self):
+        # Each worker gets its own cursor and closes it before returning.
+        with self._path.open(encoding="utf-8") as stream:
+            for line in stream:
+                row = json.loads(line)
+                yield row[0] if isinstance(row, list) else row
+
+
 @dataclass(frozen=True)
 class _RequestBoundary:
     """What one observed projection allows the next recall to search."""
@@ -41,6 +80,7 @@ class _RequestBoundary:
     summary_prefix_token: object | None = None
     deferred_count: int = 0
     deferred_ids: frozenset[str] = frozenset()
+    stored_history: _StoredHistoricalIds | None = None
 
 
 class SessionMemoryService:
@@ -55,6 +95,8 @@ class SessionMemoryService:
 
     def __init__(self, provider: SessionMemoryProvider) -> None:
         self.provider = provider
+        self._text_content_only = bool(getattr(provider, "text_content_only", False))
+        self.stream_omitted_memory = callable(getattr(provider, "recall_with_history_ids", None))
         self._boundaries: OrderedDict[str, _RequestBoundary] = OrderedDict()
         self._deferred_projections = OrderedDict()
         # session_id -> record_id -> content digest already accepted by the
@@ -63,26 +105,31 @@ class SessionMemoryService:
         self._lock = asyncio.Lock()
 
     async def observe_deferred_projection(
-        self, run_id, projection, *, session_id, source_messages, load_omitted,
+        self, run_id, projection, *, session_id, source_messages, load_omitted, iter_omitted=None,
     ) -> None:
         """Record request visibility without reading archived messages during inference."""
         async with self._lock:
             previous = self._boundaries.get(run_id)
             if previous is not None and previous.session_id == session_id and previous.deferred_count:
                 offset, ids = previous.deferred_count, previous.deferred_ids
+                stored_history = previous.stored_history
             else:
                 offset, ids = 0, frozenset()
+                stored_history = None
             if offset:
                 self._deferred_projections.pop(run_id, None)
             else:
-                self._deferred_projections[run_id] = (session_id, projection, source_messages, load_omitted)
+                # Only the canonical ledger and visibility boundary participate
+                # in recall. Never retain hydrated model inputs (e.g. base64 images).
+                boundary = projection.model_copy(update={"messages": ()})
+                self._deferred_projections[run_id] = (session_id, boundary, source_messages, load_omitted, iter_omitted)
                 self._deferred_projections.move_to_end(run_id)
                 while len(self._deferred_projections) > _MAX_TRACKED_RUNS:
                     self._deferred_projections.popitem(last=False)
         if offset:
             await self.observe_projection(
                 run_id, projection, session_id=session_id, source_messages=source_messages,
-                source_offset=offset, deferred_ids=ids,
+                source_offset=offset, deferred_ids=ids, stored_history=stored_history,
             )
 
     async def observe_projection(
@@ -94,6 +141,7 @@ class SessionMemoryService:
         source_messages: tuple[ModelMessage, ...] = (),
         source_offset: int = 0,
         deferred_ids: frozenset[str] = frozenset(),
+        stored_history: _StoredHistoricalIds | None = None,
     ) -> None:
         prefix_token = verified_summary_prefix_token(run_id, projection.historical_messages)
         previous = self._boundaries.get(run_id)
@@ -107,11 +155,7 @@ class SessionMemoryService:
             # The token identifies the precise verified message objects.
             historical = previous.historical
         else:
-            historical = deferred_ids | frozenset(
-                self.record_id(message)
-                for message in projection.historical_messages
-                if message.role not in {"system", "developer"}
-            )
+            historical = deferred_ids | frozenset(self._historical_ids(projection.historical_messages))
         pending: tuple[tuple[SessionMemoryRecord, str], ...] = ()
         known: dict[str, str] | None = None
         async with self._lock:
@@ -188,6 +232,7 @@ class SessionMemoryService:
             summary_prefix_token=prefix_token,
             deferred_count=source_offset,
             deferred_ids=deferred_ids,
+            stored_history=stored_history,
         )
         async with self._lock:
             self._remember_locked(session_id, remembered)
@@ -215,21 +260,42 @@ class SessionMemoryService:
         async with self._lock:
             deferred = self._deferred_projections.get(run_id)
         if deferred is not None and deferred[0] == session_id:
-            _, projection, source_messages, load_omitted = deferred
-            omitted = await load_omitted()
+            _, projection, source_messages, load_omitted, iter_omitted = deferred
+            stored_history = None
+            offset = 0
+            omitted = ()
+            if self.stream_omitted_memory and iter_omitted is not None:
+                stored_history = _StoredHistoricalIds(())
+                async with aclosing(iter_omitted()) as pages:
+                    async for messages in pages:
+                        records = self._records(session_id, messages, start_position=offset)
+                        await self.provider.sync(records)
+                        await asyncio.to_thread(stored_history.append, records)
+                        offset += len(messages)
+                if not offset:
+                    stored_history = None
+                count = offset
+            else:
+                omitted = await load_omitted()
+                count = len(omitted)
+                if omitted and self.stream_omitted_memory:
+                    stored_history = await asyncio.to_thread(_StoredHistoricalIds, self._historical_ids(omitted))
+                else:
+                    projection = projection.model_copy(update={
+                        "historical_messages": (*omitted, *projection.historical_messages),
+                    })
             await self.observe_projection(
-                run_id, projection.model_copy(update={
-                    "historical_messages": (*omitted, *projection.historical_messages),
-                }), session_id=session_id, source_messages=(*omitted, *source_messages),
+                run_id, projection, session_id=session_id, source_offset=offset,
+                source_messages=(*omitted, *source_messages), stored_history=stored_history,
             )
             async with self._lock:
                 if self._deferred_projections.get(run_id) is deferred:
                     boundary = self._boundaries.get(run_id)
                     if boundary is not None:
                         self._boundaries[run_id] = replace(
-                            boundary, deferred_count=len(omitted), deferred_ids=frozenset(
-                                self.record_id(message) for message in omitted
-                                if message.role not in {"system", "developer"}
+                            boundary, deferred_count=count,
+                            deferred_ids=(
+                                frozenset(self._historical_ids(omitted)) if stored_history is None else frozenset()
                             ),
                         )
                     self._deferred_projections.pop(run_id)
@@ -241,7 +307,7 @@ class SessionMemoryService:
         if (
             boundary is None
             or boundary.session_id != session_id
-            or not boundary.historical
+            or (not boundary.historical and boundary.stored_history is None)
         ):
             return ()
         current_call_records = (
@@ -249,19 +315,31 @@ class SessionMemoryService:
             if tool_call_id is not None
             else frozenset()
         )
+        if tool_call_id is not None and boundary.stored_history is not None:
+            current_call_records |= await asyncio.to_thread(boundary.stored_history.records_for_call, tool_call_id)
         historical_record_ids = boundary.historical - current_call_records
-        if not historical_record_ids:
+        if not historical_record_ids and boundary.stored_history is None:
             return ()
-        hits = await self.provider.recall(
-            SessionMemoryQuery(
-                session_id=session_id,
-                run_id=run_id,
-                text=text,
-                limit=limit,
-                included_record_ids=tuple(sorted(historical_record_ids)),
-                excluded_record_ids=tuple(sorted(current_call_records)),
-            )
+        query = SessionMemoryQuery(
+            session_id=session_id,
+            run_id=run_id,
+            text=text,
+            limit=limit,
+            included_record_ids=tuple(sorted(historical_record_ids)),
+            excluded_record_ids=tuple(sorted(current_call_records)),
         )
+        if boundary.stored_history is not None:
+            read = getattr(self.provider, "recall_with_history_ids")
+            hits = await read(query, boundary.stored_history)
+            # Verify a bounded set of returned IDs without rebuilding the
+            # entire membership set in memory.
+            candidates = {hit.record.record_id for hit in hits} - historical_record_ids - current_call_records
+            if candidates:
+                historical_record_ids |= await asyncio.to_thread(
+                    self._matching_history_ids, boundary.stored_history, candidates,
+                )
+        else:
+            hits = await self.provider.recall(query)
         # The SDK owns the boundary even if a backend returns an extra row.
         return tuple(
             hit for hit in hits
@@ -269,6 +347,16 @@ class SessionMemoryService:
             and hit.record.record_id in historical_record_ids
             and hit.record.role not in {"system", "developer"}
         )
+
+    @staticmethod
+    def _matching_history_ids(history: _StoredHistoricalIds, candidates: set[str]) -> frozenset[str]:
+        found = set()
+        for identity in history:
+            if identity in candidates:
+                found.add(identity)
+                if found == candidates:
+                    break
+        return frozenset(found)
 
     async def forget_session(self, session_id: str) -> None:
         await self.provider.forget_session(session_id)
@@ -325,9 +413,8 @@ class SessionMemoryService:
         while len(self._indexed) > _MAX_TRACKED_SESSIONS:
             self._indexed.popitem(last=False)
 
-    @classmethod
     def _records(
-        cls,
+        self,
         session_id: str,
         messages: tuple[ModelMessage, ...],
         *,
@@ -335,10 +422,22 @@ class SessionMemoryService:
     ) -> tuple[SessionMemoryRecord, ...]:
         # ``messages`` is the newly appended suffix of the canonical Run ledger.
         return tuple(
-            cls._record(session_id, message, start_position + offset, content)
+            self._record(session_id, message, start_position + offset, content)
             for offset, message in enumerate(messages)
-            if message.role not in {"system", "developer"} and (content := cls._content(message))
+            if message.role not in {"system", "developer"} and (content := self._content(message))
         )
+
+    def _historical_ids(self, messages: tuple[ModelMessage, ...]) -> Iterable[str]:
+        return (
+            self.record_id(message) for message in messages
+            if message.role not in {"system", "developer"} and (
+                not self._text_content_only or self._has_text(message)
+            )
+        )
+
+    @staticmethod
+    def _has_text(message: ModelMessage) -> bool:
+        return any(isinstance(block, TextBlock) and block.text.strip() for block in message.content)
 
     @staticmethod
     def _digest(record: SessionMemoryRecord) -> str:
@@ -388,14 +487,13 @@ class SessionMemoryService:
         ).encode()
         return f"message_{hashlib.sha256(encoded).hexdigest()}"
 
-    @staticmethod
-    def _content(message: ModelMessage) -> str:
+    def _content(self, message: ModelMessage) -> str:
         parts = [
             block.text.strip()
             for block in message.content
             if isinstance(block, TextBlock) and block.text.strip()
         ]
-        if message.tool_calls:
+        if not self._text_content_only:
             parts.extend(
                 f"{call.name} {json.dumps(call.arguments, ensure_ascii=False, sort_keys=True)}"
                 for call in message.tool_calls

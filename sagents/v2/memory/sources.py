@@ -9,7 +9,7 @@ from sagents.v2.memory.contracts import MemoryScope
 from sagents.v2.memory.engine import MemorySource
 
 from sagents.v2.memory.identity import MEMORY_ENGINE_KEY as ENGINE_MARKER
-from sagents.v2.memory.plugins.identity import semantic_command_scope
+from sagents.v2.memory.plugins._shared.identity import semantic_command_scope
 
 
 @dataclass(frozen=True)

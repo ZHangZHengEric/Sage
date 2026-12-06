@@ -171,6 +171,12 @@ class DefaultContextAssembler:
         self.projection_observer = projection_observer
         self.artifact_store = artifact_store
 
+    def release_run(self, run_id: str) -> None:
+        self._compression_requested.pop(run_id, None)
+        self._projection_signatures.pop(run_id, None)
+        if self.history is not None:
+            self.history.release_history(run_id)
+
     def storage_history_base(self, run_id):
         read = getattr(self.history, "storage_base", None)
         return read(run_id) if callable(read) else None
@@ -547,9 +553,13 @@ class DefaultContextAssembler:
         observe = getattr(self.projection_observer, "observe_deferred_projection", None)
         if base is None or self.history is None or session_id is None or not callable(observe):
             return False
+        options = {}
+        history = self.history
+        if getattr(self.projection_observer, "stream_omitted_memory", False):
+            options["iter_omitted"] = lambda: history.iter_omitted_memory(run_id, base)
         await observe(
             run_id, projection, session_id=session_id, source_messages=source_ledger,
-            load_omitted=lambda: self.history.omitted_storage_base(run_id, base),
+            load_omitted=lambda: history.omitted_storage_base(run_id, base), **options,
         )
         return True
 

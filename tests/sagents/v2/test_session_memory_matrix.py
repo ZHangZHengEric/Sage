@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+from contextlib import closing
 
 from typing import TYPE_CHECKING, Literal, cast
 
@@ -14,7 +15,7 @@ import pytest
 
 from sagents.v2.context import ContextProjection
 from sagents.v2.contracts.commands import InputItem, StartRun
-from sagents.v2.contracts.items import TextBlock
+from sagents.v2.contracts.items import ImageBlock, TextBlock
 from sagents.v2.contracts.principals import ActorRef, PrincipalType, RequestContext
 from sagents.v2.model import ModelMessage, ModelToolCall
 from sagents.v2.runtime.extensions.official import builtin_extension_registry
@@ -28,6 +29,88 @@ from sagents.v2.session_memory import (
 )
 from sagents.v2.tool import ToolCall, ToolInvocation
 from sagents.v2.tool.official.memory import MemoryTools
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stream", [False, True])
+async def test_sqlite_recall_uses_text_and_the_exact_omitted_boundary(tmp_path, stream):
+    provider = SqliteBm25SessionMemoryProvider(tmp_path)
+    service = SessionMemoryService(provider)
+    sid, rid = "session", "run"
+    old = ModelMessage(
+        role="assistant",
+        content=(TextBlock(text="historical nebula"), ImageBlock(uri="data:image/png;base64,MediaCanary", mime_type="image/png")),
+        tool_calls=(ModelToolCall(tool_call_id="prior", name="lookup", arguments={"private": "ArgumentCanary"}),),
+        metadata={"source_item_id": "old"},
+    )
+    image_only = ModelMessage(
+        role="user", content=(ImageBlock(uri="data:image/png;base64,ImageOnlyCanary", mime_type="image/png"),),
+        metadata={"source_item_id": "image-only"},
+    )
+    visible = ModelMessage(
+        role="user", content=(TextBlock(text="retained nebula"),),
+        metadata={"source_item_id": "retained"},
+    )
+    await provider.sync((SessionMemoryRecord(
+        record_id="outside", session_id=sid, role="user", content="nebula", position=100,
+    ),))
+
+    async def load():
+        assert not stream
+        return old, image_only
+
+    async def batches():
+        yield (old,)
+        yield (image_only,)
+
+    projection = ContextProjection(messages=(visible,), historical_messages=(visible,), source_message_count=1)
+    await service.observe_deferred_projection(
+        rid, projection, session_id=sid, source_messages=(visible,), load_omitted=load,
+        iter_omitted=batches if stream else None,
+    )
+    assert service._deferred_projections[rid][1].messages == ()
+    assert projection.messages == (visible,)
+    hits = await service.recall(run_id=rid, session_id=sid, text="nebula", limit=5)
+    assert {hit.record.record_id for hit in hits} == {"old", "retained"}
+    assert next(hit.record.content for hit in hits if hit.record.record_id == "old") == "historical nebula"
+    boundary = service._boundaries[rid]
+    assert boundary.historical == {"retained"}
+    assert tuple(boundary.stored_history or ()) == ("old",)
+
+    async def unexpected_reload():
+        raise AssertionError("reloaded the durable history after the first recall")
+
+    await service.observe_deferred_projection(
+        rid, projection, session_id=sid, source_messages=(visible,), load_omitted=unexpected_reload,
+    )
+    assert not await service.recall(run_id=rid, session_id=sid, text="ArgumentCanary MediaCanary ImageOnlyCanary", limit=5)
+    assert {hit.record.record_id for hit in await service.recall(
+        run_id=rid, session_id=sid, text="nebula", limit=5, tool_call_id="prior",
+    )} == {"retained"}
+
+
+@pytest.mark.asyncio
+async def test_legacy_tool_terms_cannot_match_in_the_rebuilt_text_index(tmp_path):
+    provider = SqliteBm25SessionMemoryProvider(tmp_path)
+    with closing(provider._connect()) as connection, connection:
+        connection.execute("CREATE TABLE session_memory_records (session_id TEXT, record_id TEXT)")
+        connection.execute(
+            "CREATE VIRTUAL TABLE session_memory_fts USING fts5(session_id UNINDEXED, record_id UNINDEXED, search_text)"
+        )
+        connection.execute("INSERT INTO session_memory_records VALUES ('session', 'old')")
+        connection.execute("INSERT INTO session_memory_fts VALUES ('session', 'old', 'LegacyArgumentCanary')")
+
+    service = SessionMemoryService(provider)
+    old = ModelMessage(role="user", content=(TextBlock(text="archived text"),), metadata={"source_item_id": "old"})
+    projection = ContextProjection(messages=(), historical_messages=(old,), source_message_count=1)
+    await service.observe_projection("run", projection, session_id="session", source_messages=(old,))
+    assert not await service.recall(run_id="run", session_id="session", text="LegacyArgumentCanary", limit=5)
+    assert [hit.record.record_id for hit in await service.recall(
+        run_id="run", session_id="session", text="archived", limit=5,
+    )] == ["old"]
+    await service.forget_session("session")
+    with closing(provider._connect()) as connection:
+        assert not connection.execute("SELECT 1 FROM session_memory_fts").fetchall()
 
 
 @pytest.mark.asyncio

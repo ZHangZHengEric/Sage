@@ -209,6 +209,34 @@ async def test_user_cancel_without_tool_reply_allows_next_turn_after_restart(tmp
 
 
 @pytest.mark.asyncio
+async def test_serial_memory_pages_preserve_projection_across_split_runs(monkeypatch):
+    runtime = ephemeral_runtime()
+    store = runtime.session_store
+    sid = None
+    for key in ("one", "two", "three"):
+        handle = await runtime.start_run(command(key, key, session_id=sid), CONTEXT)
+        sid = handle.session_id
+        await execute(runtime, handle, ScriptedModelProvider((
+            ScriptedModelStep(events=(completed(key + " answer"),)),
+        )))
+    current = await runtime.start_run(command("now", "now", session_id=sid), CONTEXT)
+    history = SessionHistoryLedgerBuilder(store)
+    expected = await history.omitted_storage_base(current.run_id, ())
+    assert len(expected) == 6
+
+    async def pages(session_id, *, through_sequence, page_size):
+        for event in await store.read_session_events(session_id):
+            if event.session_sequence <= through_sequence:
+                yield (event,)
+
+    monkeypatch.setattr(store, "iter_serial_memory_pages", pages, raising=False)
+    history._CONTEXT_PAGE_SIZE = 1
+    batches = [batch async for batch in history.iter_omitted_memory(current.run_id, expected[-1:])]
+    assert [len(batch) for batch in batches] == [2, 2, 1]
+    assert tuple(message for batch in batches for message in batch) == expected[:-1]
+
+
+@pytest.mark.asyncio
 async def test_serial_run_projects_completed_history_from_previous_runs():
     runtime = ephemeral_runtime()
     first = await runtime.start_run(command("first question", "first"), CONTEXT)

@@ -58,19 +58,28 @@ async def _matching_sessions(store, session_ids, include_descendants, *, suspend
                         SELECT session_id FROM {store._table('sessions')}
                         WHERE session_id IN ({marks})
                         {descendants}
-                    ) SELECT l.session_id, l.identity, s.revision, d.value
+                    ) SELECT s.session_id, s.revision, d.value
                     FROM tree JOIN {store._table('sessions')} s ON s.session_id = tree.session_id
-                    JOIN {store._table('locations')} l
-                      ON l.session_id = tree.session_id AND l.kind = 'run_id'
                     LEFT JOIN {store._table('derived_state')} d ON d.session_id = s.session_id
                       AND d.namespace = '{NAMESPACE}' AND d.`key` = 'runs'
                 """, batch)
+                heads = {
+                    sid: (revision, json.loads(encoded) if isinstance(encoded, (str, bytes)) else encoded)
+                    for sid, revision, encoded in await cursor.fetchall()
+                }
+                # Joining the projection to each Run transfers the full state
+                # map N times. Fetch each roster once in the same snapshot.
                 pending_by_session = {}
-                heads = {}
-                for sid, run_id, revision, encoded in await cursor.fetchall():
-                    pending_by_session.setdefault(sid, set()).add(run_id)
-                    if sid not in heads:
-                        heads[sid] = (revision, json.loads(encoded) if isinstance(encoded, (str, bytes)) else encoded)
+                sessions = tuple(heads)
+                for first in range(0, len(sessions), 128):
+                    session_ids = sessions[first:first + 128]
+                    placeholders = ",".join(["%s"] * len(session_ids))
+                    await cursor.execute(
+                        f"SELECT session_id, identity FROM {store._table('locations')} "
+                        f"WHERE kind = 'run_id' AND session_id IN ({placeholders})", session_ids,
+                    )
+                    for sid, run_id in await cursor.fetchall():
+                        pending_by_session.setdefault(sid, set()).add(run_id)
                 for sid, pending in pending_by_session.items():
                     revision, projection = heads[sid]
                     if (isinstance(projection, dict) and projection.get('revision') == revision

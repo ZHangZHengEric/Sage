@@ -219,7 +219,7 @@ async def test_scheduler_submit_failure_is_a_durable_typed_run_failure():
     runtime = ephemeral_runtime()
 
     class FailingDispatcher:
-        async def submit(self, agent, handle, context, *, resume=False):
+        async def submit(self, agent, handle, context, *, resume=False, background=False):
             del agent, handle, context, resume
             raise RuntimeError("queue unavailable")
 
@@ -490,7 +490,7 @@ async def test_schedule_accepted_run_submission_failure_is_durable():
     runtime = ephemeral_runtime()
 
     class FailingDispatcher:
-        async def submit(self, agent, handle, context, *, resume=False):
+        async def submit(self, agent, handle, context, *, resume=False, background=False):
             raise ConnectionError("queue unreachable")
 
     agent = SAgent._from_composition(

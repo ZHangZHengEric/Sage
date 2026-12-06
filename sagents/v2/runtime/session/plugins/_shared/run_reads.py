@@ -13,12 +13,76 @@ from sagents.v2.runtime.session.journal import RunRowSnapshot
 from sagents.v2.runtime.session.run_result import RunResultBuilder
 
 from .aggregate import _decode_json, _principal_lookup_key
-from . import archive_history_index
+import sagents.v2.runtime.session.plugins._shared.archive_history_index as archive_history_index
 
 _PAGE_SIZE = 128
 
 
 class SqlRunReads:
+    async def _read_run_history_at_revision(self, sid, revision, boundaries, *, include_receipts):
+        """Read affected ledgers from the same generation as the execution projection."""
+        async with self._reader_connection() as connection:
+            await self._begin_snapshot(connection)
+            async with connection.cursor() as cursor:
+                await cursor.execute(
+                    f"SELECT revision FROM {self._table('sessions')} WHERE session_id = %s", (sid,),
+                )
+                head = await cursor.fetchone()
+                if head is None or int(head[0]) != revision:
+                    return None
+                result = {}
+                for run_id, through in boundaries.items():
+                    events = [
+                        event.model_dump(mode="json")
+                        async for event in self._run_event_rows(cursor, sid, run_id, through=through)
+                    ]
+                    receipts = (
+                        await self._read_run_command_receipts(cursor, sid, run_id)
+                        if include_receipts else ()
+                    )
+                    result[run_id] = (events, receipts)
+                return result
+
+    async def _query_revision_sequence(self, session_id, revision):
+        """Find one historical boundary by primary key, including compacted revisions."""
+        if self.json_type == "JSONB":
+            compact = "s.compact_state #>> ARRAY['sessions','0','revision_sequences',%s]"
+            delta = "m.mutation #>> ARRAY['upserts','sessions','0','revision_sequences',%s]"
+        else:
+            compact = "JSON_UNQUOTE(JSON_EXTRACT(s.compact_state, %s))"
+            delta = "JSON_UNQUOTE(JSON_EXTRACT(m.mutation, %s))"
+        # Only the exact mutation's head can fill a missing legacy entry.
+        if self.json_type == "JSONB":
+            boundary = "m.mutation #>> '{upserts,sessions,0,last_sequence}'"
+            head_revision = "m.mutation #>> '{upserts,sessions,0,revision}'"
+            head_sid = "m.mutation #>> '{upserts,sessions,0,session_id}'"
+            expected = "CAST(m.revision AS TEXT)"
+        else:
+            boundary = "m.mutation->>'$.upserts.sessions[0].last_sequence'"
+            head_revision = "m.mutation->>'$.upserts.sessions[0].revision'"
+            head_sid = "m.mutation->>'$.upserts.sessions[0].session_id'"
+            expected = "CAST(m.revision AS CHAR)"
+        fallback = f"CASE WHEN {head_revision} = {expected} AND {head_sid} = s.session_id THEN {boundary} END"
+        key = str(revision)
+        paths = (
+            (key, key) if self.json_type == "JSONB" else (
+                f'$.upserts.sessions[0].revision_sequences."{key}"',
+                f'$.sessions[0].revision_sequences."{key}"',
+            )
+        )
+        await self._ensure_ready()
+        async with self._reader_connection() as connection:
+            async with connection.cursor() as cursor:
+                await cursor.execute(
+                    f"SELECT COALESCE({delta}, {compact}, {fallback}) FROM {self._table('sessions')} s "
+                    f"LEFT JOIN {self._table('session_mutations')} m "
+                    "ON m.session_id = s.session_id AND m.revision = %s "
+                    "WHERE s.session_id = %s AND s.revision >= %s",
+                    (*paths, revision, session_id, revision),
+                )
+                row = await cursor.fetchone()
+        return int(row[0]) if row is not None and row[0] is not None else None
+
     async def _query_has_session_event_prefix(self, session_id, minimum_revision, through_sequence):
         await self._ensure_ready()
         async with self._reader_connection() as connection:
@@ -67,6 +131,73 @@ class SqlRunReads:
         if self.json_type == "JSONB":
             return f"{column} #>> '{{sessions,0,revision}}'"
         return f"JSON_UNQUOTE(JSON_EXTRACT({column}, '$.sessions[0].revision'))"
+
+    async def _read_run_command_receipts(self, cursor, sid, run_id):
+        """Replay receipt changes for one Run inside the caller's SQL snapshot."""
+        collection = "command_results"
+        options = {"omit_run_payload": False}
+        base, match, value = self._project_resource(
+            "src.compact_state", (collection,), "run_id", **options,
+        )
+        await cursor.execute(
+            f"SELECT {self._compact_revision_expression()}, src.revision, {value} "
+            f"FROM {self._table('sessions')} src LEFT JOIN {base} ON {match} = %s "
+            "WHERE src.session_id = %s",
+            (run_id, sid),
+        )
+        rows = await cursor.fetchall()
+        if not rows:
+            raise self._not_found("session.not_found", sid)
+        revision, end = map(int, rows[0][:2])
+        receipts = {}
+        for _, _, raw in rows:
+            if raw is not None:
+                receipt = _decode_json(raw)
+                receipts[receipt["idempotency_key"]] = receipt
+
+        upserts, match, value = self._project_resource(
+            "src.mutation", ("upserts", collection), "run_id", **options,
+        )
+        if self.json_type == "JSONB":
+            deletes = "LATERAL jsonb_array_elements(src.mutation #> '{deletes,command_results}') removed(identity)"
+            deleted_run, deleted_key = "removed.identity->>0", "removed.identity->>1"
+        else:
+            deletes = (
+                "JSON_TABLE(src.mutation, '$.deletes.command_results[*]' COLUMNS ("
+                "run_id VARCHAR(128) PATH '$[0]', ordinal FOR ORDINALITY)) removed"
+            )
+            deleted_run = "removed.run_id"
+            deleted_key = (
+                "JSON_UNQUOTE(JSON_EXTRACT(src.mutation, "
+                "CONCAT('$.deletes.command_results[', removed.ordinal - 1, '][1]')))"
+            )
+        while revision < end:
+            upper = min(end, revision + 32)
+            await cursor.execute(
+                f"SELECT src.revision,{value} FROM {self._table('session_mutations')} src "
+                f"JOIN {upserts} ON {match} = %s "
+                "WHERE src.session_id = %s AND src.revision > %s AND src.revision <= %s",
+                (run_id, sid, revision, upper),
+            )
+            changes = await cursor.fetchall()
+            await cursor.execute(
+                f"SELECT src.revision,{deleted_key} FROM {self._table('session_mutations')} src "
+                f"JOIN {deletes} ON {deleted_run} = %s "
+                "WHERE src.session_id = %s AND src.revision > %s AND src.revision <= %s",
+                (run_id, sid, revision, upper),
+            )
+            removed = await cursor.fetchall()
+            # Upserts precede deletions at the same revision, like journal replay.
+            ordered = [(int(rev), False, row) for rev, row in changes]
+            ordered.extend((int(rev), True, key) for rev, key in removed)
+            for _, deleted, raw in sorted(ordered, key=lambda item: item[:2]):
+                if deleted:
+                    receipts.pop(raw, None)
+                else:
+                    receipt = _decode_json(raw)
+                    receipts[receipt["idempotency_key"]] = receipt
+            revision = upper
+        return tuple(receipts.values())
 
     async def _read_resource_row(self, cursor, sid, collection, identity_key, identity, *, omit_run_payload=False):
         options = {"omit_run_payload": omit_run_payload}
@@ -133,6 +264,16 @@ class SqlRunReads:
                 raise self._not_found("run.header_not_found", run_id)
             return row.start_command
 
+    async def _query_run_context_in_session(self, sid, run_id):
+        await self._ensure_ready()
+        async with self._reader_connection() as connection:
+            await self._begin_snapshot(connection)
+            async with connection.cursor() as cursor:
+                row = await self._read_run_row(cursor, sid, run_id, include_command=True)
+                if row.request_context is None:
+                    raise self._attachment_error("session.owner_unknown", "Run has no durable request context.")
+                return row.request_context
+
     async def _query_get_run_result(self, run_id, *, context=None):
         async with self._run_read_cursor("run_id", run_id) as (cursor, sid):
             if context is not None:
@@ -166,6 +307,28 @@ class SqlRunReads:
                     raise ValueError("SQL Run event does not match its indexed position")
                 yield event
             remaining -= size
+
+    async def _read_short_run_ledgers(self, cursor, sid, boundaries):
+        """Read several small archived Runs in one bounded query without sorting JSON in SQL."""
+        clauses = " OR ".join("(run_id = %s AND run_sequence BETWEEN 1 AND %s)" for _ in boundaries)
+        params = [value for entry in boundaries.items() for value in entry]
+        await cursor.execute(
+            f"SELECT run_id, run_sequence, event FROM {self._table('run_events')} "
+            f"WHERE session_id = %s AND ({clauses})", (sid, *params),
+        )
+        runs = {rid: [] for rid in boundaries}
+        for rid, sequence, raw in await cursor.fetchall():
+            event = RuntimeEvent.model_validate(_decode_json(raw))
+            if (event.run_id, event.session_id, event.run_sequence) != (rid, sid, sequence):
+                raise ValueError("SQL Run event does not match its indexed position")
+            runs[rid].append(event)
+        for rid, events in runs.items():
+            events.sort(key=lambda event: event.run_sequence)
+            if len(events) != boundaries[rid] or any(
+                event.run_sequence != sequence for sequence, event in enumerate(events, 1)
+            ):
+                raise ValueError("SQL Run event range has a sequence gap")
+        return runs
 
     async def _query_read_events(self, run_id, *, after_sequence=0, limit=None):
         if after_sequence < 0 or (limit is not None and limit < 1):
@@ -316,6 +479,28 @@ class SqlRunReads:
                 )
                 return SessionEventPage(events, total, start)
 
+    async def _query_fork_prefix(self, sid, through, *, minimum_revision, maximum_revision):
+        await self._ensure_ready()
+        async with self._reader_connection() as connection:
+            await self._begin_snapshot(connection)
+            async with connection.cursor() as cursor:
+                await cursor.execute(
+                    f"SELECT revision, last_sequence FROM {self._table('sessions')} WHERE session_id = %s", (sid,),
+                )
+                head = await cursor.fetchone()
+                if head is None or not minimum_revision <= int(head[0]) <= maximum_revision or int(head[1]) < through:
+                    return None
+                prefix = []
+                for start in range(0, through, _PAGE_SIZE):
+                    end = min(start + _PAGE_SIZE, through)
+                    rows = await self._read_session_event_page_rows(cursor, sid, start, end, end - start, context_only=False)
+                    if len(rows) != end - start or any(
+                        event.session_sequence != sequence for sequence, event in enumerate(rows, start + 1)
+                    ):
+                        raise ValueError("Archived Session fork prefix has a sequence gap")
+                    prefix.extend(rows)
+                return tuple(prefix)
+
     def _context_event_fields(self):
         def extract(*path):
             if self.json_type == "JSONB":
@@ -328,11 +513,11 @@ class SqlRunReads:
         visible = f"({event_type} IN ('continuation.decided','run.cancelled') OR {item})"
         return visible, item, extract
 
-    async def _read_archive_history_index(self, cursor, session_id, revision):
+    async def _read_archive_history_index(self, cursor, session_id, revision, *, key=archive_history_index.KEY):
         await cursor.execute(
             f"SELECT value FROM {self._table('derived_state')} WHERE session_id = %s "
             f"AND namespace = %s AND {self.key_column} = %s",
-            (session_id, archive_history_index.NAMESPACE, archive_history_index.KEY),
+            (session_id, archive_history_index.NAMESPACE, key),
         )
         row = await cursor.fetchone()
         index = _decode_json(row[0]) if row else None
@@ -371,7 +556,9 @@ class SqlRunReads:
         )
         return await cursor.fetchall()
 
-    async def _query_recent_context_window(self, session_id, through_sequence, max_turns, max_bytes):
+    async def _query_recent_context_window(
+        self, session_id, through_sequence, max_turns, max_bytes, *, resident_serial_ids=None,
+    ):
         """Select a suffix of complete, non-interleaved Run turns in SQL."""
         if through_sequence == 0:
             return (), frozenset()
@@ -387,10 +574,20 @@ class SqlRunReads:
                 head = await cursor.fetchone()
                 if head is None or int(head[1]) < through_sequence:
                     return None
-                index = await self._read_archive_history_index(cursor, session_id, int(head[0]))
-                groups = archive_history_index.groups_at(index, through_sequence)
+                recent = await self._read_archive_history_index(
+                    cursor, session_id, int(head[0]), key=archive_history_index.RECENT_KEY,
+                )
+                groups = archive_history_index.groups_at(recent, through_sequence)
+                if not groups or not (
+                    (max_turns is not None and len(groups) >= max_turns)
+                    or sum(group[3] for group in groups) > max_bytes
+                ):
+                    index = await self._read_archive_history_index(cursor, session_id, int(head[0]))
+                    groups = archive_history_index.groups_at(index, through_sequence)
                 if groups is None:
-                    canonical = await self._read_context_canonical_run_ids(cursor, session_id, through_sequence)
+                    canonical = resident_serial_ids
+                    if canonical is None:
+                        canonical = await self._read_context_canonical_run_ids(cursor, session_id, through_sequence)
                     groups = [row for row in await self._group_context_events(cursor, session_id, through_sequence)
                               if row[0] in canonical]
                 # The original projector handles trusted historical developer
@@ -473,6 +670,40 @@ class SqlRunReads:
             )
         return tuple(RuntimeEvent.model_validate(_decode_json(raw)) for (raw,) in rows)
 
+    async def _serial_context_pages(self, sid, start_revision, end_revision, through, page_size):
+        """Prove the serial prefix and read its pages in one SQL snapshot."""
+        await self._ensure_ready()
+        async with self._reader_connection() as connection:
+            await self._begin_snapshot(connection)
+            async with connection.cursor() as cursor:
+                revision, serial = (
+                    ("value->>'revision'", "value->>'serial'") if self.json_type == "JSONB" else
+                    ("JSON_UNQUOTE(JSON_EXTRACT(value, '$.revision'))",
+                     "JSON_UNQUOTE(JSON_EXTRACT(value, '$.serial'))")
+                )
+                await cursor.execute(
+                    f"SELECT s.revision, s.last_sequence, {revision}, {serial} "
+                    f"FROM {self._table('sessions')} s JOIN {self._table('derived_state')} d "
+                    "ON s.session_id = d.session_id WHERE s.session_id = %s "
+                    f"AND d.namespace = %s AND d.{self.key_column} IN (%s, %s) "
+                    f"AND {revision} = CAST(s.revision AS {'TEXT' if self.json_type == 'JSONB' else 'CHAR'}) LIMIT 1",
+                    (sid, archive_history_index.NAMESPACE, archive_history_index.RECENT_KEY, archive_history_index.KEY),
+                )
+                head = await cursor.fetchone()
+                if (not head or not start_revision <= int(head[0]) <= end_revision
+                        or int(head[1]) < through or str(head[0]) != head[2] or head[3] != "true"):
+                    yield None
+                    return
+                after = 0
+                while after < through:
+                    events = await self._read_session_event_page_rows(
+                        cursor, sid, after, through, page_size, context_only=True,
+                    )
+                    if not events:
+                        break
+                    after = events[-1].session_sequence
+                    yield events
+
     async def _query_context_event_pages(
         self, session_id, through_sequence, page_size, *, after_sequence=0,
     ):
@@ -522,6 +753,24 @@ class SqlRunReads:
             return False
         self._authorize_session_owner(owner, context)
         return True
+
+    async def _archived_start_receipt(self, sid, key, actor):
+        """Read the original request digest and Run handle in the same SQL snapshot."""
+        principal = _principal_lookup_key(actor.principal_type.value, actor.principal_id)
+        await self._ensure_ready()
+        async with self._reader_connection() as connection:
+            await self._begin_snapshot(connection)
+            async with connection.cursor() as cursor:
+                await cursor.execute(
+                    f"SELECT run_id, request_digest FROM {self._table('start_idempotency')} "
+                    "WHERE tenant_id = %s AND principal_id = %s AND idempotency_key = %s AND session_id = %s",
+                    (str(actor.tenant_id or ""), principal, key, sid),
+                )
+                receipt = await cursor.fetchone()
+                if receipt is None:
+                    return None
+                row = await self._read_run_row(cursor, sid, receipt[0])
+                return receipt[1], self._handle(row)
 
     async def _query_find_start_run(self, session_id, idempotency_key, context):
         actor = context.actor

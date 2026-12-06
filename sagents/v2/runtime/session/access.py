@@ -75,6 +75,11 @@ class AuthorizedSessionAccess:
         await self._authorize(session_id, context)
 
     async def get_session(self, session_id: str, context: RequestContext):
+        query = getattr(self._session_store, "get_authorized_session_head", None)
+        if callable(query):
+            head = await query(session_id, context)
+            if head is not None:
+                return head
         await self._authorize(session_id, context)
         return await self._session_store.get_session(session_id)
 

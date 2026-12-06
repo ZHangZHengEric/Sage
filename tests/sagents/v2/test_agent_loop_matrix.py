@@ -520,6 +520,21 @@ def test_incremental_checkpoint_hash_and_request_size_match_legacy_serialization
 
 
 @pytest.mark.asyncio
+async def test_terminal_run_releases_ephemeral_agent_caches():
+    model = ScriptedModelProvider((ScriptedModelStep(events=(completed("done"),)),))
+    runtime, handle, loop, _ = await setup_loop(model)
+    rid = handle.run_id
+    for key in (rid, "other"):
+        loop._last_skill_states[key] = {"snapshot": key}
+        loop._budget_usage_cache[key] = (0, 0)
+        loop.context_assembler._projection_signatures[key] = ("digest", "none")
+    assert (await loop.execute(rid, CONTEXT)).state == RunState.COMPLETED
+    assert (await runtime.get_run(rid)).state == RunState.COMPLETED
+    for cache in (loop._last_skill_states, loop._budget_usage_cache, loop.context_assembler._projection_signatures):
+        assert rid not in cache and "other" in cache
+
+
+@pytest.mark.asyncio
 async def test_burst_model_stream_coalesces_durable_control_reads(monkeypatch):
     chunks = (ModelStreamEvent(kind=ModelEventKind.TEXT_DELTA, delta="x"),) * 200
     model = ScriptedModelProvider((ScriptedModelStep(events=(*chunks, completed("x" * 200))),))
@@ -1552,7 +1567,7 @@ async def test_persisted_judge_guidance_survives_worker_restart_without_duplicat
     )
     waiting = asyncio.Event()
 
-    async def wait(run_id, delay):
+    async def wait(run_id, delay, *, transient):
         waiting.set()
         await asyncio.Event().wait()
 
@@ -1579,7 +1594,7 @@ async def test_persisted_judge_guidance_survives_worker_restart_without_duplicat
         tool_catalog=InMemoryToolCatalog(()), tool_executor=InMemoryToolExecutor({}, {}),
     )
 
-    async def no_wait(run_id, delay):
+    async def no_wait(run_id, delay, *, transient):
         pass
 
     monkeypatch.setattr(recovered, "_wait_for_model_retry", no_wait)
@@ -5168,9 +5183,9 @@ async def test_cancel_during_provider_backoff_stops_without_another_request(
     waiting = asyncio.Event()
     original = loop._wait_for_model_retry
 
-    async def wait(run_id, delay):
+    async def wait(run_id, delay, *, transient):
         waiting.set()
-        await original(run_id, delay)
+        return await original(run_id, delay, transient=transient)
 
     monkeypatch.setattr(loop, "_wait_for_model_retry", wait)
     execution = asyncio.create_task(loop.execute(handle.run_id, CONTEXT))
@@ -5549,7 +5564,7 @@ async def test_network_retry_checkpoint_recovers_after_worker_restart(monkeypatc
     runtime, handle, loop, _ = await setup_loop(model)
     waiting = asyncio.Event()
 
-    async def wait(run_id, delay):
+    async def wait(run_id, delay, *, transient):
         waiting.set()
         await asyncio.Event().wait()
 
@@ -5576,7 +5591,7 @@ async def test_network_retry_checkpoint_recovers_after_worker_restart(monkeypatc
     )
     delays = []
 
-    async def record_wait(run_id, delay):
+    async def record_wait(run_id, delay, *, transient):
         delays.append(delay)
 
     monkeypatch.setattr(recovered, "_wait_for_model_retry", record_wait)

@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import asyncio
 from bisect import bisect_left
-from contextlib import AsyncExitStack, asynccontextmanager
+from contextlib import AsyncExitStack, aclosing, asynccontextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 import hashlib
@@ -23,6 +23,7 @@ from sagents.v2.contracts.events import (
     RuntimeEvent,
 )
 from sagents.v2.contracts.errors import ErrorCategory, SageV2Error
+from sagents.v2.contracts.principals import ActorRef
 from sagents.v2.runtime.distributed.redis_coordination import (
     RedisGuard,
     active_worker_fence,
@@ -30,12 +31,12 @@ from sagents.v2.runtime.distributed.redis_coordination import (
 )
 from sagents.v2.runtime.observability.logs import get_logger
 
-from sagents.v2.contracts.run_state import RunState, SessionConcurrencyMode, TERMINAL_RUN_STATES
+from sagents.v2.contracts.run_state import RunState, SessionConcurrencyMode, SessionSnapshot, TERMINAL_RUN_STATES
 from sagents.v2.runtime.session.contracts import RunRecoveryState, SessionEventPage
 from sagents.v2.runtime.session.journal import RunRowSnapshot
 
 from .aggregate import _json
-from . import archive_history_index
+import sagents.v2.runtime.session.plugins._shared.archive_history_index as archive_history_index
 from .cache import cached_session_operation
 from .loading import DurableSessionLoading
 
@@ -182,6 +183,10 @@ class RedisSessionCoordination:
         ):
             await self._reload_session_from_storage_locked(session_id)
             self._recovery_required.discard(session_id)
+        if session_id in self._archived_serial_prefix and self._session_cache.operation_name in {
+            "list_session_runs", "delete_session", "restore_session_backup", "publish_session_commit",
+        }:
+            await self._expand_serial_prefix_locked(session_id)
         if deleted == "1" and session_id not in self._backup_restores.get():
             raise self._not_found("session.not_found", session_id)
 
@@ -221,6 +226,12 @@ class RedisSessionCoordination:
                 eligible = not await self._redis.sismember(self._key("resident"), sid)
             else:
                 eligible = revision == archived
+                if (not eligible and identity_key == "run_id" and sid in self._archived_serial_prefix
+                        and identity not in self._runs and revision == str(self._persisted_session_revisions.get(sid))
+                        and archived and int(archived) >= self._archived_serial_prefix[sid]):
+                    # The local overlay contains every Run created since this
+                    # serial prefix. Its older immutable Runs remain in SQL.
+                    eligible = True
                 if not eligible and through_sequence is not None and archived is not None:
                     saved_revision, _, saved_sequence = (prefix[0] or "").partition(":")
                     if saved_revision == archived and saved_sequence.isdecimal():
@@ -246,59 +257,122 @@ class RedisSessionCoordination:
         query = getattr(self._archive, "_query_recent_context_window", None)
         if not callable(query):
             return None
-        async with self._indexed_context_reader(session_id, through_sequence) as reader:
-            if reader is not None:
-                return await query(session_id, through_sequence, max_turns, max_bytes)
+        await self._ensure_ready()
         key = self._session_key(session_id)
-        async with self._guard("session:" + session_id, "read_recent_context_window"):
-            revision, archived, deleted, prefix = await self._redis.hmget(
-                key, ("revision", "archived_revision", "deleted", "archived_prefix"),
+        fields = ("revision", "archived_revision", "deleted", "archived_prefix", "commit_id")
+        # The SQL snapshot and Redis suffix are immutable for this generation.
+        # Never pin a writer's distributed guard while reading a legacy journal.
+        head = await self._redis.hmget(key, fields)
+        revision, archived, deleted, prefix, commit = head
+        if deleted == "1":
+            return None
+        if revision is None or not commit:
+            verified, result = await self._read_archived_command(
+                session_id, query, through_sequence, max_turns, max_bytes,
             )
-            if deleted == "1" or not revision or not archived:
-                return None
-            prefix_revision, _, prefix_sequence = (prefix or "").partition(":")
-            if prefix_revision != archived or not prefix_sequence.isdecimal():
-                return None
-            archived_end = int(prefix_sequence)
-            if through_sequence <= archived_end:
-                return await query(session_id, through_sequence, max_turns, max_bytes)
-            if int(revision) - int(archived) > _MAX_RECOVERY_DELTA_REVISIONS:
-                return None
-            rows = await self._read_archived_delta_rows(key, int(archived), int(revision))
-            if rows is None:
-                return None
-            suffix = self._recent_context_suffix(rows, archived_end, through_sequence)
-            if suffix is None:
-                return None
-            groups, events, spanning_run = suffix
-            turn_limit = max_turns
-            selected, used = set(), 0
-            for run_id, _, _, size, _ in groups:
-                if (max_turns is not None and len(selected) >= max_turns) or used + size > max_bytes:
-                    # Still verify the archived prefix permits a serial window.
-                    max_turns, max_bytes = 0, 0
-                    break
-                selected.add(run_id)
-                used += size
-            else:
-                max_turns = None if max_turns is None else max_turns - len(selected)
-                max_bytes -= used
-                if max_turns is not None and spanning_run in selected:
-                    max_turns += 1
-            base = await query(session_id, archived_end, max_turns, max_bytes)
-            if base is None:
-                return None
-            archived_events, archived_ids = base
-            retained = archived_ids | selected
-            if turn_limit is not None and len(retained) > turn_limit:
-                # The shared Run had no visible item in the archive. Discard
-                # the extra older Run allowed when budgeting its shared slot.
-                retained -= {archived_events[0].run_id}
-            return (*(
-                event for event in archived_events if event.run_id in retained
-            ), *(
-                RuntimeEvent.model_validate(row) for row in events if row["run_id"] in selected
-            )), retained
+            return result if verified else None
+        if not archived:
+            return None
+        options = {}
+        if (session_id in self._loaded_session_ids and session_id not in self._deferred_run_events
+                and revision == str(self._persisted_session_revisions.get(session_id))
+                and self._sessions[session_id].last_sequence < 512):
+            # A tiny conversation may have thousands of large checkpoint
+            # mutations. Its complete local roster avoids scanning those JSONs.
+            ids = self._session_run_ids_locked(session_id)
+            if all(self._runs[rid].concurrency_mode == SessionConcurrencyMode.SERIAL for rid in ids):
+                options["resident_serial_ids"] = ids
+        if revision == archived:
+            result = await query(session_id, through_sequence, max_turns, max_bytes, **options)
+        else:
+            result = await self._recent_window_with_suffix(
+                session_id, key, query, through_sequence, max_turns, max_bytes, revision, archived, prefix, options,
+            )
+        current = await self._redis.hmget(key, ("revision", "deleted", "commit_id"))
+        if tuple(current) != (revision, deleted, commit):
+            return None
+        return result
+
+    async def _recent_window_with_suffix(
+        self, session_id, key, query, through_sequence, max_turns, max_bytes, revision, archived, prefix, options,
+    ):
+        prefix_revision, _, prefix_sequence = (prefix or "").partition(":")
+        if prefix_revision != archived or not prefix_sequence.isdecimal():
+            return None
+        archived_end = int(prefix_sequence)
+        if through_sequence <= archived_end:
+            return await query(session_id, through_sequence, max_turns, max_bytes, **options)
+        if int(revision) - int(archived) > _MAX_RECOVERY_DELTA_REVISIONS:
+            return None
+        rows = await self._read_archived_delta_rows(key, int(archived), int(revision))
+        if rows is None:
+            return None
+        suffix = self._recent_context_suffix(rows, archived_end, through_sequence)
+        if suffix is None:
+            return None
+        groups, events, spanning_run = suffix
+        turn_limit = max_turns
+        selected, used = set(), 0
+        for run_id, _, _, size, _ in groups:
+            if (max_turns is not None and len(selected) >= max_turns) or used + size > max_bytes:
+                # Still verify the archived prefix permits a serial window.
+                max_turns, max_bytes = 0, 0
+                break
+            selected.add(run_id)
+            used += size
+        else:
+            max_turns = None if max_turns is None else max_turns - len(selected)
+            max_bytes -= used
+            if max_turns is not None and spanning_run in selected:
+                max_turns += 1
+        base = await query(session_id, archived_end, max_turns, max_bytes, **options)
+        if base is None:
+            return None
+        archived_events, archived_ids = base
+        retained = archived_ids | selected
+        if turn_limit is not None and len(retained) > turn_limit:
+            # The shared Run had no visible item in the archive. Discard
+            # the extra older Run allowed when budgeting its shared slot.
+            retained -= {archived_events[0].run_id}
+        return (*(
+            event for event in archived_events if event.run_id in retained
+        ), *(
+            RuntimeEvent.model_validate(row) for row in events if row["run_id"] in selected
+        )), retained
+
+    async def iter_serial_memory_pages(self, sid, *, through_sequence, page_size):
+        """Join an immutable SQL prefix to a bounded, append-only Redis suffix."""
+        read = getattr(self._archive, "_serial_context_pages", None)
+        key = self._session_key(sid)
+        fields = ("revision", "archived_revision", "archived_prefix", "commit_id", "deleted")
+        head = await self._redis.hmget(key, fields)
+        revision, archived, prefix, commit, deleted = head
+        saved, _, sequence = (prefix or "").partition(":")
+        if (not callable(read) or not commit or deleted == "1" or not revision or not archived
+                or saved != archived or not sequence.isdecimal()
+                or not 0 <= int(revision) - int(archived) <= _MAX_RECOVERY_DELTA_REVISIONS):
+            yield None
+            return
+        end = min(int(sequence), through_sequence)
+        rows = await self._read_archived_delta_rows(key, int(archived), int(revision))
+        suffix = self._recent_context_suffix(rows, end, through_sequence) if rows is not None else None
+        if suffix is None:
+            yield None
+            return
+        async with aclosing(read(sid, int(archived), int(revision), end, page_size)) as pages:
+            first = await anext(pages, ())
+            # Archival alone may advance the watermark without changing
+            # the captured prefix or the associated Redis mutations.
+            current = await self._redis.hmget(key, ("revision", "commit_id", "deleted"))
+            if first is None or tuple(current) != (revision, commit, deleted):
+                yield None
+                return
+            if first:
+                yield first
+            async for page in pages:
+                yield page
+        if suffix[1]:
+            yield tuple(RuntimeEvent.model_validate(event) for event in suffix[1])
 
     @staticmethod
     def _recent_context_suffix(rows, archived_end, through_sequence):
@@ -390,7 +464,7 @@ class RedisSessionCoordination:
                 (*page.events, *(RuntimeEvent.model_validate(suffix[n]) for n in sorted(suffix))), total, start,
             )
 
-    async def _read_archived_command(self, session_id, query, *args):
+    async def _read_archived_command(self, session_id, query, *args, archived_run_id=None):
         """Use SQL only while its acknowledged Redis generation remains current."""
         from redis.exceptions import WatchError
 
@@ -403,8 +477,16 @@ class RedisSessionCoordination:
             # Watching the key also detects delete/restore at the same revision.
             await pipe.watch(key)
             revision, archived, deleted = await pipe.hmget(key, ("revision", "archived_revision", "deleted"))
-            if deleted == "1" or revision != archived:
+            if deleted == "1":
                 return False, None
+            if revision != archived:
+                # A newer local overlay contains every Run admitted after
+                # the sparse prefix. WATCH fences restore/delete during SQL.
+                prefix = self._archived_serial_prefix.get(session_id)
+                if (archived_run_id is None or prefix is None or not archived
+                        or int(archived) < prefix or archived_run_id in self._runs
+                        or revision != str(self._persisted_session_revisions.get(session_id))):
+                    return False, None
             if revision is None and await pipe.sismember(self._key("resident"), session_id):
                 return False, None
             result = None
@@ -425,6 +507,53 @@ class RedisSessionCoordination:
                 raise error
             return True, result
 
+    async def get_authorized_session_head(self, session_id, context):
+        """Read a cold coordinator's public head without installing its history."""
+        if session_id in self._loaded_session_ids:
+            return None
+        await self._ensure_ready()
+        revision, deleted, commit_id, encoded = await self._redis.hmget(
+            self._session_key(session_id), ("revision", "deleted", "commit_id", "session_head"),
+        )
+        if deleted == "1" or not encoded or not commit_id:
+            return None
+        try:
+            generation, owner, values = json.loads(encoded)
+            head = SessionSnapshot.model_validate(values)
+            actor = ActorRef.model_validate(owner) if owner is not None else None
+        except (TypeError, ValueError):
+            return None
+        if (generation != commit_id or actor is None or head.session_id != session_id
+                or str(head.revision) != revision):
+            return None
+        self._authorize_session_owner(actor, context)
+        return head
+
+    @cached_session_operation
+    async def get_run_context(self, run_id):
+        if not self._resource_is_loaded("runs", run_id):
+            query = getattr(self._archive, "_query_run_context_in_session", None)
+            if query is not None and (sid := await self._locate_session("run_id", run_id)) is not None:
+                verified, context = await self._read_archived_command(
+                    sid, query, run_id, archived_run_id=run_id,
+                )
+                if verified:
+                    return context
+        return await super().get_run_context(run_id)
+
+    @cached_session_operation
+    async def find_start_run(self, session_id, idempotency_key, context):
+        if session_id in self._archived_serial_prefix:
+            async with self._session_read(session_id):
+                actor = context.actor
+                scope = (actor.tenant_id, actor.principal_type, actor.principal_id, idempotency_key)
+                if scope not in self._start_idempotency and session_id in self._archived_serial_prefix:
+                    handled, result = await self._archive._query_find_start_run(session_id, idempotency_key, context)
+                    if handled:
+                        return result
+                    await self._expand_serial_prefix_locked(session_id)
+        return await super().find_start_run(session_id, idempotency_key, context)
+
     async def _find_indexed_start_run(self, session_id, idempotency_key, context):
         verified, lookup = await self._read_archived_command(
             session_id, getattr(self._archive, "_query_find_start_run", None), idempotency_key, context,
@@ -441,6 +570,19 @@ class RedisSessionCoordination:
         if verified:
             return command
         await self._ensure_session_loaded(session_id)
+        if session_id in self._archived_serial_prefix:
+            async with self._session_read(session_id):
+                self._authorize_session_actor_locked(session_id, context)
+                prefix = self._archived_serial_prefix.get(session_id)
+                if prefix is not None:
+                    newest = max(
+                        (row for row in self._runs.values() if row.session_id == session_id),
+                        key=lambda row: (row.accepted_session_revision, row.created_at, row.run_id),
+                        default=None,
+                    )
+                    if newest is not None and newest.accepted_session_revision > prefix:
+                        return newest.start_command
+                    await self._expand_serial_prefix_locked(session_id)
         return await SessionStoreCoordinator.latest_authorized_session_command(self, session_id, context)
 
     @cached_session_operation
@@ -556,11 +698,24 @@ class RedisSessionCoordination:
                         raise
             if lookup is not None:
                 await self._ensure_session_loaded(lookup)
-                async with self._session_read(lookup):
-                    pass
+                async with self._guard("session:" + lookup, "start_retry"), self._session_read(lookup):
+                    if lookup in self._archived_serial_prefix and scope not in self._start_idempotency:
+                        from sagents.v2.runtime.session.contracts import RunCreationResult
+
+                        receipt = await self._archive._archived_start_receipt(
+                            lookup, command.idempotency_key, context.actor,
+                        )
+                        if receipt is not None:
+                            digest, handle = receipt
+                            self._validate_external_input_roles(command.input, context)
+                            self._require_same_idempotent_request(digest, self._digest(command.model_dump(mode="json")))
+                            return RunCreationResult(handle=handle, events=(), duplicate=True)
+                        await self._expand_serial_prefix_locked(lookup)
             if command.session_id is not None:
                 async with self._session_read(command.session_id):
-                    pass
+                    if (command.continuation_of_run_id or
+                            command.session_concurrency_mode == SessionConcurrencyMode.SNAPSHOT_ISOLATED):
+                        await self._expand_serial_prefix_locked(command.session_id)
             return await super().create_run(command, context)
 
     async def authorize_session_actor(self, session_id, context):
@@ -912,10 +1067,12 @@ class RedisSessionCoordination:
         # Release SQL before taking Redis again, so a concurrent restore which
         # owns Redis and waits for SQL cannot deadlock with acknowledgement.
         async with self._guard("session:" + sid, "archive_session"):
-            await self._ack_archive_snapshot(sid, fields)
+            acknowledged = await self._ack_archive_snapshot(sid, fields)
             current = await self._read_hot_header(key)
             if current.get("deleted") == "1":
                 await self._redis.persist(key)
+            elif acknowledged and "base_archive" in current and current.get("revision") == fields["revision"]:
+                await self._release_archived_run_ledgers(sid, int(current["revision"]))
             compaction = await self._read_compaction_input(key, fields) if current == fields else None
         if compaction is not None:
             # Decode and stage outside the mutation guard. Publication checks the

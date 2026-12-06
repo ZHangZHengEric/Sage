@@ -1,6 +1,6 @@
 """Run coordination owned by the optional structured memory plugin."""
 
-from sagents.v2.memory.plugins.identity import semantic_command_scope
+from sagents.v2.memory.plugins._shared.identity import semantic_command_scope
 from sagents.v2.memory.service import MemoryService
 from sagents.v2.memory.sources import ENGINE_MARKER, published_run_source
 

@@ -147,6 +147,8 @@ async def read_authorized_indexed_page(store, sid, context, *, after, limit, age
 def decode_redis_metadata(
     fields, *, project=project_metadata_state, apply=apply_metadata_delta
 ):
+    if "_replayed" in fields:
+        return project(fields["_replayed"])
     state = project(json.loads(fields["base"]))
     revision = int(state["sessions"][0]["revision"])
     for next_revision, encoded in sorted(
@@ -187,6 +189,7 @@ async def read_redis_metadata_batch(store, session_ids):
         "base_snapshot",
         "base_parts",
         "base_revision",
+        "base_archive",
         "revision",
         "last_sequence",
         "deleted",
@@ -207,6 +210,10 @@ async def read_redis_metadata_batch(store, session_ids):
         operations, reads = [], []
         for sid, head in fields.items():
             if not head or head.get("deleted") == "1":
+                continue
+            if "base_archive" in head:
+                header, payload = await store._replay_hot(store._session_key(sid), initial_header=head)
+                complete[sid] = {**header, "_replayed": payload} if payload is not None else header
                 continue
             if head.get("base_snapshot"):
                 for start in range(0, int(head["base_parts"]), 8):
@@ -271,6 +278,8 @@ async def read_redis_metadata_batch(store, session_ids):
         )
         retry = []
         for index, (sid, head) in enumerate(zip(pending, current)):
+            if sid in complete:
+                continue
             value = fields[sid]
             original_head = dict(zip(names, heads[index]))
             expected = [
