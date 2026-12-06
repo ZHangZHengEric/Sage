@@ -1,6 +1,19 @@
+---
+layout: default
+title: On-demand tool discovery
+parent: Architecture
+nav_order: 23
+lang: en
+ref: v2-detail-sagents-v2-tool-search
+---
+
+{% include lang_switcher.html %}
+
 # On-demand tool discovery
 
 `sage.tool-selection.search` is optional. The primary model calls `tool_search`; the next request carries complete schemas for matching tools, without an auxiliary selector or `tool_expand_tools`. The default remains `llm`.
+
+## Limits and scope
 
 | Field | Owner | Meaning |
 | --- | --- | --- |
@@ -12,18 +25,28 @@
 A zero limit requires an empty direct list. An explicit direct choice overrides a provider's default deferred-loading hint, while authorization, invocation mode and model input filters still apply.
 
 ```python
+from sagents.v2.package.manifest.agents import AgentDefinition
+from sagents.v2.package.manifest.runtime import CapabilitySelection
+
 selection = CapabilitySelection(
-    plugin="sage.tool-selection.search", config={"max_direct_tools": 24},
+    plugin="sage.tool-selection.search",
+    config={"max_direct_tools": 24},
 )
 agent = AgentDefinition(
-    name="Assistant", instructions={"inline": "Use the available tools."},
-    tools=("file_read", "file_write"), direct_tools=("file_read",),
+    name="Assistant",
+    instructions={"inline": "Use the available tools."},
+    tools=("file_read", "file_write"),
+    direct_tools=("file_read",),
 )
 ```
 
-Configure the limit on strategy pages and select direct tools within the Agent's tool scope. MCP tools share that scope with ordinary tools.
+Bind `selection` to `runtime.capabilities["tool.selection-policy"]`. Configure the limit on strategy pages and select direct tools within the Agent's tool scope. MCP tools share that scope with ordinary tools.
+
+## Search and context
 
 Search accepts a nonempty query up to 1024 characters and a limit from 1–16, default 8. Results contain names and short descriptions; full schemas are supplied through the next request's tools. Visibility follows paired successful search results in the actual model context and disappears when those results leave the window or are summarized. It is not a permanent Run-wide activation set.
+
+## SDK integration
 
 `create_loop` uses the compiled Agent's direct list and authorized catalog. Lower-level `create_engine` and `AgentLoopEngine` accept `direct_tools`; custom builders pass that list through `ToolSelectionRequest` and call `select_for_context` after preparing messages. Direct hosts may compose `ToolDiscoveryProvider` with the existing composite catalog/executor and must enforce catalog authorization.
 

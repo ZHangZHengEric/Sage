@@ -317,3 +317,42 @@ async def test_sql_replacement_deletes_checkpoint_lookup_in_the_same_commit(back
             assert [row["checkpoint_id"] for row in compact["checkpoints"]] == [latest.checkpoint_id]
     finally:
         await store.close()
+
+
+@pytest.mark.asyncio
+async def test_checkpoint_history_is_written_once_and_restored_after_reopen(tmp_path):
+    from sagents.v2.agent.checkpoint_history import CheckpointHistory
+    from sagents.v2.agent.state import AgentLoopCheckpointState
+    from sagents.v2.model.contracts import ModelMessage
+
+    path = tmp_path / "sessions"
+    store = FilesystemSessionStore(path)
+    handle = await create(store, "checkpoint-history")
+    run = await store.get_run(handle.run_id)
+    legacy = CheckpointHistory(store, write_references=False)
+    writer = CheckpointHistory(store, write_references=True)
+    state = AgentLoopCheckpointState(
+        turn_id="turn", step_number=1,
+        storage_history_base=(ModelMessage(role="user", content=(TextBlock(text="旧消息" * 12000),)),),
+    )
+    inline = await legacy.encode(run.session_id, state, CONTEXT, ledger_digest="test")
+    assert "storage_history_base" in inline
+    first = await writer.encode(run.session_id, state, CONTEXT, ledger_digest="test")
+    second = await writer.encode(
+        run.session_id, state.model_copy(update={"step_number": 2}), CONTEXT, ledger_digest="test",
+    )
+    assert first["storage_history_base_ref"] == second["storage_history_base_ref"]
+    assert len(json.dumps(second)) < len(json.dumps(inline)) // 10
+    assert len(store._sessions[run.session_id].attachments) == 1
+    await store.close()
+
+    reopened = FilesystemSessionStore(path)
+    try:
+        reader = CheckpointHistory(reopened, write_references=False)
+        for payload in (inline, second):
+            saved = checkpoint(run, 0).model_copy(update={"state": payload})
+            restored = await reader.decode(saved, CONTEXT)
+            assert restored.storage_history_base == state.storage_history_base
+            assert restored.ledger_digest == "test"
+    finally:
+        await reopened.close()

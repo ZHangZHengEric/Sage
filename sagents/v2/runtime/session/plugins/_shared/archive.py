@@ -8,7 +8,6 @@ from . import archive_history_index
 NAMESPACE = "sage.workspace.lifecycle.v1"
 _COMPACT_ARCHIVE_EVERY = 16
 _MAX_ARCHIVE_COMPACTION_REVISIONS = 128
-_MAX_ARCHIVE_METADATA_BYTES = 16 * 1024 * 1024
 _ARCHIVE_DEADLOCK_ATTEMPTS = 4
 
 
@@ -315,33 +314,23 @@ class SqlSessionArchive:
                 raise
 
     async def _compact_archive_metadata(self, cursor, sid, revision, through_revision):
-        cast_type = "TEXT" if self.json_type == "JSONB" else "CHAR"
-        await cursor.execute(
-            f"SELECT OCTET_LENGTH(CAST(compact_state AS {cast_type})) + ("
-            f"SELECT COALESCE(SUM(OCTET_LENGTH(CAST(mutation AS {cast_type}))), 0) "
-            f"FROM {self._table('session_mutations')} WHERE session_id = %s AND revision <= %s) "
-            f"FROM {self._table('sessions')} WHERE session_id = %s", (sid, through_revision, sid),
-        )
-        if int((await cursor.fetchone())[0]) > _MAX_ARCHIVE_METADATA_BYTES:
-            return None
         await cursor.execute(
             f"SELECT compact_state FROM {self._table('sessions')} WHERE session_id = %s", (sid,),
         )
-        base = _decode_json((await cursor.fetchone())[0])
-        await cursor.execute(
-            f"SELECT revision, mutation FROM {self._table('session_mutations')} "
-            "WHERE session_id = %s AND revision <= %s ORDER BY revision", (sid, through_revision),
-        )
-        mutations = await cursor.fetchall()
-        if not mutations:
+        base, = await cursor.fetchone()
+        replay = await self._replay_sql_journal(cursor, sid, base, through_revision)
+        if not replay.count and replay.revision >= through_revision:
             return None
-        last_sequence = _decode_json(mutations[-1][1])["upserts"]["sessions"][0]["last_sequence"]
-        compact = await asyncio.to_thread(
-            lambda: self._compact_state(self._replay_mutations(base, mutations, through_revision, last_sequence)),
-        )
+
+        def compact_prefix():
+            compact = self._compact_state(replay.finish(through_revision, replay.last_sequence))
+            return compact, _json(compact)
+
+        compact, compact_json = await asyncio.to_thread(compact_prefix)
+        del replay
         await cursor.execute(
             f"UPDATE {self._table('sessions')} SET compact_state = CAST(%s AS {self.json_type}) "
-            "WHERE session_id = %s AND revision = %s", (_json(compact), sid, revision),
+            "WHERE session_id = %s AND revision = %s", (compact_json, sid, revision),
         )
         await cursor.execute(
             f"DELETE FROM {self._table('session_mutations')} WHERE session_id = %s AND revision <= %s",

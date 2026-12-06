@@ -112,49 +112,61 @@ class SessionAggregate:
         Changed rows are still validated at every revision, so a later overwrite
         cannot hide corrupt intermediate state. The complete aggregate is built once.
         """
-        state = self.snapshot.model_dump(mode="json")
-        indexes: dict[str, dict[tuple[Any, ...], dict[str, Any]]] = {}
-
-        def index(collection: str) -> dict[tuple[Any, ...], dict[str, Any]]:
-            if collection not in indexes:
-                keys = _IDENTITIES[collection]
-                indexes[collection] = {
-                    tuple(row.get(key) for key in keys): row
-                    for row in state.get(collection, ())
-                }
-            return indexes[collection]
-
+        replay = SessionAggregateReplay(self.snapshot)
         for mutation in mutations:
-            delta = mutation.model_dump(mode="json", exclude={"kind"})
-            for operation in ("upserts", "patches"):
-                for collection, rows in delta[operation].items():
-                    current, keys = index(collection), _IDENTITIES[collection]
-                    for row in rows:
-                        identity = tuple(row.get(key) for key in keys)
-                        if operation == "patches":
-                            if identity not in current:
-                                raise ValueError(f"cannot patch missing {collection} row: {identity}")
-                            row = {**current[identity], **row}
-                        current[identity] = _ROW_TYPES[collection].model_validate(row).model_dump(mode="json")
-            for collection, identities in delta["deletes"].items():
-                current = index(collection)
-                for identity in identities:
-                    current.pop(tuple(identity), None)
-            for operation in ("appends", "replacements"):
-                for collection, values in delta[operation].items():
-                    validated = _MAP_TYPES[collection].dump_python(
-                        _MAP_TYPES[collection].validate_python(values), mode="json")
-                    target = state.setdefault(collection, {})
-                    for key, rows in validated.items():
-                        if operation == "appends":
-                            target.setdefault(key, []).extend(rows)
-                        else:
-                            target[key] = rows
-            for collection, keys in delta["map_deletes"].items():
-                if collection not in _MAP_TYPES:
-                    raise ValueError(f"unknown aggregate map: {collection}")
-                for key in keys:
-                    state.setdefault(collection, {}).pop(key, None)
-        for collection, current in indexes.items():
-            state[collection] = list(current.values())
-        return SessionAggregate(SessionAggregateSnapshotV2.model_validate(state))
+            replay.apply(mutation)
+        return replay.finish()
+
+
+class SessionAggregateReplay:
+    """Keep only the current aggregate while a journal is read in pages."""
+
+    def __init__(self, snapshot: SessionAggregateSnapshotV2):
+        self.state = snapshot.model_dump(mode="json")
+        self.indexes: dict[str, dict[tuple[Any, ...], dict[str, Any]]] = {}
+
+    def _index(self, collection: str):
+        if collection not in self.indexes:
+            keys = _IDENTITIES[collection]
+            self.indexes[collection] = {
+                tuple(row.get(key) for key in keys): row
+                for row in self.state.pop(collection, ())
+            }
+        return self.indexes[collection]
+
+    def apply(self, mutation: SessionStateDeltaMutation) -> None:
+        delta = mutation.model_dump(mode="json", exclude={"kind"})
+        for operation in ("upserts", "patches"):
+            for collection, rows in delta[operation].items():
+                current, keys = self._index(collection), _IDENTITIES[collection]
+                for row in rows:
+                    identity = tuple(row.get(key) for key in keys)
+                    if operation == "patches":
+                        if identity not in current:
+                            raise ValueError(f"cannot patch missing {collection} row: {identity}")
+                        row = {**current[identity], **row}
+                    current[identity] = _ROW_TYPES[collection].model_validate(row).model_dump(mode="json")
+        for collection, identities in delta["deletes"].items():
+            current = self._index(collection)
+            for identity in identities:
+                current.pop(tuple(identity), None)
+        for operation in ("appends", "replacements"):
+            for collection, values in delta[operation].items():
+                validated = _MAP_TYPES[collection].dump_python(
+                    _MAP_TYPES[collection].validate_python(values), mode="json")
+                target = self.state.setdefault(collection, {})
+                for key, rows in validated.items():
+                    if operation == "appends":
+                        target.setdefault(key, []).extend(rows)
+                    else:
+                        target[key] = rows
+        for collection, keys in delta["map_deletes"].items():
+            if collection not in _MAP_TYPES:
+                raise ValueError(f"unknown aggregate map: {collection}")
+            for key in keys:
+                self.state.setdefault(collection, {}).pop(key, None)
+
+    def finish(self) -> SessionAggregate:
+        for collection, current in self.indexes.items():
+            self.state[collection] = list(current.values())
+        return SessionAggregate(SessionAggregateSnapshotV2.model_validate(self.state))

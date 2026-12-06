@@ -124,6 +124,9 @@ def prepare(m, directory):
     server_env = config['services']['sage-server']['environment']
     server_env['SAGE_SCHEDULER_RELEASE_ID'] = m['release']
     server_env['SAGE_V2_LEGACY_SESSION_WRITES'] = '1' if m.get('legacy_session_writes') else '0'
+    server_env['SAGE_V2_CHECKPOINT_HISTORY_REFERENCES'] = (
+        '1' if m.get('checkpoint_history_references') else '0'
+    )
     nginx = (ROOT / 'standalone/nginx.conf').read_text().replace(
         'set $sage_backend sage-server:8090;',
         f"set $sage_backend sage-server-v2-{m['release']}:8090;")

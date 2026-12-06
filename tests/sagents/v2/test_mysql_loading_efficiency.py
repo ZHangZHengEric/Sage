@@ -80,7 +80,7 @@ async def test_different_cold_sessions_fetch_concurrently_and_same_session_fetch
     assert len(state._runs) == 2
 
 
-async def test_cold_descendant_hydration_batches_canonical_state_and_journal():
+async def test_cold_descendant_hydration_reads_journals_in_one_snapshot():
     source = SessionStoreCoordinator()
     root = await source.create_run(command("bulk-root"), CONTEXT)
     payloads, bases, deltas = {}, {}, {}
@@ -104,18 +104,27 @@ async def test_cold_descendant_hydration_batches_canonical_state_and_journal():
     connection.begin = AsyncMock()
     connection.cursor.return_value.__aenter__.return_value = cursor
     async def execute(statement, parameters=()):
-        selected = [sid for sid in parameters if sid in payloads]
-        if "SELECT session_id, compact_state" in statement:
-            cursor.fetchall.return_value = [(sid, json.dumps(bases[sid]),
-                payloads[sid]["sessions"][0]["revision"],
-                payloads[sid]["sessions"][0]["last_sequence"]) for sid in selected]
-        elif "SELECT session_id, revision, mutation" in statement:
-            cursor.fetchall.return_value = [(sid, payloads[sid]["sessions"][0]["revision"],
-                json.dumps(deltas[sid])) for sid in selected]
-        elif "SELECT session_id, run_id, run_sequence, event" in statement:
+        if not statement.lstrip().startswith("SELECT"):
+            return
+        sid = parameters[0]
+        if "SELECT compact_state, revision, last_sequence" in statement:
+            head = payloads[sid]["sessions"][0] if sid in payloads else None
+            cursor.fetchone.return_value = (
+                (json.dumps(bases[sid]), head["revision"], head["last_sequence"])
+                if head else None
+            )
+        elif "SELECT revision, mutation" in statement:
+            assert parameters[2] - parameters[1] <= 32
+            cursor.fetchall.return_value = [(payloads[sid]["sessions"][0]["revision"], json.dumps(deltas[sid]))]
+        elif "SELECT run_id, run_sequence, event" in statement:
             assert "ORDER BY" not in statement
-            cursor.fetchall.return_value = [(sid, rid, event["run_sequence"], json.dumps(event)) for sid in selected
-                for rid, events in payloads[sid]["run_events"].items() for event in reversed(events)]
+            cursor.fetchall.return_value = [
+                (rid, event["run_sequence"], json.dumps(event))
+                for rid, events in payloads[sid]["run_events"].items()
+                for event in reversed(events)
+            ]
+        else:
+            assert not statement.lstrip().startswith("SELECT"), statement
     cursor.execute.side_effect = execute
     @asynccontextmanager
     async def reader():
@@ -128,9 +137,68 @@ async def test_cold_descendant_hydration_batches_canonical_state_and_journal():
         assert "deleted-child" not in state._sessions
         assert set(payloads) <= state._session_cache.users.keys()
     queries = [call for call in cursor.execute.await_args_list if call.args[0].lstrip().startswith("SELECT")]
-    assert len(queries) == 6
-    assert all(len(call.args[1]) <= 128 for call in queries)
+    assert len(queries) == 3 * len(payloads) + 1
     connection.begin.assert_awaited_once()
+
+
+async def test_large_archive_compacts_old_checkpoints_in_pages():
+    from sagents.v2.runtime.session.plugins.mysql.archive import MysqlSessionArchive
+
+    source = SessionStoreCoordinator()
+    created = await source.create_run(command("large-archive"), CONTEXT)
+    sid, rid = created.handle.session_id, created.handle.run_id
+    archive = MysqlSessionArchive("mysql://unused/test")
+    base = archive._compact_state(await source.export_session_state(sid))
+    head = base["sessions"][0]
+    first = head["revision"] + 1
+    last = first + 64
+    checkpoint_body = "history" * 45_000
+    pages, writes = [], []
+    cursor = AsyncMock()
+    cursor.fetchone.return_value = (json.dumps(base),)
+
+    async def execute(statement, parameters=()):
+        if "SELECT revision, mutation" not in statement:
+            if not statement.startswith("SELECT compact_state"):
+                writes.append((statement, parameters))
+            return
+        _, start, end = parameters
+        pages.append((start + 1, end))
+        cursor.fetchall.return_value = [
+            (
+                revision,
+                json.dumps({
+                    "upserts": {
+                        "sessions": [{**head, "revision": revision}],
+                        "checkpoints": [{
+                            "checkpoint_id": f"checkpoint-{revision}",
+                            "checkpoint_codec_version": "agent-loop/4",
+                            "session_id": sid,
+                            "run_id": rid,
+                            "run_sequence": 0,
+                            "session_revision": revision,
+                            "state": {"storage_history_base": checkpoint_body},
+                            "resolved_spec_hash": base["runs"][0]["resolved_spec_hash"],
+                            "created_at": head["created_at"],
+                        }],
+                    },
+                    "patches": {"runs": [{"run_id": rid, "checkpoint_id": f"checkpoint-{revision}"}]},
+                    "deletes": {"checkpoints": [[f"checkpoint-{revision - 1}"]]},
+                }),
+            )
+            for revision in range(start + 1, end + 1)
+        ]
+
+    cursor.execute.side_effect = execute
+    compact = await archive._compact_archive_metadata(cursor, sid, last + 1, last)
+    assert len(checkpoint_body) * (last - first + 1) > 16 * 1024**2
+    assert pages == [(first, first + 31), (first + 32, first + 63), (last, last)]
+    assert compact["sessions"][0]["revision"] == last
+    assert compact["runs"][0]["checkpoint_id"] == f"checkpoint-{last}"
+    checkpoint, = compact["checkpoints"]
+    assert checkpoint["state"]["storage_history_base"] == checkpoint_body
+    assert [sql.split()[0] for sql, _ in writes] == ["UPDATE", "DELETE"]
+    assert writes[-1][1] == (sid, last)
 
 
 async def test_bulk_loading_shares_existing_single_session_load_lock():

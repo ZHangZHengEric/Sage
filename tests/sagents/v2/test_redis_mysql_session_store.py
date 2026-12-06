@@ -632,20 +632,22 @@ async def test_unfinished_run_is_recovered_from_redis_after_restart():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("operation", ["_fetch_session", "_archive_session"])
-async def test_hot_session_replay_allows_redis_coordination_progress(operation):
+async def test_hot_session_replay_allows_redis_coordination_progress(operation, monkeypatch):
     redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
     value = store(redis, Archive())
     created = await value.create_run(command(), CONTEXT)
     await transition(value, created, RunState.CANCELLED, "cancel")
     value.snapshot_interval = 1
     entered, release, timed_out = threading.Event(), threading.Event(), threading.Event()
-    original = value._decode_hot
+    from sagents.v2.runtime.session.plugins._shared.aggregate import SessionJournalReplay
 
-    def slow_decode(fields):
+    original = SessionJournalReplay.apply_rows
+
+    def slow_decode(replay, rows):
         entered.set()
         if not release.wait(timeout=2):
             timed_out.set()
-        return original(fields)
+        return original(replay, rows)
 
     async def renew_while_replaying():
         assert await asyncio.to_thread(entered.wait, 2)
@@ -654,7 +656,18 @@ async def test_hot_session_replay_allows_redis_coordination_progress(operation):
         release.set()
         return renewed_before_replay_finished
 
-    value._decode_hot = slow_decode
+    if operation == "_fetch_session":
+        monkeypatch.setattr(SessionJournalReplay, "apply_rows", slow_decode)
+    else:
+        decode_hot = value._decode_hot
+
+        def slow_archive_decode(fields):
+            entered.set()
+            if not release.wait(timeout=2):
+                timed_out.set()
+            return decode_hot(fields)
+
+        monkeypatch.setattr(value, "_decode_hot", slow_archive_decode)
     heartbeat = asyncio.create_task(renew_while_replaying())
     replay = asyncio.create_task(getattr(value, operation)(created.handle.session_id))
     try:
@@ -663,7 +676,6 @@ async def test_hot_session_replay_allows_redis_coordination_progress(operation):
     finally:
         release.set()
         await asyncio.gather(heartbeat, replay, return_exceptions=True)
-        value._decode_hot = original
         await value.close()
 
 
