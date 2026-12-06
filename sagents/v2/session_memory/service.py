@@ -4,10 +4,12 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+import logging
+import contextvars
 import json
 from pathlib import Path
 from tempfile import NamedTemporaryFile
-from weakref import finalize
+from weakref import WeakValueDictionary, finalize
 from collections import OrderedDict
 from collections.abc import Iterable
 from contextlib import aclosing
@@ -81,6 +83,7 @@ class _RequestBoundary:
     deferred_count: int = 0
     deferred_ids: frozenset[str] = frozenset()
     stored_history: _StoredHistoricalIds | None = None
+    prefix: tuple[str, int] | None = None
 
 
 class SessionMemoryService:
@@ -103,9 +106,111 @@ class SessionMemoryService:
         # provider. Purely an optimisation: losing it re-syncs, never corrupts.
         self._indexed: OrderedDict[str, OrderedDict[str, str]] = OrderedDict()
         self._lock = asyncio.Lock()
+        self.serial_index = callable(getattr(provider, "recall_prefix", None))
+        self._index_jobs = {}
+        self._index_pending = {}
+        self._index_slots = asyncio.Semaphore(2)
+        self._index_locks = WeakValueDictionary()
+
+    def schedule_history_index(self, run_id, history):
+        """Coalesce terminal notifications. Never await index IO in the Agent loop."""
+        if not self.serial_index:
+            return
+        deferred = self._deferred_projections.get(run_id)
+        boundary = self._boundaries.get(run_id)
+        sid = deferred[0] if deferred else boundary.session_id if boundary else None
+        if not sid:
+            return
+        if sid in self._index_jobs:
+            self._index_pending[sid] = (run_id, history)
+            return
+        if len(self._index_jobs) >= _MAX_TRACKED_SESSIONS:
+            return  # Next terminal notification or recall catches up from the durable cursor.
+        self._index_jobs[sid] = asyncio.create_task(
+            self._index_worker(sid, run_id, history), context=contextvars.Context(),
+        )
+
+    async def _index_worker(self, sid, run_id, history):
+        try:
+            while True:
+                try:
+                    read = getattr(history, "committed_memory_events", None)
+                    cached = read(run_id) if callable(read) and len(self._index_jobs) <= 4 else None
+                    if cached is None or cached[0] != sid or not await self._append_terminal(history, cached):
+                        async with self._index_slots:
+                            await self._ensure_prefix(sid, run_id, history, terminal=True)
+                    cached = None
+                except Exception:
+                    logging.getLogger(__name__).warning("Session index update failed for %s", run_id, exc_info=True)
+                pending = self._index_pending.pop(sid, None)
+                if not pending:
+                    return
+                run_id, history = pending
+        finally:
+            self._index_jobs.pop(sid, None)
+
+    @staticmethod
+    def _identity(message):
+        return json.dumps((message.metadata.get("source_run_id"), message.metadata.get("source_item_id"),
+                           message.role, message.tool_call_id), separators=(",", ":"))
+
+    async def _append_terminal(self, history, cached):
+        sid, created, base, end, events = cached
+        provider = self.provider
+
+        def project(start):
+            messages = history.projector.project(events)
+            return tuple(map(self._identity, messages)), self._records(sid, messages, start_position=start)
+
+        if not base and not await provider.index_io(lambda: provider.progress(sid, created, 0)):
+            return False
+        return await provider.index_terminal(sid, created, base, end, project)
+
+    async def _ensure_prefix(self, sid, run_id, history, *, terminal=False, retained=()):
+        provider = self.provider
+        async with self._index_locks.setdefault(sid, asyncio.Lock()):
+            anchor = await history.memory_anchor(run_id, terminal=terminal)
+            if anchor is None or anchor[0] != sid:
+                return None
+            _, created, base, end = anchor
+            for through in dict.fromkeys((base, end)):
+                progress = await provider.index_io(lambda: provider.progress(sid, created, through))
+                if progress is None:
+                    return None
+                epoch, after, count = progress
+                if after == through:
+                    continue
+                async with aclosing(history.iter_serial_messages(sid, after, through)) as pages:
+                    async for messages in pages:
+                        if messages is None and terminal and after == base and through == end:
+                            messages = await history.terminal_messages(run_id, after, through)
+                        if messages is None:
+                            return None
+
+                        def append():
+                            records = self._records(sid, messages, start_position=count)
+                            identities = tuple(map(self._identity, messages))
+                            return provider.append_page(sid, progress, count, identities, records)
+                        if not await provider.index_io(append):
+                            return None
+                        count += len(messages)
+                        await asyncio.sleep(0)
+                if not await provider.index_io(lambda: provider.append_page(
+                    sid, progress, count, (), (), publish=through,
+                )):
+                    return None
+            if terminal:
+                return None
+            stop = count - len(retained)
+            if stop < 0:
+                return None
+            identities = tuple(map(self._identity, retained))
+            if await provider.index_io(lambda: provider.matches_suffix(sid, stop, identities)):
+                return epoch, stop
+            return None
 
     async def observe_deferred_projection(
-        self, run_id, projection, *, session_id, source_messages, load_omitted, iter_omitted=None,
+        self, run_id, projection, *, session_id, source_messages, load_omitted, iter_omitted=None, serial_history=None,
     ) -> None:
         """Record request visibility without reading archived messages during inference."""
         async with self._lock:
@@ -122,14 +227,14 @@ class SessionMemoryService:
                 # Only the canonical ledger and visibility boundary participate
                 # in recall. Never retain hydrated model inputs (e.g. base64 images).
                 boundary = projection.model_copy(update={"messages": ()})
-                self._deferred_projections[run_id] = (session_id, boundary, source_messages, load_omitted, iter_omitted)
+                self._deferred_projections[run_id] = (session_id, boundary, source_messages, load_omitted, iter_omitted, serial_history)
                 self._deferred_projections.move_to_end(run_id)
                 while len(self._deferred_projections) > _MAX_TRACKED_RUNS:
                     self._deferred_projections.popitem(last=False)
         if offset:
             await self.observe_projection(
                 run_id, projection, session_id=session_id, source_messages=source_messages,
-                source_offset=offset, deferred_ids=ids, stored_history=stored_history,
+                source_offset=offset, deferred_ids=ids, stored_history=stored_history, prefix=previous.prefix,
             )
 
     async def observe_projection(
@@ -142,6 +247,7 @@ class SessionMemoryService:
         source_offset: int = 0,
         deferred_ids: frozenset[str] = frozenset(),
         stored_history: _StoredHistoricalIds | None = None,
+        prefix: tuple[str, int] | None = None,
     ) -> None:
         prefix_token = verified_summary_prefix_token(run_id, projection.historical_messages)
         previous = self._boundaries.get(run_id)
@@ -232,7 +338,7 @@ class SessionMemoryService:
             summary_prefix_token=prefix_token,
             deferred_count=source_offset,
             deferred_ids=deferred_ids,
-            stored_history=stored_history,
+            stored_history=stored_history, prefix=prefix,
         )
         async with self._lock:
             self._remember_locked(session_id, remembered)
@@ -260,11 +366,20 @@ class SessionMemoryService:
         async with self._lock:
             deferred = self._deferred_projections.get(run_id)
         if deferred is not None and deferred[0] == session_id:
-            _, projection, source_messages, load_omitted, iter_omitted = deferred
+            _, projection, source_messages, load_omitted, iter_omitted, serial_history = deferred
             stored_history = None
             offset = 0
             omitted = ()
-            if self.stream_omitted_memory and iter_omitted is not None:
+            prefix = None
+            if serial_history is not None and self.serial_index:
+                history, retained = serial_history
+                try:
+                    prefix = await self._ensure_prefix(session_id, run_id, history, retained=retained)
+                except Exception:
+                    logging.getLogger(__name__).warning("Session index catch-up failed for %s", run_id, exc_info=True)
+            if prefix is not None:
+                offset = count = prefix[1]
+            elif self.stream_omitted_memory and iter_omitted is not None:
                 stored_history = _StoredHistoricalIds(())
                 async with aclosing(iter_omitted()) as pages:
                     async for messages in pages:
@@ -286,7 +401,7 @@ class SessionMemoryService:
                     })
             await self.observe_projection(
                 run_id, projection, session_id=session_id, source_offset=offset,
-                source_messages=(*omitted, *source_messages), stored_history=stored_history,
+                source_messages=(*omitted, *source_messages), stored_history=stored_history, prefix=prefix,
             )
             async with self._lock:
                 if self._deferred_projections.get(run_id) is deferred:
@@ -307,7 +422,7 @@ class SessionMemoryService:
         if (
             boundary is None
             or boundary.session_id != session_id
-            or (not boundary.historical and boundary.stored_history is None)
+            or (not boundary.historical and boundary.stored_history is None and not boundary.prefix)
         ):
             return ()
         current_call_records = (
@@ -318,7 +433,7 @@ class SessionMemoryService:
         if tool_call_id is not None and boundary.stored_history is not None:
             current_call_records |= await asyncio.to_thread(boundary.stored_history.records_for_call, tool_call_id)
         historical_record_ids = boundary.historical - current_call_records
-        if not historical_record_ids and boundary.stored_history is None:
+        if not historical_record_ids and boundary.stored_history is None and not boundary.prefix:
             return ()
         query = SessionMemoryQuery(
             session_id=session_id,
@@ -328,7 +443,14 @@ class SessionMemoryService:
             included_record_ids=tuple(sorted(historical_record_ids)),
             excluded_record_ids=tuple(sorted(current_call_records)),
         )
-        if boundary.stored_history is not None:
+        if boundary.prefix is not None:
+            hits = await self.provider.recall_prefix(query, boundary.prefix, tool_call_id)
+            candidates = {hit.record.record_id for hit in hits} - historical_record_ids - current_call_records
+            if candidates:
+                historical_record_ids |= await self.provider.index_io(
+                    lambda: self.provider.prefix_members(session_id, boundary.prefix, candidates)
+                )
+        elif boundary.stored_history is not None:
             read = getattr(self.provider, "recall_with_history_ids")
             hits = await read(query, boundary.stored_history)
             # Verify a bounded set of returned IDs without rebuilding the
@@ -359,6 +481,12 @@ class SessionMemoryService:
         return frozenset(found)
 
     async def forget_session(self, session_id: str) -> None:
+        self._index_pending.pop(session_id, None)
+        job = self._index_jobs.get(session_id)
+        if job:
+            job.cancel()
+            await asyncio.gather(job, return_exceptions=True)
+            self._index_jobs.pop(session_id, None)
         await self.provider.forget_session(session_id)
         async with self._lock:
             self._indexed.pop(session_id, None)

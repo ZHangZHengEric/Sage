@@ -670,7 +670,7 @@ class SqlRunReads:
             )
         return tuple(RuntimeEvent.model_validate(_decode_json(raw)) for (raw,) in rows)
 
-    async def _serial_context_pages(self, sid, start_revision, end_revision, through, page_size):
+    async def _serial_context_pages(self, sid, start_revision, end_revision, through, page_size, *, after_sequence=0):
         """Prove the serial prefix and read its pages in one SQL snapshot."""
         await self._ensure_ready()
         async with self._reader_connection() as connection:
@@ -694,7 +694,7 @@ class SqlRunReads:
                         or int(head[1]) < through or str(head[0]) != head[2] or head[3] != "true"):
                     yield None
                     return
-                after = 0
+                after = after_sequence
                 while after < through:
                     events = await self._read_session_event_page_rows(
                         cursor, sid, after, through, page_size, context_only=True,

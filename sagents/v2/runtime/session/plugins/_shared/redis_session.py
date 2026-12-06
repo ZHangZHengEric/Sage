@@ -340,7 +340,7 @@ class RedisSessionCoordination:
             RuntimeEvent.model_validate(row) for row in events if row["run_id"] in selected
         )), retained
 
-    async def iter_serial_memory_pages(self, sid, *, through_sequence, page_size):
+    async def iter_serial_memory_pages(self, sid, *, through_sequence, page_size, after_sequence=0):
         """Join an immutable SQL prefix to a bounded, append-only Redis suffix."""
         read = getattr(self._archive, "_serial_context_pages", None)
         key = self._session_key(sid)
@@ -359,7 +359,8 @@ class RedisSessionCoordination:
         if suffix is None:
             yield None
             return
-        async with aclosing(read(sid, int(archived), int(revision), end, page_size)) as pages:
+        options = {"after_sequence": after_sequence} if after_sequence else {}
+        async with aclosing(read(sid, int(archived), int(revision), end, page_size, **options)) as pages:
             first = await anext(pages, ())
             # Archival alone may advance the watermark without changing
             # the captured prefix or the associated Redis mutations.
@@ -372,7 +373,8 @@ class RedisSessionCoordination:
             async for page in pages:
                 yield page
         if suffix[1]:
-            yield tuple(RuntimeEvent.model_validate(event) for event in suffix[1])
+            yield tuple(RuntimeEvent.model_validate(event) for event in suffix[1]
+                        if event["session_sequence"] > after_sequence)
 
     @staticmethod
     def _recent_context_suffix(rows, archived_end, through_sequence):
@@ -506,6 +508,36 @@ class RedisSessionCoordination:
             if error is not None:
                 raise error
             return True, result
+
+    def committed_memory_events(self, run_id):
+        """Snapshot only a small, already-persisted serial Run without taking a reader lease."""
+        run = self._runs.get(run_id)
+        if (run is None or run.state not in TERMINAL_RUN_STATES
+                or run.concurrency_mode != SessionConcurrencyMode.SERIAL
+                or not 0 < run.last_run_sequence <= 128):
+            return None
+        session = self._sessions.get(run.session_id)
+        events = self._run_events.get(run_id)
+        if (session is None or session.revision != self._persisted_session_revisions.get(run.session_id)
+                or not events or len(events) != run.last_run_sequence
+                or any(e.session_sequence != i or e.run_id != run_id
+                       for i, e in enumerate(events, run.base_session_sequence + 1))):
+            return None
+        return (run.session_id, session.created_at.isoformat(), run.base_session_sequence,
+                events[-1].session_sequence, tuple(events))
+
+    async def memory_session_created_at(self, sid):
+        """Identify the session generation without installing an evicted execution cache."""
+        revision, deleted, commit, raw = await self._redis.hmget(
+            self._session_key(sid), ("revision", "deleted", "commit_id", "session_head"),
+        )
+        if not raw or not commit or deleted == "1":
+            return None
+        generation, _, values = json.loads(raw)
+        head = SessionSnapshot.model_validate(values)
+        if generation == commit and head.session_id == sid and str(head.revision) == revision:
+            return head.created_at.isoformat()
+        return None
 
     async def get_authorized_session_head(self, session_id, context):
         """Read a cold coordinator's public head without installing its history."""

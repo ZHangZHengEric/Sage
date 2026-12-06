@@ -27,6 +27,7 @@ from sagents.v2.contracts.items import (
     Visibility,
 )
 from sagents.v2.contracts.run_state import (
+    TERMINAL_RUN_STATES,
     RunSnapshot,
     SessionConcurrencyMode,
     SessionSnapshot,
@@ -500,6 +501,51 @@ class SessionHistoryLedgerBuilder:
             return messages[start:]
         return messages
 
+    @property
+    def supports_serial_index(self):
+        return (type(self.projector) is SessionEventModelProjector
+                and callable(getattr(self.reader, "iter_serial_memory_pages", None)))
+
+    def committed_memory_events(self, run_id):
+        read = getattr(self.reader, "committed_memory_events", None)
+        return read(run_id) if callable(read) else None
+
+    async def memory_anchor(self, run_id, *, terminal=False):
+        run = await self._history_anchor(run_id)
+        if run.concurrency_mode != SessionConcurrencyMode.SERIAL:
+            return None
+        end = run.base_session_sequence
+        if terminal:
+            if run.state not in TERMINAL_RUN_STATES or not run.last_run_sequence:
+                return None
+            events = await self.reader.read_events(
+                run_id, after_sequence=run.last_run_sequence - 1, limit=1,
+            )
+            if not events or not events[0].session_sequence or events[0].run_sequence != run.last_run_sequence:
+                return None
+            end = events[0].session_sequence
+        read_created = getattr(self.reader, "memory_session_created_at", None)
+        if callable(read_created):
+            created = await read_created(run.session_id)
+            if created is None:
+                return None
+        else:
+            created = (await self.reader.get_session(run.session_id)).created_at.isoformat()
+        return run.session_id, created, run.base_session_sequence, end
+
+    async def terminal_messages(self, run_id, after, through):
+        # A new Redis session may not have an SQL archive yet. Only accept a
+        # complete, contiguous single-Run suffix in that case.
+        if not 0 < through - after <= self._CONTEXT_PAGE_SIZE:
+            return None
+        events = await self.reader.read_events(run_id, limit=through - after)
+        if len(events) != through - after or any(
+            e.run_id != run_id or e.session_sequence != i
+            for i, e in enumerate(events, after + 1)
+        ):
+            return None
+        return self.projector.project(events)
+
     async def iter_omitted_memory(self, run_id, retained):
         """Project complete serial Runs, carrying a split Run across page boundaries."""
         read = getattr(self.reader, "iter_serial_memory_pages", None)
@@ -508,6 +554,21 @@ class SessionHistoryLedgerBuilder:
                 or run.concurrency_mode != SessionConcurrencyMode.SERIAL):
             yield await self.omitted_storage_base(run_id, retained)
             return
+
+        async with aclosing(self.iter_serial_messages(
+            run.session_id, 0, run.base_session_sequence, retained,
+        )) as pages:
+            async for page in pages:
+                if page is None:
+                    break
+                yield page
+            else:
+                return
+        yield await self.omitted_storage_base(run_id, retained)
+
+    async def iter_serial_messages(self, session_id, after, through, retained=()):
+        """Only resume at a complete serial Run boundary."""
+        read = getattr(self.reader, "iter_serial_memory_pages")
 
         def identity(message):
             return (message.metadata.get("source_run_id"), message.metadata.get("source_item_id"),
@@ -529,7 +590,8 @@ class SessionHistoryLedgerBuilder:
         with closing(sqlite3.connect("")) as connection:
             seen = _SeenHistoryItems(connection)
             async with aclosing(read(
-                run.session_id, through_sequence=run.base_session_sequence, page_size=self._CONTEXT_PAGE_SIZE,
+                session_id, through_sequence=through, page_size=self._CONTEXT_PAGE_SIZE,
+                **({"after_sequence": after} if after else {}),
             )) as pages:
                 async for page in pages:
                     if page is None:
@@ -547,7 +609,7 @@ class SessionHistoryLedgerBuilder:
                     if batch:
                         yield tuple(batch)
                     return
-        yield await self.omitted_storage_base(run_id, retained)
+        yield None
 
     async def omitted_storage_base(self, run_id: str, retained: tuple[ModelMessage, ...]):
         run = await self._history_anchor(run_id)

@@ -176,6 +176,9 @@ class DefaultContextAssembler:
         self._projection_signatures.pop(run_id, None)
         if self.history is not None:
             self.history.release_history(run_id)
+            schedule = getattr(self.projection_observer, "schedule_history_index", None)
+            if callable(schedule) and self.history.supports_serial_index:
+                schedule(run_id, self.history)
 
     def storage_history_base(self, run_id):
         read = getattr(self.history, "storage_base", None)
@@ -557,6 +560,8 @@ class DefaultContextAssembler:
         history = self.history
         if getattr(self.projection_observer, "stream_omitted_memory", False):
             options["iter_omitted"] = lambda: history.iter_omitted_memory(run_id, base)
+            if history.supports_serial_index and getattr(self.projection_observer, "serial_index", False):
+                options["serial_history"] = (history, base)
         await observe(
             run_id, projection, session_id=session_id, source_messages=source_ledger,
             load_omitted=lambda: history.omitted_storage_base(run_id, base), **options,

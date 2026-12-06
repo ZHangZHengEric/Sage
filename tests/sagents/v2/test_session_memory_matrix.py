@@ -699,3 +699,160 @@ async def test_session_memory_indexes_through_the_context_assembler(tmp_path):
         limit=5,
     )
     assert [hit.record.record_id for hit in hits] == ["item_old"]
+
+
+@pytest.mark.asyncio
+async def test_terminal_index_resumes_from_durable_boundary_and_preserves_recall(tmp_path):
+    sid = "durable-index"
+
+    def message(i):
+        return ModelMessage(
+            role="assistant", content=(TextBlock(text=f"Saturn release {i}"),),
+            metadata={"source_run_id": str(i), "source_item_id": f"id-{i}"},
+            tool_calls=(ModelToolCall(tool_call_id="self", name="search", arguments={}),) if i == 2 else (),
+        )
+
+    entered, resume = asyncio.Event(), asyncio.Event()
+    reads = []
+
+    class History:
+        async def memory_anchor(self, rid, *, terminal):
+            end = int(rid)
+            return sid, "created", end - 1, end if terminal else end - 1
+
+        async def iter_serial_messages(self, session, after, through):
+            reads.append((after, through))
+            if after == 0:
+                entered.set()
+                await resume.wait()
+            for i in range(after + 1, through + 1):
+                yield (message(i),)
+
+    history = History()
+
+    async def unexpected():
+        raise AssertionError("replayed historical messages instead of using the index")
+
+    async def observe(service, rid):
+        retained = (message(int(rid) - 1),)
+        await service.observe_deferred_projection(
+            rid, ContextProjection(messages=retained, source_message_count=1),
+            session_id=sid, source_messages=retained, load_omitted=unexpected,
+            serial_history=(history, retained),
+        )
+
+    service = SessionMemoryService(SqliteBm25SessionMemoryProvider(tmp_path))
+    await observe(service, "4")
+    service.schedule_history_index("4", history)
+    await asyncio.wait_for(entered.wait(), timeout=3)
+    assert not service._index_jobs[sid].done()
+    recall = asyncio.create_task(service.recall(run_id="4", session_id=sid, text="Saturn", limit=1,
+                                                tool_call_id="self"))
+    resume.set()
+    hits = await recall
+    assert [hit.record.record_id for hit in hits] == ["id-1"]
+    assert reads == [(0, 3), (3, 4)]
+    assert not service._index_jobs
+    reopened = SessionMemoryService(SqliteBm25SessionMemoryProvider(tmp_path))
+    await observe(reopened, "5")
+    reopened.schedule_history_index("5", history)
+    await reopened._index_jobs[sid]
+    assert reads == [(0, 3), (3, 4), (4, 5)]
+    hits = await reopened.recall(run_id="5", session_id=sid, text="Saturn", limit=5)
+    assert {h.record.record_id for h in hits} == {"id-1", "id-2", "id-3"}
+    assert len(reads) == 3
+    # An older projection cannot see retained or subsequently indexed messages.
+    old = await service.recall(run_id="4", session_id=sid, text="Saturn", limit=5)
+    assert {h.record.record_id for h in old} == {"id-1", "id-2"}
+    await reopened.forget_session(sid)
+    assert not await service.recall(run_id="4", session_id=sid, text="Saturn", limit=5)
+
+
+@pytest.mark.asyncio
+async def test_index_pages_unpublished_until_complete_and_fenced_on_delete(tmp_path):
+    provider = SqliteBm25SessionMemoryProvider(tmp_path)
+    sid = "interrupted-index"
+    cursor = provider.progress(sid, "created", 10)
+    record = SessionMemoryRecord(session_id=sid, record_id="old", role="user", content="canary", position=0)
+    assert provider.append_page(sid, cursor, 0, ("m",), (record,))
+    restarted = SqliteBm25SessionMemoryProvider(tmp_path)
+    assert restarted.progress(sid, "created", 10) == cursor
+    query = SessionMemoryQuery(session_id=sid, run_id="run", text="canary")
+    assert not await restarted.recall_prefix(query, (cursor[0], 1), None)
+    assert restarted.append_page(sid, cursor, 0, ("m",), (record,), publish=10)
+    assert not provider.append_page(sid, cursor, 1, (), (), publish=20)
+    assert len(await restarted.recall_prefix(query, (cursor[0], 1), None)) == 1
+    previous = restarted.progress(sid, "created", 20)
+    await restarted.forget_session(sid)
+    assert restarted.progress(sid, "new", 10)[0] != previous[0]
+    assert not provider.append_page(sid, previous, 1, (), (), publish=20)
+
+
+@pytest.mark.asyncio
+async def test_concurrent_backfill_retry_preserves_another_workers_staged_pages(tmp_path):
+    first = SqliteBm25SessionMemoryProvider(tmp_path)
+    other = SqliteBm25SessionMemoryProvider(tmp_path)
+    sid = "overlap"
+    cursor = first.progress(sid, "created", 20)
+    records = tuple(SessionMemoryRecord(
+        session_id=sid, record_id=str(i), role="assistant", content="Saturn", position=i,
+    ) for i in range(2))
+    assert first.append_page(sid, cursor, 0, ("a", "b"), records)
+    assert other.append_page(sid, cursor, 0, ("a",), records[:1])
+    assert first.append_page(sid, cursor, 2, (), (), publish=20)
+    assert not other.append_page(sid, cursor, 1, (), (), publish=10)
+    assert first.prefix_members(sid, (cursor[0], 2), {"0", "1"}) == {"0", "1"}
+
+
+@pytest.mark.asyncio
+async def test_sqlite_terminal_batch_shares_one_commit_but_isolates_failures(tmp_path, monkeypatch):
+    provider = SqliteBm25SessionMemoryProvider(tmp_path)
+    sessions = ("a", "b", "c", "d")
+    for sid in sessions:
+        provider.progress(sid, "created", 0)
+    batches = []
+    write = provider._write_terminals
+
+    def capture(batch):
+        batches.append(len(batch))
+        return write(batch)
+
+    monkeypatch.setattr(provider, "_write_terminals", capture)
+
+    def project(sid, start):
+        if sid == "b":
+            raise ValueError("projection failed")
+        return ("m",), (SessionMemoryRecord(
+            record_id="one", session_id=sid, role="assistant", content="Saturn", position=start,
+        ),)
+
+    results = await asyncio.gather(*(
+        provider.index_terminal(sid, "created", 0, 10, lambda start, sid=sid: project(sid, start))
+        for sid in sessions
+    ), return_exceptions=True)
+    assert batches == [4]
+    assert isinstance(results[1], ValueError)
+    assert results[0] is results[2] is results[3] is True
+    assert [provider.progress(sid, "created", 10)[1] for sid in sessions] == [10, 0, 10, 10]
+    pending = asyncio.create_task(provider.index_terminal("a", "created", 10, 20, lambda start: project("a", start)))
+    await asyncio.sleep(0)
+    await provider.forget_session("a")
+    assert not await pending
+    assert not await provider.recall(SessionMemoryQuery(session_id="a", run_id="r", text="Saturn"))
+
+
+@pytest.mark.asyncio
+async def test_wal_writer_reused_and_pending_batch_drained_on_close(tmp_path):
+    provider = SqliteBm25SessionMemoryProvider(tmp_path)
+    provider.progress("sid", "created", 0)
+    assert await provider.index_terminal("sid", "created", 0, 5, lambda _: ((), ()))
+    writer = provider._writer
+    assert writer is not None
+    assert await provider.index_terminal("sid", "created", 5, 10, lambda _: ((), ()))
+    assert provider._writer is writer
+    job = asyncio.create_task(provider.index_terminal("sid", "created", 10, 15, lambda _: ((), ())))
+    await asyncio.sleep(0)
+    await provider.close()
+    assert await job
+    assert provider._writer is None and not provider._flushes
+    assert SqliteBm25SessionMemoryProvider(tmp_path).progress("sid", "created", 15)[1] == 15

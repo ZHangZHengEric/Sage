@@ -1297,3 +1297,38 @@ async def test_background_session_recovers_and_keeps_undelivered_result_across_i
     finally:
         await second.close()
         await first.close()
+
+
+@pytest.mark.asyncio
+async def test_memory_index_reuses_only_persisted_contiguous_terminal_events(tmp_path, monkeypatch):
+    from sagents.v2.context import ContextProjection
+    from sagents.v2.context.session_history import SessionHistoryLedgerBuilder
+    from sagents.v2.session_memory import SessionMemoryService, SqliteBm25SessionMemoryProvider
+
+    value = store(fakeredis.aioredis.FakeRedis(decode_responses=True), Archive())
+    try:
+        created = await value.create_run(command(), CONTEXT)
+        rid, sid = created.handle.run_id, created.handle.session_id
+        assert value.committed_memory_events(rid) is None
+        await transition(value, created, RunState.CANCELLED, "cancel")
+        cached = value.committed_memory_events(rid)
+        assert cached and cached[0] == sid and cached[2] == 0
+        assert cached[-1] == await value.read_events(rid)
+        history = SessionHistoryLedgerBuilder(value)
+        read = AsyncMock(side_effect=AssertionError("unnecessary history lookup"))
+        monkeypatch.setattr(history, "memory_anchor", read)
+        provider = SqliteBm25SessionMemoryProvider(tmp_path)
+        service = SessionMemoryService(provider)
+        await service.observe_projection(rid, ContextProjection(messages=(), source_message_count=0), session_id=sid)
+        service.schedule_history_index(rid, history)
+        await service._index_jobs[sid]
+        read.assert_not_awaited()
+        assert provider.progress(sid, cached[1], cached[3])[1] == cached[3]
+        with monkeypatch.context() as patch:
+            patch.setitem(value._persisted_session_revisions, sid, -1)
+            assert value.committed_memory_events(rid) is None
+        with monkeypatch.context() as patch:
+            patch.setitem(value._run_events, rid, [])
+            assert value.committed_memory_events(rid) is None
+    finally:
+        await value.close()

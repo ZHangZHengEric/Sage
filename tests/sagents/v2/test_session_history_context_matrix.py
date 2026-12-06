@@ -1061,3 +1061,38 @@ async def test_explicit_questionnaire_questions_reach_the_next_run():
     await execute(runtime, second, ScriptedModelProvider((ScriptedModelStep(
         events=(completed("Deployed."),), assertion=verify_context,
     ),)))
+
+
+@pytest.mark.asyncio
+async def test_agent_terminal_index_includes_last_answer_without_waiting_for_archive(tmp_path, monkeypatch):
+    runtime = ephemeral_runtime()
+    store = runtime.session_store
+    entered = asyncio.Event()
+    resume = asyncio.Event()
+
+    async def unavailable(*args, **kwargs):
+        entered.set()
+        await resume.wait()
+        yield None
+
+    monkeypatch.setattr(store, "iter_serial_memory_pages", unavailable, raising=False)
+    memory = SessionMemoryService(SqliteBm25SessionMemoryProvider(tmp_path))
+    assembler = DefaultContextAssembler(history_reader=store, projection_observer=memory)
+    handle = await runtime.start_run(command("question", "new-session"), CONTEXT)
+    agent = AgentLoopEngine(
+        runtime=runtime, context_assembler=assembler,
+        model=ScriptedModelProvider((ScriptedModelStep(events=(completed("Saffron answer"),)),)),
+        tool_catalog=InMemoryToolCatalog(()), tool_executor=InMemoryToolExecutor({}, {}),
+    )
+    result = await asyncio.wait_for(agent.execute(handle.run_id, CONTEXT), timeout=5)
+    assert result.state == RunState.COMPLETED
+    await asyncio.wait_for(entered.wait(), timeout=2)
+    job = memory._index_jobs[handle.session_id]
+    assert not job.done()
+    resume.set()
+    await job
+    from sagents.v2.session_memory import SessionMemoryQuery
+    hits = await memory.provider.recall(SessionMemoryQuery(
+        session_id=handle.session_id, run_id=handle.run_id, text="Saffron",
+    ))
+    assert [hit.record.content for hit in hits] == ["Saffron answer"]
