@@ -589,14 +589,13 @@ class A2AToolPlugin:
         state = (
             str((task.get("status") or {}).get("state") or "") if task is not None else ""
         )
-        text = self._reply_text(task, reply)
+        text, size = self._reply_text(task, reply, max_bytes=config.max_result_bytes)
         identity = {
             "contextId": str((task or reply or {}).get("contextId") or ""),
             "taskId": str(task.get("id") or "") if task is not None else "",
             "state": state,
         }
-        size = len(text.encode("utf-8"))
-        if size > config.max_result_bytes:
+        if text is None:
             text = (
                 f"The answer from {config.name} was omitted because it exceeded the "
                 f"configured {config.max_result_bytes}-byte limit."
@@ -635,7 +634,9 @@ class A2AToolPlugin:
         )
 
     @staticmethod
-    def _reply_text(task: dict[str, Any] | None, reply: dict[str, Any] | None) -> str:
+    def _reply_text(
+        task: dict[str, Any] | None, reply: dict[str, Any] | None, *, max_bytes: int,
+    ) -> tuple[str | None, int]:
         """Read what the peer actually said, newest answer first.
 
         A Task carries the whole conversation, including the message this call
@@ -644,32 +645,50 @@ class A2AToolPlugin:
         bury it.
         """
 
-        def parts_text(message: dict[str, Any]) -> str:
-            return "".join(
+        def parts_text(message: dict[str, Any]) -> tuple[str | None, int]:
+            parts = [
                 str(part.get("text") or "")
                 for part in (message.get("parts") or ())
                 if isinstance(part, dict)
-            ).strip()
+            ]
+            start, stop = 0, len(parts)
+            while start < stop:
+                parts[start] = parts[start].lstrip()
+                if parts[start]:
+                    break
+                start += 1
+            while stop > start:
+                parts[stop - 1] = parts[stop - 1].rstrip()
+                if parts[stop - 1]:
+                    break
+                stop -= 1
+            parts = parts[start:stop]
+            size = sum(
+                len(part) if part.isascii() else sum(
+                    len(part[offset:offset + 65536].encode())
+                    for offset in range(0, len(part), 65536)
+                )
+                for part in parts
+            )
+            return ("".join(parts) if size <= max_bytes else None), size
 
         if task is not None:
-            agent_turns = [
-                parts_text(item)
-                for item in (task.get("history") or ())
-                if isinstance(item, dict) and str(item.get("role") or "") == "ROLE_AGENT"
-            ]
-            answers = [value for value in agent_turns if value]
-            if answers:
-                return answers[-1]
+            for item in reversed(task.get("history") or ()):
+                if isinstance(item, dict) and item.get("role") == "ROLE_AGENT":
+                    text, size = parts_text(item)
+                    if size:
+                        return text, size
             status_message = (task.get("status") or {}).get("update")
             if isinstance(status_message, dict):
-                text = parts_text(status_message)
-                if text:
-                    return text
+                text, size = parts_text(status_message)
+                if size:
+                    return text, size
         if reply is not None:
-            text = parts_text(reply)
-            if text:
-                return text
-        return "The agent returned no content."
+            text, size = parts_text(reply)
+            if size:
+                return text, size
+        text = "The agent returned no content."
+        return (text if len(text) <= max_bytes else None), len(text)
 
     async def _remember_failure(
         self,

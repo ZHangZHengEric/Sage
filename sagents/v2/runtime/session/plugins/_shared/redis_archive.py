@@ -214,8 +214,7 @@ class RedisArchiveProtocol:
                 await self._archive.archive_attachments(sid, {identity: content})
 
             batch, size = [], 0
-            async for number, encoded in self._archive_delta_rows(key, sid, previous, revision):
-                encoded_size = len(encoded.encode("utf-8"))
+            async for number, encoded, encoded_size in self._archive_delta_rows(key, sid, previous, revision):
                 if batch and (
                     len(batch) >= self.archive_batch_rows
                     or size + encoded_size > self.archive_batch_bytes
@@ -241,20 +240,20 @@ class RedisArchiveProtocol:
                 if not row_size:
                     raise self._storage_error(f"Redis archive revision {revision} is missing for {sid}")
                 if revision > first and size + row_size > self.archive_batch_bytes:
-                    async for row in self._read_archive_delta_batch(key, sid, first, revision):
+                    async for row in self._read_archive_delta_batch(key, sid, first, sizes[first - start:revision - start]):
                         yield row
                     first, size = revision, 0
                 size += row_size
-            async for row in self._read_archive_delta_batch(key, sid, first, stop):
+            async for row in self._read_archive_delta_batch(key, sid, first, sizes[first - start:]):
                 yield row
 
-    async def _read_archive_delta_batch(self, key, sid, start, stop):
-        revisions = range(start, stop)
+    async def _read_archive_delta_batch(self, key, sid, start, sizes):
+        revisions = range(start, start + len(sizes))
         values = await self._redis.hmget(key, [f"d:{revision}" for revision in revisions])
-        for revision, value in zip(revisions, values, strict=True):
+        for revision, value, size in zip(revisions, values, sizes, strict=True):
             if value is None:
                 raise self._storage_error(f"Redis archive revision {revision} is missing for {sid}")
-            yield revision, value
+            yield revision, value, size
 
     async def _archive_base(self, key, fields):
         encoded = await self._read_snapshot_base(key, fields)

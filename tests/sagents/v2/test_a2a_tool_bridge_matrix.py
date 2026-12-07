@@ -175,6 +175,15 @@ async def test_a_context_id_is_forwarded_so_a_conversation_continues():
     assert transport.sent[0][1]["params"]["message"]["contextId"] == "ctx-1"
 
 
+def test_reply_budget_uses_latest_nonempty_turn_and_utf8_bytes():
+    def turn(*parts):
+        return {"role": "ROLE_AGENT", "parts": [{"text": part} for part in parts]}
+
+    task = {"history": [turn("older"), turn("  中", "🙂  "), turn(" ")]}
+    assert A2AToolPlugin._reply_text(task, None, max_bytes=7) == ("中🙂", 7)
+    assert A2AToolPlugin._reply_text(task, None, max_bytes=6) == (None, 7)
+
+
 async def test_a_peer_that_stopped_to_ask_says_so_in_the_answer():
     """Otherwise the model reports a half-finished delegation as the result."""
 

@@ -33,7 +33,11 @@ from sagents.v2.context.plugins.summary_ephemeral import (
 from sagents.v2.model import ModelCapabilities, ModelMessage
 from sagents.v2.model.inline_images import image_uri_digest, is_large_inline_image
 from sagents.v2.runtime.artifact.contracts import ArtifactStore
-from sagents.v2.runtime.artifact.images import hydrate_image_blocks, hydrate_wishseen_history
+from sagents.v2.runtime.artifact.images import (
+    MAX_INLINE_IMAGE_REQUEST_BYTES,
+    hydrate_image_blocks,
+    hydrate_wishseen_history,
+)
 from sagents.v2.runtime.artifact.media import hydrate_media_blocks
 from sagents.v2.contracts.items import ContentBlock, ImageBlock
 from sagents.v2.contracts.commands import StartRun
@@ -513,8 +517,12 @@ class DefaultContextAssembler:
             artifact_store = SessionArtifactStore(self.history.reader, run_id)
         # Expand compatibility images only in the final inference view. Summary
         # coverage/digests must depend on immutable ledger content, not files.
-        view = await hydrate_wishseen_history(view, command.config.metadata)
-        view = await hydrate_image_blocks(view, artifact_store)
+        image_budget = min(
+            (media_capabilities.media_request_bytes if media_capabilities else None) or MAX_INLINE_IMAGE_REQUEST_BYTES,
+            MAX_INLINE_IMAGE_REQUEST_BYTES,
+        )
+        view = await hydrate_image_blocks(view, artifact_store, max_inline_bytes=image_budget)
+        view = await hydrate_wishseen_history(view, command.config.metadata, max_inline_bytes=image_budget)
         view = await hydrate_media_blocks(view, artifact_store, media_capabilities)
         if view != projection.messages:
             projection = projection.model_copy(

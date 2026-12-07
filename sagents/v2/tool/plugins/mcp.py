@@ -20,7 +20,7 @@ from urllib.parse import urlsplit
 
 from jsonschema import Draft202012Validator
 from jsonschema.exceptions import SchemaError, ValidationError
-from pydantic import Field, SecretStr, field_validator, model_validator
+from pydantic import BaseModel, Field, SecretStr, field_validator, model_validator
 
 from sagents.v2.contracts.common import StrictModel
 from sagents.v2.contracts.errors import (
@@ -47,6 +47,7 @@ from sagents.v2.runtime.observability.logs import get_logger
 
 LOGGER = get_logger(__name__)
 _CATALOG_TTL_SECONDS = 300
+_RESULT_SCAN_END = object()
 
 
 def _is_unknown_property(error: ValidationError) -> bool:
@@ -611,15 +612,18 @@ class McpToolPlugin:
         remote_name: str,
         response: Any,
     ) -> ToolExecutionResult:
-        response_bytes = len(
-            json.dumps(
-                _dump(response),
-                ensure_ascii=False,
-                separators=(",", ":"),
-                default=str,
-            ).encode("utf-8")
-        )
-        result_truncated = response_bytes > server.max_result_bytes
+        response_bytes = None
+        if not _obviously_oversized_result(response, server.max_result_bytes):
+            encoded = (
+                response.model_dump_json()
+                if _is_sdk_model(response)
+                else json.dumps(
+                    _dump(response), ensure_ascii=False, separators=(",", ":"), default=str,
+                )
+            )
+            response_bytes = len(encoded) if encoded.isascii() else len(encoded.encode("utf-8"))
+            del encoded
+        result_truncated = response_bytes is None or response_bytes > server.max_result_bytes
         remote_meta = _value(response, "_meta", _value(response, "meta", None))
         content = (
             (
@@ -641,7 +645,7 @@ class McpToolPlugin:
                 RuntimeErrorInfo(
                     code="mcp.tool_error",
                     category=ErrorCategory.PROVIDER_PERMANENT,
-                    message=self._error_text(response)[:4096],
+                    message=self._error_text(response),
                     safe_to_resume=True,
                     metadata={
                         "server": server.name,
@@ -826,12 +830,21 @@ class McpToolPlugin:
 
     @staticmethod
     def _error_text(response: Any) -> str:
-        texts = [
-            str(_value(value, "text", "") or "")
-            for value in (_value(response, "content", ()) or ())
-            if str(_value(value, "type", "") or "") == "text"
-        ]
-        return "\n".join(value for value in texts if value) or "MCP tool failed"
+        texts = []
+        remaining = 4096
+        for value in _value(response, "content", ()) or ():
+            if _value(value, "type") != "text":
+                continue
+            text = str(_value(value, "text", "") or "")
+            if not text:
+                continue
+            if texts:
+                remaining -= 1
+            texts.append(text[:remaining])
+            remaining -= len(texts[-1])
+            if remaining <= 0:
+                break
+        return "\n".join(texts) or "MCP tool failed"
 
     @staticmethod
     def _provider_error(
@@ -877,6 +890,34 @@ def _value(value: Any, name: str, default: Any = None) -> Any:
     if isinstance(value, dict):
         return value.get(name, default)
     return getattr(value, name, default)
+
+
+def _is_sdk_model(value: Any) -> bool:
+    return isinstance(value, BaseModel) and type(value).__module__ == "mcp.types"
+
+
+def _obviously_oversized_result(response: Any, limit: int) -> bool:
+    """Reject large text/media without a second full traversal of structured results."""
+    pending = [iter((response,))]
+    for _ in range(128):
+        while pending:
+            value = next(pending[-1], _RESULT_SCAN_END)
+            if value is not _RESULT_SCAN_END:
+                break
+            pending.pop()
+        else:
+            return False
+        if isinstance(value, (str, bytes)):
+            limit -= len(value)
+            if limit < 0:
+                return True
+        elif _is_sdk_model(value):
+            pending.append(iter(value.__dict__.values()))
+        elif isinstance(value, dict):
+            pending.append(iter(value.values()))
+        elif isinstance(value, (tuple, list)):
+            pending.append(iter(value))
+    return False
 
 
 def _dump(value: Any) -> Any:

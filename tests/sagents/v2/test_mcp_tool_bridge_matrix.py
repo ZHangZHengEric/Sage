@@ -366,6 +366,7 @@ async def test_mcp_large_result_is_bounded_and_cached_without_replay():
     assert first == second
     assert first.error is None
     assert first.metadata["mcp_result_truncated"] is True
+    assert first.metadata["mcp_result_size_bytes"] is None
     assert "exceeded" in cast(TextBlock, first.content[0]).text
     assert session.calls == [("search files", {"query": "report"})]
 

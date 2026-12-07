@@ -95,6 +95,42 @@ async def test_repeated_images_are_cached_and_non_user_images_unchanged(tmp_path
     assert await images.hydrate_wishseen_history(messages, {}) == messages
 
 
+async def test_wishseen_image_budget_keeps_recent_images_and_skips_old_file_read(tmp_path, monkeypatch):
+    root = tmp_path.resolve()
+    older, newer = "m_older", "m_newer"
+    path = feedback(root, newer)
+    feedback(root, older)
+    messages = tuple(
+        ModelMessage(role="user", content=(ImageBlock(uri=url(media), mime_type="image/png"),))
+        for media in (older, newer)
+    )
+    reads = []
+    original = images.os.fdopen
+
+    class Reader:
+        def __init__(self, *args):
+            self.inner = original(*args)
+        def __enter__(self):
+            self.inner.__enter__()
+            return self
+        def __exit__(self, *args):
+            return self.inner.__exit__(*args)
+        def fileno(self):
+            return self.inner.fileno()
+        def read(self, size):
+            reads.append(size)
+            return self.inner.read(size)
+
+    monkeypatch.setattr(images.os, "fdopen", Reader)
+    budget = images._inline_bytes(path.stat().st_size, "image/png")
+    result = await images.hydrate_wishseen_history(messages, metadata(root), max_inline_bytes=budget)
+    assert isinstance(result[0].content[0], TextBlock)
+    assert isinstance(result[1].content[0], ImageBlock)
+    assert len(result[1].content[0].uri) == budget
+    assert len(reads) == 1
+    assert messages[0].content[0].uri == url(older)
+
+
 @pytest.mark.parametrize('kind', ['parent-link', 'leaf-link', 'oversize', 'empty'])
 def test_feedback_rejects_unsafe_or_invalid_files(tmp_path, monkeypatch, kind):
     root = tmp_path.resolve()

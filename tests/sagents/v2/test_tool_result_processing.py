@@ -1,6 +1,7 @@
 
 from typing import cast
 
+import hashlib
 import json
 import sys
 from types import SimpleNamespace
@@ -72,6 +73,26 @@ async def test_offload_failure_preserves_successful_tool_result_without_reexecut
     )
     assert result is original
     assert result.error is None
+
+
+@pytest.mark.asyncio
+async def test_binary_offload_preserves_existing_path_and_serialized_bytes():
+    original = ToolExecutionResult(
+        tool_call_id=CALL.tool_call_id, operation_id=CALL.operation_id,
+        content=(JsonBlock(value={"result": "中🌙" * 256}),),
+    )
+    full = original.model_dump_json(indent=2)
+    digest = hashlib.sha256(f"{CALL.owner_run_id}\0{CALL.tool_call_id}\0{full}".encode()).hexdigest()
+    writes = []
+
+    async def write(path, content, invocation):
+        writes.append((path, content))
+        return path
+
+    await FileToolResultProcessor(max_inline_characters=64).process(
+        original, call=CALL, context=CONTEXT, runtime=SimpleNamespace(write_bytes=write),
+    )
+    assert writes == [(f".sage/tool-results/{digest}.json", full.encode())]
 
 
 @pytest.mark.asyncio
