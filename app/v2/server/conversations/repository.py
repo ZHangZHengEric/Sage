@@ -190,24 +190,21 @@ class DatabaseThreadIndex:
         title: str = "",
         agent_id: str | None = None,
     ) -> ThreadRecord:
-        existing = await self.find(thread_id)
-        record = apply_thread_upsert(
-            existing,
-            thread_id=thread_id,
-            user_id=user_id,
-            title=title,
-            agent_id=agent_id,
-        )
         async with self.database.transaction() as session:
-            await session.merge(
-                ThreadRow(
-                    thread_id=record.thread_id,
-                    user_id=record.user_id,
-                    title=record.title,
-                    agent_id=record.agent_id,
-                    updated_at=record.updated_at,
-                )
+            row = await session.get(ThreadRow, thread_id)
+            record = apply_thread_upsert(
+                None if row is None else _thread_from_row(row),
+                thread_id=thread_id,
+                user_id=user_id,
+                title=title,
+                agent_id=agent_id,
             )
+            if row is None:
+                session.add(ThreadRow(**record.model_dump()))
+            else:
+                row.title = record.title
+                row.agent_id = record.agent_id
+                row.updated_at = record.updated_at
         return record
 
     async def remove(self, thread_id: str, user_id: str) -> None:

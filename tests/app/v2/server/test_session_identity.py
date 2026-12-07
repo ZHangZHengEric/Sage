@@ -214,6 +214,32 @@ async def test_concurrent_database_claims_cannot_overwrite_tenant(tmp_path):
         await host.database.stop()
 
 
+async def test_existing_thread_upsert_reads_once_and_preserves_pinned_fields(tmp_path):
+    from sqlalchemy import event
+    from app.v2.server.database.schema import create_host_schema
+    from app.v2.server.conversations.repository import DatabaseThreadIndex
+
+    host = make_host(tmp_path)
+    await host.database.start()
+    try:
+        await create_host_schema(host.database)
+        index = DatabaseThreadIndex(host.database)
+        await index.upsert("thread", "owner", title="First", agent_id="original")
+        statements = []
+        async with host.database.session() as session:
+            engine = session.bind
+        event.listen(engine.sync_engine, "before_cursor_execute",
+                     lambda conn, cursor, sql, params, ctx, many: statements.append(sql))
+
+        updated = await index.upsert("thread", "owner", title="Later", agent_id="other")
+
+        assert (updated.title, updated.agent_id) == ("First", "original")
+        assert sum(sql.lstrip().upper().startswith("SELECT") for sql in statements) == 1
+        assert await index.find("thread") == updated
+    finally:
+        await host.database.stop()
+
+
 def test_legacy_suspended_todo_restores_after_restart(tmp_path):
     """Keep physical IDs and pending operations while accepting the old alias."""
     host = make_host(tmp_path)

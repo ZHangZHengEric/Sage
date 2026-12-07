@@ -316,10 +316,16 @@ async def test_fresh_user_input_cancels_suspended_run_before_starting_same_sessi
 
 
 @pytest.mark.asyncio
-async def test_fresh_input_never_cancels_running_or_foreign_runs():
+async def test_fresh_input_never_cancels_running_or_foreign_runs(monkeypatch):
     store, access, handle = await setup_access()
     command = replacement_command(handle.session_id)
-    await access.supersede_suspended_run(command, OWNER)
+
+    async def unexpected_lookup(*args):
+        raise AssertionError("a queued Run does not require a start receipt lookup")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(access, "find_start_run", unexpected_lookup)
+        await access.supersede_suspended_run(command, OWNER)
     assert (await store.get_run(handle.run_id)).state == RunState.QUEUED
     await suspend_access_run(store, access, handle.run_id)
     with pytest.raises(SageV2Error, match="does not own"):

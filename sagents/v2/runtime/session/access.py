@@ -103,9 +103,6 @@ class AuthorizedSessionAccess:
                 or command.session_concurrency_mode != SessionConcurrencyMode.SERIAL
                 or not any(item.role == "user" for item in command.input)):
             return
-        # Replaying an admitted request must never cancel that request's Run.
-        if await self.find_start_run(command.session_id, command.idempotency_key, context):
-            return
         try:
             session = await self.get_session(command.session_id, context)
         except SageV2Error as exc:
@@ -116,6 +113,11 @@ class AuthorizedSessionAccess:
             return
         run = await self.get_run(session.active_serial_run_id, context)
         if run.state != RunState.SUSPENDED:
+            return
+        # Only a suspended Run can be replaced. Avoid looking up the new
+        # idempotency key in archived history on every ordinary follow-up.
+        # Replaying any already admitted request must leave the Run intact.
+        if await self.find_start_run(command.session_id, command.idempotency_key, context):
             return
         receipt = await self.runtime.cancel_run(
             CancelRun(

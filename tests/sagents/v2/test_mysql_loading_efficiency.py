@@ -696,13 +696,14 @@ async def test_long_checkpoint_journal_backfill_is_revision_fenced(monkeypatch, 
     connection.commit.assert_awaited_once()
 
 
-async def test_serial_execution_projection_keeps_only_live_work_and_preserves_archive():
+@pytest.mark.parametrize("archived_runs", [8, 130])
+async def test_serial_execution_projection_keeps_only_live_work_and_preserves_archive(archived_runs, monkeypatch):
     from sagents.v2.runtime.session.plugins._shared.archive_history_index import execution_snapshot
     from sagents.v2.runtime.session.plugins.mysql.redis import _RedisMysqlSessionState
 
     source = SessionStoreCoordinator()
     sid = None
-    for number in range(130):
+    for number in range(archived_runs):
         request = command(f"archived-{number}").model_copy(update={"session_id": sid})
         handle = (await source.create_run(request, CONTEXT)).handle
         sid = handle.session_id
@@ -717,7 +718,18 @@ async def test_serial_execution_projection_keeps_only_live_work_and_preserves_ar
     state = _RedisMysqlSessionState("mysql://unused/test", redis_url="redis://unused/0")
     compact = state._compact_state(complete)
     original = json.dumps(compact)
-    projection = execution_snapshot(compact)
+    archive = state._archive
+    cursor = AsyncMock()
+    indexed_runs = AsyncMock()
+    monkeypatch.setattr(archive, "_insert_batches", indexed_runs)
+    if archived_runs == 8:
+        monkeypatch.delenv("SAGE_V2_REDIS_ARCHIVE_BASE_REFERENCES", raising=False)
+        await archive._write_execution_snapshot(cursor, sid, compact)
+        indexed_runs.assert_not_awaited()
+    monkeypatch.setenv("SAGE_V2_REDIS_ARCHIVE_BASE_REFERENCES", "1")
+    await archive._write_execution_snapshot(cursor, sid, compact)
+    indexed_runs.assert_awaited_once()
+    projection = json.loads(cursor.execute.await_args.args[1][-1])
     assert json.dumps(compact) == original
     assert projection is not None
     assert [row["run_id"] for row in projection["runs"]] == [active.run_id]
@@ -732,4 +744,4 @@ async def test_serial_execution_projection_keeps_only_live_work_and_preserves_ar
     assert state._sessions[sid].last_sequence == head["last_sequence"]
     assert state._run_snapshot(state._runs[active.run_id]) == await source.get_run(active.run_id)
     compact["runs"][0]["concurrency_mode"] = "snapshot_isolated"
-    assert execution_snapshot(compact) is None
+    assert execution_snapshot(compact, long_journal=True) is None

@@ -68,6 +68,26 @@ async def test_package_is_persistent_authority_and_old_versions_remain_readable(
     assert old.manifest.agents[agent.id].sandbox.network == "none"
 
 
+async def test_first_run_retries_catalog_initialization_after_mysql_deadlock(store, monkeypatch):
+    from sqlalchemy.exc import OperationalError
+
+    initialize = store._catalog
+    attempts = 0
+
+    async def initialize_with_deadlock(session, user_id):
+        nonlocal attempts
+        attempts += 1
+        if attempts == 1:
+            raise OperationalError(None, None, Exception(1213, "Deadlock found"))
+        return await initialize(session, user_id)
+
+    monkeypatch.setattr(store, "_catalog", initialize_with_deadlock)
+    catalog = await store.get_for_run("alice")
+
+    assert attempts == 2
+    assert [agent.id for agent in catalog.agents] == [catalog.default_agent_id]
+
+
 async def test_rsi_package_cas_and_skill_index_are_atomic(store, monkeypatch):
     agent = (await store.get("alice")).agents[0]
     skills = DatabaseSkillStore(store.database)

@@ -1,4 +1,7 @@
 """MySQL dialect for the shared revision-bounded SQL archive."""
+import asyncio
+import os
+
 from .._shared.archive import SqlSessionArchive
 from .._shared import archive_history_index
 from .._shared.aggregate import SessionJournalReplay, _decode_json, _json
@@ -7,6 +10,7 @@ from sagents.v2.runtime.session.journal import RunRowSnapshot
 from .state import _MysqlSessionState
 
 _RUN_NAMESPACE = "sage.session.archived-run.v1"
+_EARLY_EXECUTION_HEAD_RUNS = 8
 
 
 class MysqlSessionArchive(SqlSessionArchive, _MysqlSessionState):
@@ -70,7 +74,16 @@ class MysqlSessionArchive(SqlSessionArchive, _MysqlSessionState):
                 f"DELETE FROM {self._table('derived_state')} WHERE session_id = %s AND namespace IN (%s, %s)",
                 (sid, _RUN_NAMESPACE, archive_history_index.EXECUTION_NAMESPACE),
             )
-        execution = archive_history_index.execution_snapshot(compact, long_journal=long_journal or append)
+        # A Redis-backed Session can be evicted as soon as its archive catches
+        # up. Publish the sparse head before the event-count threshold so that
+        # admitting the next Run does not load and validate all retired Runs.
+        use_early_head = (
+            len(compact["runs"]) >= _EARLY_EXECUTION_HEAD_RUNS
+            and os.environ.get("SAGE_V2_REDIS_ARCHIVE_BASE_REFERENCES") == "1"
+        )
+        execution = archive_history_index.execution_snapshot(
+            compact, long_journal=long_journal or append or use_early_head,
+        )
         if execution is None:
             return
         await self._insert_batches(
@@ -177,6 +190,15 @@ class MysqlSessionArchive(SqlSessionArchive, _MysqlSessionState):
 
         replay = SessionJournalReplay(base)
         admitted, checkpoints = set(), set()
+
+        def apply_page(rows):
+            for number, encoded in rows:
+                delta = _decode_json(encoded)
+                if not self._new_serial_rows(delta, admitted, checkpoints):
+                    return False
+                replay.apply_rows(((number, delta),))
+            return True
+
         while replay.revision < through_revision:
             await cursor.execute(
                 f"SELECT revision, mutation FROM {self._table('session_mutations')} "
@@ -184,13 +206,8 @@ class MysqlSessionArchive(SqlSessionArchive, _MysqlSessionState):
                 (sid, replay.revision, min(through_revision, replay.revision + 32)),
             )
             rows = await cursor.fetchall()
-            if not rows:
+            if not rows or not await asyncio.to_thread(apply_page, rows):
                 return False
-            for number, encoded in rows:
-                delta = _decode_json(encoded)
-                if not self._new_serial_rows(delta, admitted, checkpoints):
-                    return False
-                replay.apply_rows(((number, delta),))
         compact = self._compact_state(replay.finish(through_revision, replay.last_sequence))
         if not admitted or any(run["state"] not in TERMINAL_RUN_STATES for run in compact["runs"]):
             return False

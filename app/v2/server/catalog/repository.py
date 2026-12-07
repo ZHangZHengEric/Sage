@@ -142,8 +142,7 @@ class DatabaseCatalogStore:
                 require_agent(catalog, agent_id)
                 return catalog
         # Initialization is the only path that needs the existing write lock.
-        async with self.database.transaction() as session:
-            await self._catalog(session, user_id)
+        await self.database.run_transaction(lambda session: self._catalog(session, user_id))
         return await self.get_for_run(user_id, agent_id)
 
     async def list_agent_summaries(self, user_ids: list[str]) -> list[dict]:
