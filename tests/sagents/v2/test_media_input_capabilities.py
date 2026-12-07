@@ -27,7 +27,7 @@ from sagents.v2.model.plugins.gemini_generate_content import (
 )
 from sagents.v2.model.plugins.openai_compatible import REMOTE_AUDIO_OMITTED_TEXT
 from sagents.v2.model.protocols import create_registered_model_provider
-from sagents.v2.model.wire_diagnostics import WireCapture, wire_capture
+from sagents.v2.model.wire_diagnostics import WireCapture, wire_capture, wire_request_observer
 from sagents.v2.package.manifest.models import ModelCapabilityDeclaration, ModelRoute
 from sagents.v2.runtime.artifact.video_storage import S3VideoStorageConfig
 from sagents.v2.tool import DirectToolSelectionPolicy, ToolDefinition
@@ -251,6 +251,12 @@ async def test_chat_video_storage_publishes_local_media_and_keeps_each_prompt(mo
         )),
     )})
     capture = WireCapture()
+    requests = []
+
+    async def observe(payload, **_):
+        requests.append(payload)
+
+    observer_token = wire_request_observer.set(observe)
     token = wire_capture.set(capture)
     try:
         for _ in range(2):
@@ -258,6 +264,7 @@ async def test_chat_video_storage_publishes_local_media_and_keeps_each_prompt(mo
             assert events[-1].kind == ModelEventKind.COMPLETED
     finally:
         wire_capture.reset(token)
+        wire_request_observer.reset(observer_token)
 
     assert len(uploads) == 2
     for call, signed_url in zip(sent, uploads, strict=True):
@@ -271,7 +278,13 @@ async def test_chat_video_storage_publishes_local_media_and_keeps_each_prompt(mo
     assert request.messages[0].content[1] == VIDEO
     captured = json.dumps(capture.events)
     assert "signature=temporary" not in captured
-    assert "first.mp4?[redacted]" in captured
+    assert "first.mp4" not in captured
+    assert len(requests) == 2
+    assert "first.mp4?[redacted]" in json.dumps(requests)
+    assert "signature=temporary" not in json.dumps(requests)
+    attempts = [event for event in capture.events if event.get("diagnostic_event") == "request_attempt"]
+    assert len(attempts) == 2
+    assert all(set(event) == {"diagnostic_event", "request_id", "request_bytes"} for event in attempts)
 
 
 def _chat_media_provider(extra, sent, *, video_storage=None):
@@ -431,6 +444,12 @@ async def test_gemini_video_storage_sends_signed_file_data_and_redacts_diagnosti
         )),
     )})
     capture = WireCapture()
+    requests = []
+
+    async def observe(payload, **_):
+        requests.append(payload)
+
+    observer_token = wire_request_observer.set(observe)
     token = wire_capture.set(capture)
     try:
         events = [event async for event in provider.stream(request)]
@@ -439,6 +458,7 @@ async def test_gemini_video_storage_sends_signed_file_data_and_redacts_diagnosti
             [event async for event in provider.stream(request)]
     finally:
         wire_capture.reset(token)
+        wire_request_observer.reset(observer_token)
 
     assert sent[0]["contents"][0]["parts"] == [
         {"text": "Compare"},
@@ -448,7 +468,12 @@ async def test_gemini_video_storage_sends_signed_file_data_and_redacts_diagnosti
     assert request.messages[0].content[1] == VIDEO
     observed = json.dumps(capture.events) + failure.value.info.model_dump_json()
     assert "signature=temporary" not in observed
-    assert "first.mp4?[redacted]" in observed
+    assert len(requests) == 2
+    assert "first.mp4?[redacted]" in json.dumps(requests)
+    assert "signature=temporary" not in json.dumps(requests)
+    attempts = [event for event in capture.events if event.get("diagnostic_event") == "request_attempt"]
+    assert len(attempts) == 2
+    assert all(set(event) == {"diagnostic_event", "request_id", "request_bytes"} for event in attempts)
     assert failure.value.__cause__ is None
 
 

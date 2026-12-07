@@ -21,6 +21,57 @@ from sagents.v2.runtime.observability.contracts import LogRecord
 from tests.app.v2.server.test_file_downloads import identity, _run_input
 
 
+@pytest.mark.parametrize("phase", ["read", "zip"])
+async def test_export_deadline_covers_queue_and_worker(monkeypatch, phase):
+    import asyncio
+    from anyio.to_thread import run_sync
+    from fastapi import HTTPException
+    from app.v2.server.routers import conversations
+
+    entered, release = Event(), Event()
+    calls, abandoned_files = [], []
+
+    def wait_for_release():
+        entered.set()
+        assert release.wait(timeout=5)
+
+    class Source:
+        async def export_evidence(self, session, _runs):
+            calls.append(session)
+            if session == "slow" and phase == "read":
+                await run_sync(wait_for_release)
+            return {}
+
+    def package(session, _runs, _evidence):
+        if session == "slow":
+            wait_for_release()
+        archive = BytesIO()
+        if session == "slow":
+            abandoned_files.append(archive)
+        return archive, "diagnostics.zip"
+
+    monkeypatch.setattr(conversations, "_DIAGNOSTIC_EXPORT_TIMEOUT_SECONDS", .15)
+    monkeypatch.setattr(conversations, "prepare_session_export", package)
+    source = Source()
+    slow = asyncio.create_task(conversations._prepare_diagnostic_download(source, "slow", set()))
+    try:
+        assert await asyncio.to_thread(entered.wait, 1)
+        with pytest.raises(HTTPException) as timeout:
+            await slow
+        assert timeout.value.status_code == 503
+        with pytest.raises(HTTPException) as queued_timeout:
+            await conversations._prepare_diagnostic_download(source, "queued", set())
+        assert queued_timeout.value.status_code == 503
+        assert calls == ["slow"]
+    finally:
+        release.set()
+        await asyncio.gather(slow, return_exceptions=True)
+    archive, _ = await conversations._prepare_diagnostic_download(source, "next", set())
+    archive.close()
+    assert calls == ["slow", "next"]
+    assert all(file.closed for file in abandoned_files)
+
+
 async def test_slow_diagnostics_do_not_block_model_or_log_producers(tmp_path, monkeypatch):
     import asyncio
     from tests.app.v2.server.conftest import scripted_hello

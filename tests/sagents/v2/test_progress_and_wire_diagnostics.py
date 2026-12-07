@@ -71,6 +71,17 @@ def test_oversized_stream_event_is_rejected_before_model_dump(snapshot):
     assert capture.events == [{"delta": "小事件"}]
 
 
+def test_wire_budget_preserves_multibyte_events_that_fit():
+    event = {"delta": "中" * 280}
+    encoded_size = len(json.dumps(event, ensure_ascii=False).encode())
+    capture = WireCapture(max_bytes=encoded_size)
+    capture.append(event)
+    capture.append(event)
+    assert capture.events == [event]
+    assert capture.bytes == encoded_size
+    assert capture.dropped == 1
+
+
 @pytest.mark.asyncio
 async def test_concurrent_failed_streams_keep_separate_wire_and_partial_evidence():
     class Sink:

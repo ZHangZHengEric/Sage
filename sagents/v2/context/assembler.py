@@ -36,7 +36,6 @@ from sagents.v2.runtime.artifact.contracts import ArtifactStore
 from sagents.v2.runtime.artifact.images import (
     MAX_INLINE_IMAGE_REQUEST_BYTES,
     hydrate_image_blocks,
-    hydrate_wishseen_history,
 )
 from sagents.v2.runtime.artifact.media import hydrate_media_blocks
 from sagents.v2.contracts.items import ContentBlock, ImageBlock
@@ -521,8 +520,9 @@ class DefaultContextAssembler:
             (media_capabilities.media_request_bytes if media_capabilities else None) or MAX_INLINE_IMAGE_REQUEST_BYTES,
             MAX_INLINE_IMAGE_REQUEST_BYTES,
         )
-        view = await hydrate_image_blocks(view, artifact_store, max_inline_bytes=image_budget)
-        view = await hydrate_wishseen_history(view, command.config.metadata, max_inline_bytes=image_budget)
+        view = await hydrate_image_blocks(
+            view, artifact_store, max_inline_bytes=image_budget, wishseen_metadata=command.config.metadata,
+        )
         view = await hydrate_media_blocks(view, artifact_store, media_capabilities)
         if view != projection.messages:
             projection = projection.model_copy(

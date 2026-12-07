@@ -80,6 +80,7 @@ approval_router = APIRouter(
     prefix="/api/approvals", tags=["approvals"], responses=AUTH_ERRORS
 )
 download_router = APIRouter(tags=["files"])
+_DIAGNOSTIC_EXPORT_TIMEOUT_SECONDS = 30
 external_router = APIRouter(
     prefix="/api/agents/{agent_id}", tags=["agent-runs"],
     responses=VALIDATION_ERRORS,
@@ -395,21 +396,53 @@ async def session_download(thread_id: str, user: AdminUser, host: HostDep, servi
     source: DiagnosticEvidenceSource | None = host.observability
     if source is None or not getattr(host.diagnostics, "available", False):
         raise HTTPException(409, "当前观测插件不支持诊断查询")
-    async with auxiliary_capacity("diagnostic-export"):
-        try:
-            with fail_after(30):
+    return download_response(await _prepare_diagnostic_download(source, thread_id, run_ids))
+
+
+async def _prepare_diagnostic_download(source: DiagnosticEvidenceSource, thread_id: str, run_ids: set[str]):
+    loop = asyncio.get_running_loop()
+    deadline = loop.time() + _DIAGNOSTIC_EXPORT_TIMEOUT_SECONDS
+    admitted = False
+    abandoned = False
+
+    async def prepare():
+        nonlocal admitted
+        async with auxiliary_capacity("diagnostic-export"):
+            admitted = True
+            with fail_after(max(0, deadline - loop.time())):
                 evidence = await source.export_evidence(thread_id, run_ids)
-        except NotImplementedError as exc:
-            raise HTTPException(409, "当前观测插件不支持诊断查询") from exc
-        except EvidenceExportTooLarge as exc:
-            raise HTTPException(413, "会话诊断数据超过导出大小限制") from exc
-        except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError, sqlite3.Error, TimeoutError) as exc:
-            raise HTTPException(503, "诊断数据暂不可用") from exc
-        if evidence.get("unavailable"):
-            raise HTTPException(503, "诊断数据暂不可用")
-        return download_response(
-            await file_operation(prepare_session_export, thread_id, run_ids, evidence, wait_for_worker=True)
-        )
+            if abandoned:
+                return None
+            if evidence.get("unavailable"):
+                raise HTTPException(503, "诊断数据暂不可用")
+            return await file_operation(prepare_session_export, thread_id, run_ids, evidence, wait_for_worker=True)
+
+    def discard(task):
+        if not task.cancelled() and task.exception() is None:
+            result = task.result()
+            if result is not None:
+                result[0].close()
+
+    task = asyncio.create_task(prepare())
+    try:
+        async with asyncio.timeout_at(deadline):
+            return await asyncio.shield(task)
+    except (TimeoutError, asyncio.CancelledError) as exc:
+        # A started worker keeps the memory slot until it exits. A queued
+        # request can be cancelled without starting any work after its deadline.
+        abandoned = True
+        if not admitted:
+            task.cancel()
+        task.add_done_callback(discard)
+        if isinstance(exc, asyncio.CancelledError):
+            raise
+        raise HTTPException(503, "诊断数据暂不可用") from exc
+    except NotImplementedError as exc:
+        raise HTTPException(409, "当前观测插件不支持诊断查询") from exc
+    except EvidenceExportTooLarge as exc:
+        raise HTTPException(413, "会话诊断数据超过导出大小限制") from exc
+    except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
+        raise HTTPException(503, "诊断数据暂不可用") from exc
 
 
 class ApprovalExpected(BaseModel):

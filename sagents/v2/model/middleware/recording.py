@@ -214,14 +214,18 @@ class RecordingModelProvider:
             },
         )
         began = False
+        latest_attempt = None
 
-        async def begin(wire_request=None, *, model=None, provider_id=None):
-            nonlocal began
+        async def begin():
+            nonlocal began, latest_attempt
             if began:
                 return
             began = True
             metadata = self.provider_metadata
-            if wire_request is not None:
+            wire_request = None
+            if latest_attempt is not None:
+                wire_request, model, provider_id = latest_attempt
+                latest_attempt = None
                 metadata = {**metadata, "provider_id": provider_id}
                 if "model" not in wire_request:
                     metadata["model"] = model
@@ -235,12 +239,14 @@ class RecordingModelProvider:
             )
 
         async def observe_request(payload, *, model, provider, parameters):
-            # An internal provider fallback sends different controls under the
-            # same request ID. The span describes the last attempted payload.
+            nonlocal latest_attempt
+            # Save one body when the stream starts or the attempts terminate.
+            # Compatibility negotiation can replace the body before either.
             span.span.attributes.update(
                 model=model, request_model=model, provider=provider, model_parameters=parameters,
             )
-            await begin(payload, model=model, provider_id=provider)
+            if not began:
+                latest_attempt = payload, model, provider
 
         finalized = False
         first_token_at = None

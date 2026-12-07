@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import base64
+from contextlib import contextmanager
 import os
 import stat
 from pathlib import Path
+from itertools import groupby
 import hashlib
 import re
 from urllib.parse import parse_qs, urlparse
@@ -20,19 +22,12 @@ IMAGE_URI_PREFIX = "sage-image:"
 MAX_IMAGE_BYTES = 4 * 1024 * 1024
 MAX_INLINE_IMAGE_REQUEST_BYTES = 32_000_000
 _IMAGE_OMITTED = TextBlock(text="[Image omitted from this model request because of the image byte limit.]")
+_FEEDBACK_UNAVAILABLE = TextBlock(text="[Earlier feedback image is unavailable.]")
+_MAX_IMAGE_CACHE_ENTRIES = 128
 
 
 def _inline_bytes(raw_size: int, mime_type: str) -> int:
     return len(mime_type) + len("data:;base64,") + 4 * ((raw_size + 2) // 3)
-
-
-def _remaining_bytes(messages, limit: int) -> int:
-    return limit - sum(
-        len(block.uri)
-        for message in messages
-        for block in message.content
-        if isinstance(block, ImageBlock) and block.uri.startswith("data:")
-    )
 
 
 def image_error(code: str, message: str) -> SageV2Error:
@@ -64,105 +59,34 @@ async def snapshot_image(store: ArtifactStore, payload: bytes) -> str:
     return IMAGE_URI_PREFIX + digest
 
 
-async def hydrate_image_blocks(
-    messages: tuple[ModelMessage, ...],
-    store: ArtifactStore | None,
-    *,
-    max_inline_bytes: int = MAX_INLINE_IMAGE_REQUEST_BYTES,
-) -> tuple[ModelMessage, ...]:
-    hydrated = []
-    cache: dict[str, str] = {}
-    remaining = _remaining_bytes(messages, max_inline_bytes)
-    for message in reversed(messages):
-        blocks = []
-        changed = False
-        for block in reversed(message.content):
-            if not isinstance(block, ImageBlock):
-                blocks.append(block)
-                continue
-            if not block.uri.startswith(IMAGE_URI_PREFIX):
-                # Inline legacy images and remote URLs never trigger host I/O.
-                if urlparse(block.uri).scheme not in {"data", "http", "https"}:
-                    raise image_error(
-                        "image.local_path_unsupported",
-                        "Local image paths must be attached through analyze_image.",
-                    )
-                blocks.append(block)
-                continue
-            digest = block.uri[len(IMAGE_URI_PREFIX) :]
-            if not re.fullmatch(r"[0-9a-f]{64}", digest):
-                raise image_error(
-                    "image.invalid_reference", "Invalid image attachment reference."
-                )
-            if store is None:
-                raise image_error(
-                    "image.store_unavailable",
-                    "Image attachment storage is unavailable.",
-                )
-            if remaining < _inline_bytes(1, "image/jpeg"):
-                blocks.append(_IMAGE_OMITTED)
-                changed = True
-                continue
-            if digest not in cache:
-                reference, content = await store.get(digest)
-                if (
-                    reference.media_type != "image/jpeg"
-                    or reference.size_bytes > MAX_IMAGE_BYTES
-                ):
-                    raise image_error(
-                        "image.invalid_attachment",
-                        "Invalid image attachment type or size.",
-                    )
-                if _inline_bytes(reference.size_bytes, "image/jpeg") > remaining:
-                    close = getattr(content, "aclose", None)
-                    if close is not None:
-                        await close()
-                    blocks.append(_IMAGE_OMITTED)
-                    changed = True
-                    continue
-                payload: bytes | bytearray = b""
-                async for chunk in content:
-                    if len(payload) + len(chunk) > reference.size_bytes:
-                        raise image_error(
-                            "image.invalid_attachment",
-                            "Image attachment exceeds its size limit.",
-                        )
-                    if not payload:
-                        payload = chunk
-                    else:
-                        if isinstance(payload, bytes):
-                            payload = bytearray(payload)
-                        payload.extend(chunk)
-                if (
-                    len(payload) != reference.size_bytes
-                    or hashlib.sha256(payload).hexdigest() != digest
-                    or reference.digest != "sha256:" + digest
-                ):
-                    raise image_error(
-                        "image.integrity_failed",
-                        "Image attachment checksum does not match.",
-                    )
-                cache[digest] = "data:image/jpeg;base64," + base64.b64encode(
-                    payload
-                ).decode("ascii")
-                del payload
-            if len(cache[digest]) > remaining:
-                blocks.append(_IMAGE_OMITTED)
-                changed = True
-                continue
-            remaining -= len(cache[digest])
-            blocks.append(
-                block.model_copy(
-                    update={"uri": cache[digest], "mime_type": "image/jpeg"}
-                )
-            )
-            changed = True
-        hydrated.append(
-            message.model_copy(update={"content": tuple(reversed(blocks))})
-            if changed
-            else message
-        )
-    return tuple(reversed(hydrated))
+async def _read_image_attachment(store: ArtifactStore, digest: str, remaining: int) -> str | None:
+    reference, content = await store.get(digest)
+    try:
+        if reference.media_type != "image/jpeg" or reference.size_bytes > MAX_IMAGE_BYTES:
+            raise image_error("image.invalid_attachment", "Invalid image attachment type or size.")
+        if _inline_bytes(reference.size_bytes, "image/jpeg") > remaining:
+            return None
+        payload: bytes | bytearray = b""
+        async for chunk in content:
+            if len(payload) + len(chunk) > reference.size_bytes:
+                raise image_error("image.invalid_attachment", "Image attachment exceeds its size limit.")
+            if not payload:
+                payload = chunk
+            else:
+                if isinstance(payload, bytes):
+                    payload = bytearray(payload)
+                payload.extend(chunk)
+        if (
+            len(payload) != reference.size_bytes
+            or hashlib.sha256(payload).hexdigest() != digest
+            or reference.digest != "sha256:" + digest
+        ):
+            raise image_error("image.integrity_failed", "Image attachment checksum does not match.")
+        return "data:image/jpeg;base64," + base64.b64encode(payload).decode("ascii")
+    finally:
+        close = getattr(content, "aclose", None)
+        if close is not None:
+            await close()
 
 
 # Compatibility for WishSeen messages admitted before inline image inputs.
@@ -191,95 +115,216 @@ def wishseen_history_image_id(uri: str, tenant: str) -> str | None:
     return match.group(1) if match else None
 
 
-def read_wishseen_feedback(
-    root: str, media_id: str, *, read_data: bool = True, max_inline_bytes: int | None = None,
-):
-    if not re.fullmatch(r"m_[A-Za-z0-9_-]{1,38}", media_id):
-        return None
+@contextmanager
+def _open_feedback_root(root: str):
     directory_flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
     parent = None
     try:
-        # Open each component, including the project and uploads directories,
-        # without following workspace-controlled symlinks.
         path = Path(root)
         if not path.is_absolute() or ".." in path.parts:
-            return None
+            raise FileNotFoundError("Invalid feedback root")
         parent = os.open(path.anchor, directory_flags)
         for part in path.parts[1:]:
             child = os.open(part, directory_flags, dir_fd=parent)
             os.close(parent)
             parent = child
-        name = hashlib.sha256(media_id.encode()).hexdigest()[:24]
-        for extension, mime in _WISHSEEN_IMAGES.items():
-            try:
-                fd = os.open(name + extension, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
-            except OSError:
-                continue
-            with os.fdopen(fd, "rb") as source:
-                info = os.fstat(source.fileno())
-                if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= _MAX_FEEDBACK_BYTES:
-                    continue
-                if not read_data:
-                    return True
-                if max_inline_bytes is not None and _inline_bytes(info.st_size, mime) > max_inline_bytes:
-                    return _IMAGE_OMITTED
-                data = source.read(info.st_size + 1)
-                after = os.fstat(source.fileno())
-                if (len(data) == info.st_size == after.st_size
-                        and info.st_mtime_ns == after.st_mtime_ns
-                        and info.st_ctime_ns == after.st_ctime_ns):
-                    return mime, data
-    except OSError:
-        return None
+        yield parent
     finally:
         if parent is not None:
             os.close(parent)
+
+
+def _read_feedback_file(parent, media_id, *, read_data, max_inline_bytes):
+    name = hashlib.sha256(media_id.encode()).hexdigest()[:24]
+    for extension, mime in _WISHSEEN_IMAGES.items():
+        try:
+            fd = os.open(name + extension, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        except OSError:
+            continue
+        with os.fdopen(fd, "rb") as source:
+            info = os.fstat(source.fileno())
+            if not stat.S_ISREG(info.st_mode) or not 0 < info.st_size <= _MAX_FEEDBACK_BYTES:
+                continue
+            if not read_data:
+                return True
+            if max_inline_bytes is not None and _inline_bytes(info.st_size, mime) > max_inline_bytes:
+                return _IMAGE_OMITTED
+            data = source.read(info.st_size + 1)
+            after = os.fstat(source.fileno())
+            if (len(data) == info.st_size == after.st_size
+                    and info.st_mtime_ns == after.st_mtime_ns
+                    and info.st_ctime_ns == after.st_ctime_ns):
+                return mime, data
     return None
 
 
-async def hydrate_wishseen_history(messages, metadata, *, max_inline_bytes=MAX_INLINE_IMAGE_REQUEST_BYTES):
-    root = metadata.get(WISHSEEN_FEEDBACK_ROOT)
-    tenant = metadata.get("server_v2.workspace_user_id")
-    if not isinstance(root, str) or not isinstance(tenant, str):
-        return messages
+def read_wishseen_feedback(
+    root: str, media_id: str, *, read_data: bool = True, max_inline_bytes: int | None = None,
+    _root_fd: int | None = None,
+):
+    if not re.fullmatch(r"m_[A-Za-z0-9_-]{1,38}", media_id):
+        return None
+    try:
+        if _root_fd is not None:
+            return _read_feedback_file(_root_fd, media_id, read_data=read_data, max_inline_bytes=max_inline_bytes)
+        with _open_feedback_root(root) as parent:
+            return _read_feedback_file(parent, media_id, read_data=read_data, max_inline_bytes=max_inline_bytes)
+    except OSError:
+        return None
 
-    def hydrate():
-        cache = {}
-        result = []
-        remaining = _remaining_bytes(messages, max_inline_bytes)
-        for message in reversed(messages):
-            if message.role != "user":
-                result.append(message)
-                continue
-            blocks = []
-            for block in reversed(message.content):
-                media_id = wishseen_history_image_id(block.uri, tenant) if isinstance(block, ImageBlock) else None
-                if media_id is None:
-                    blocks.append(block)
-                    continue
-                if media_id not in cache:
-                    found = read_wishseen_feedback(root, media_id, max_inline_bytes=remaining)
-                    if found is None:
-                        cache[media_id] = TextBlock(text="[Earlier feedback image is unavailable.]")
-                    elif isinstance(found, TextBlock):
-                        cache[media_id] = found
+
+def _read_feedback_image(root: str, media_id: str, remaining: int, parent: int) -> TextBlock | tuple[str, str]:
+    found = read_wishseen_feedback(root, media_id, max_inline_bytes=remaining, _root_fd=parent)
+    if found is None:
+        return _FEEDBACK_UNAVAILABLE
+    if isinstance(found, TextBlock):
+        return found
+    mime, data = found
+    return mime, f"data:{mime};base64," + base64.b64encode(data).decode("ascii")
+
+
+class _ImageBudget:
+    def __init__(self, limit: int):
+        self.remaining = limit
+        self.admitted = False
+
+    @property
+    def available(self) -> int:
+        # The provider can downsize the newest image if its own request
+        # budget is tight. Allow that one image within the hard local cap.
+        return self.remaining if self.admitted else max(self.remaining, MAX_INLINE_IMAGE_REQUEST_BYTES)
+
+    def include(self, block: ImageBlock, uri: str, mime: str) -> ImageBlock | TextBlock:
+        # An already-inline newest image uses no hydration allocation. Keep
+        # it for the provider's existing resize/reference policy.
+        if len(uri) > self.available and (self.admitted or uri != block.uri):
+            return _IMAGE_OMITTED
+        self.admitted = True
+        self.remaining -= len(uri)
+        if uri == block.uri:
+            return block
+        return block.model_copy(update={"uri": uri, "mime_type": mime})
+
+
+async def hydrate_image_blocks(
+    messages: tuple[ModelMessage, ...],
+    store: ArtifactStore | None,
+    *,
+    max_inline_bytes: int = MAX_INLINE_IMAGE_REQUEST_BYTES,
+    wishseen_metadata: dict | None = None,
+    _feedback_only: bool = False,
+) -> tuple[ModelMessage, ...]:
+    """Spend one request budget newest-first across all inline image sources."""
+    metadata = wishseen_metadata or {}
+    root, tenant = metadata.get(WISHSEEN_FEEDBACK_ROOT), metadata.get("server_v2.workspace_user_id")
+    feedback_enabled = isinstance(root, str) and isinstance(tenant, str)
+    def image_candidates():
+        for index in range(len(messages) - 1, -1, -1):
+            message = messages[index]
+            for position in range(len(message.content) - 1, -1, -1):
+                block = message.content[position]
+                if isinstance(block, ImageBlock):
+                    media_id = (
+                        wishseen_history_image_id(block.uri, tenant)
+                        if feedback_enabled and message.role == "user" else None
+                    )
+                    yield index, position, block, media_id
+
+    budget = _ImageBudget(max_inline_bytes)
+    artifacts: dict[str, str | None] = {}
+    feedback: dict[str, TextBlock | tuple[str, str]] = {}
+    hydrated = None
+    changed_index = None
+    changed_content = None
+
+    def flush_changes():
+        if changed_index is not None:
+            hydrated[changed_index] = messages[changed_index].model_copy(
+                update={"content": tuple(changed_content)},
+            )
+
+    def replace(index, position, result):
+        nonlocal hydrated, changed_index, changed_content
+        if hydrated is None:
+            hydrated = list(messages)
+        if changed_index != index:
+            flush_changes()
+            changed_index = index
+            changed_content = list(messages[index].content)
+        changed_content[position] = result
+
+    def hydrate_feedback(entries):
+        try:
+            with _open_feedback_root(root) as parent:
+                for index, position, block, media_id in entries:
+                    if budget.available <= 0:
+                        result = _IMAGE_OMITTED
                     else:
-                        mime, data = found
-                        uri = "data:" + mime + ";base64," + base64.b64encode(data).decode("ascii")
-                        cache[media_id] = (mime, uri)
-                        del data, found
-                replacement = cache[media_id]
-                if isinstance(replacement, TextBlock):
-                    blocks.append(replacement)
-                else:
-                    mime, uri = replacement
-                    if len(uri) > remaining:
-                        blocks.append(_IMAGE_OMITTED)
-                        continue
-                    remaining -= len(uri)
-                    blocks.append(block.model_copy(update={"mime_type": mime, "uri": uri}))
-            content = tuple(reversed(blocks))
-            result.append(message if content == message.content else message.model_copy(update={"content": content}))
-        return tuple(reversed(result))
+                        cached = feedback.get(media_id)
+                        if cached is None:
+                            cached = _read_feedback_image(root, media_id, budget.available, parent)
+                            if len(feedback) < _MAX_IMAGE_CACHE_ENTRIES:
+                                feedback[media_id] = cached
+                        if isinstance(cached, TextBlock):
+                            result = cached
+                        else:
+                            mime, uri = cached
+                            result = budget.include(block, uri, mime)
+                    replace(index, position, result)
+        except OSError:
+            for index, position, _, _ in entries:
+                replace(index, position, _FEEDBACK_UNAVAILABLE)
 
-    return await bounded_to_thread("model-media", hydrate)
+    for is_feedback, group in groupby(image_candidates(), key=lambda entry: entry[3] is not None):
+        if is_feedback:
+            if budget.available <= 0:
+                for index, position, _, _ in group:
+                    replace(index, position, _IMAGE_OMITTED)
+                continue
+            # Only the disk worker consumes this group. The caller cannot
+            # advance the generator until the worker completes.
+            await bounded_to_thread("model-media", lambda: hydrate_feedback(group))
+            continue
+        for index, position, block, _ in group:
+            uri = block.uri
+            if uri[:5].lower() == "data:":
+                result = budget.include(block, uri, block.mime_type)
+            elif _feedback_only:
+                continue
+            elif uri.startswith(IMAGE_URI_PREFIX):
+                digest = uri[len(IMAGE_URI_PREFIX):]
+                if not re.fullmatch(r"[0-9a-f]{64}", digest):
+                    raise image_error("image.invalid_reference", "Invalid image attachment reference.")
+                if store is None:
+                    raise image_error("image.store_unavailable", "Image attachment storage is unavailable.")
+                if budget.available < _inline_bytes(1, "image/jpeg"):
+                    result = _IMAGE_OMITTED
+                else:
+                    if digest in artifacts:
+                        attachment = artifacts[digest]
+                    else:
+                        attachment = await _read_image_attachment(store, digest, budget.available)
+                        if len(artifacts) < _MAX_IMAGE_CACHE_ENTRIES:
+                            artifacts[digest] = attachment
+                    result = _IMAGE_OMITTED if attachment is None else budget.include(block, attachment, "image/jpeg")
+            elif urlparse(uri).scheme not in {"http", "https"}:
+                raise image_error(
+                    "image.local_path_unsupported",
+                    "Local image paths must be attached through analyze_image.",
+                )
+            else:
+                continue
+            if result is not block:
+                replace(index, position, result)
+    flush_changes()
+    return messages if hydrated is None else tuple(hydrated)
+
+
+async def hydrate_wishseen_history(messages, metadata, *, max_inline_bytes=MAX_INLINE_IMAGE_REQUEST_BYTES):
+    if not isinstance(metadata.get(WISHSEEN_FEEDBACK_ROOT), str) or not isinstance(
+        metadata.get("server_v2.workspace_user_id"), str
+    ):
+        return messages
+    return await hydrate_image_blocks(
+        messages, None, max_inline_bytes=max_inline_bytes, wishseen_metadata=metadata, _feedback_only=True,
+    )

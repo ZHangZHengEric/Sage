@@ -722,7 +722,7 @@ async def test_auto_token_field_negotiates_once_and_learns_route(
     first_events = [event async for event in recording.stream(request())]
     second_events = [event async for event in recording.stream(request())]
     assert builds == 2
-    assert sent == [completions.calls[0], completions.calls[2]]
+    assert sent == [completions.calls[1], completions.calls[2]]
 
     assert completions.calls[0][initial] == 512
     assert alternate not in completions.calls[0]

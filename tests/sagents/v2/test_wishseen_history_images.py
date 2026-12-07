@@ -1,4 +1,5 @@
 """Legacy feedback files affect inference only, never canonical history."""
+import base64
 import hashlib
 import os
 
@@ -10,6 +11,7 @@ from sagents.v2.context.summary import message_digests_async
 from sagents.v2.contracts.items import ImageBlock, TextBlock
 from sagents.v2.model import ModelMessage
 from sagents.v2.runtime.artifact import images
+from sagents.v2.runtime.artifact.plugins.ephemeral import InMemoryArtifactStore
 from tests.sagents.v2.test_context_pipeline_matrix import command
 
 
@@ -129,6 +131,40 @@ async def test_wishseen_image_budget_keeps_recent_images_and_skips_old_file_read
     assert len(result[1].content[0].uri) == budget
     assert len(reads) == 1
     assert messages[0].content[0].uri == url(older)
+
+
+@pytest.mark.parametrize("latest", ["inline", "artifact", "feedback"])
+async def test_image_budget_prioritizes_latest_across_sources(tmp_path, latest):
+    root = tmp_path.resolve()
+    path = feedback(root)
+    payload = path.read_bytes()
+    store = InMemoryArtifactStore()
+    stored = await images.snapshot_image(store, payload)
+    inline = "data:image/png;base64," + base64.b64encode(payload).decode()
+    uris = {"inline": inline, "artifact": stored, "feedback": url()}
+    limit = images._inline_bytes(len(payload), "image/jpeg")
+    order = [name for name in uris if name != latest] + [latest]
+    messages = tuple(
+        ModelMessage(role="user", content=(ImageBlock(uri=uris[name], mime_type="image/png"),))
+        for name in order
+    )
+    result = await images.hydrate_image_blocks(
+        messages, store, max_inline_bytes=limit, wishseen_metadata=metadata(root),
+    )
+    assert all(isinstance(message.content[0], TextBlock) for message in result[:-1])
+    assert isinstance(result[-1].content[0], ImageBlock)
+    assert result[-1].content[0].uri.startswith("data:")
+    assert messages[-1].content[0].uri == uris[latest]
+
+
+async def test_oversized_latest_inline_image_is_preserved_for_provider(monkeypatch):
+    monkeypatch.setattr(images, "MAX_INLINE_IMAGE_REQUEST_BYTES", 64)
+    old = ImageBlock(uri="data:image/png;base64," + "A" * 40, mime_type="image/png")
+    new = ImageBlock(uri="data:image/png;base64," + "B" * 100, mime_type="image/png")
+    messages = tuple(ModelMessage(role="user", content=(image,)) for image in (old, new))
+    result = await images.hydrate_image_blocks(messages, None, max_inline_bytes=64)
+    assert isinstance(result[0].content[0], TextBlock)
+    assert result[1].content == (new,)
 
 
 @pytest.mark.parametrize('kind', ['parent-link', 'leaf-link', 'oversize', 'empty'])
