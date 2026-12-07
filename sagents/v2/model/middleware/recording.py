@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import json
 from dataclasses import replace
 from inspect import Parameter, signature
 
@@ -270,13 +269,12 @@ class RecordingModelProvider:
 
         provider_stream = None
         capture = None
+        normalized_capture = None
         if (callable(getattr(self.sink, "record_model_stream", None))
                 and getattr(self.sink, "raw_capture", True)):
             limit = 8 * 1024 * 1024
             capture = WireCapture(max_bytes=limit)
-        normalized_events = []
-        normalized_bytes = 0
-        normalized_dropped = 0
+            normalized_capture = WireCapture(max_bytes=limit)
         try:
             provider_stream = self.provider.stream(request)
             async for event in _observed_events(provider_stream, capture, observe_request):
@@ -294,14 +292,8 @@ class RecordingModelProvider:
                 if not began:
                     await begin()
                 # Keep partial output even if normalization later rejects Tool JSON.
-                if capture is not None and not completed:
-                    value = event.model_dump(mode="json")
-                    size = len(json.dumps(value, ensure_ascii=False).encode())
-                    if normalized_bytes + size <= capture.max_bytes:
-                        normalized_events.append(value)
-                        normalized_bytes += size
-                    else:
-                        normalized_dropped += 1
+                if normalized_capture is not None and not completed:
+                    normalized_capture.append(event, snapshot=False)
                 if first_token:
                     # Defer persistence so it never delays delivery of the first token.
                     first_token_at = observed_at
@@ -379,15 +371,15 @@ class RecordingModelProvider:
             finalized = True
             raise
         finally:
-            if capture is not None:
+            if capture is not None and normalized_capture is not None:
                 await self._diagnose(
                     "record_model_stream", session_id=session_id, request=request,
                     evidence={
                               "wire_events": capture.events, "wire_event_count": capture.observed,
                               "dropped_wire_events": capture.dropped,
                               "wire_capture_available": bool(capture.observed),
-                              "normalized_events": normalized_events,
-                              "dropped_normalized_events": normalized_dropped},
+                              "normalized_events": normalized_capture.events,
+                              "dropped_normalized_events": normalized_capture.dropped},
                 )
             try:
                 closer = getattr(provider_stream, "aclose", None)

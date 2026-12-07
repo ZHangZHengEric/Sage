@@ -101,11 +101,17 @@ def test_session_diagnostic_zip_is_independent_of_trace(tmp_path, monkeypatch, t
     monkeypatch.setenv("LANGFUSE_SECRET_KEY", "sk-test")
     model = scripted_hello()
     original_stream = model.stream
+    wire_request = {
+        "model": "test-model",
+        "api_key": "sk-zip-private-test",
+        "messages": [{"role": "user", "content": "hello"}],
+    }
+    wire_size = len(json.dumps(wire_request, separators=(",", ":")).encode())
 
     async def stream(request):
         await record_wire_request(
-            {"model": "test-model", "api_key": "sk-zip-private-test", "messages": [{"role": "user", "content": "hello"}]},
-            model="test-model", provider="test",
+            wire_request, model="test-model", provider="test",
+            request_id=request.request_id, request_bytes=wire_size,
         )
         record_wire_event({"choices": [{"delta": {"content": "hello", "token": "sk-wire-raw-token"}}]})
         async for event in original_stream(request):
@@ -147,13 +153,21 @@ def test_session_diagnostic_zip_is_independent_of_trace(tmp_path, monkeypatch, t
             assert main["request_format"] == "provider_wire"
             assert main["capture_mode"] == "raw"
             assert main["request"]["api_key"] == "sk-zip-private-test"
+            assert main["stream"]["wire_events"][0] == {
+                "diagnostic_event": "request_attempt",
+                "request_id": main["request_id"],
+                "request_bytes": wire_size,
+            }
             assert main["response"]["text"] == "hello"
             assert main["stream"]["wire_capture_available"]
-            assert main["stream"]["wire_events"][0]["choices"][0]["delta"] == {
+            assert main["stream"]["wire_events"][1]["choices"][0]["delta"] == {
                 "content": "hello", "token": "sk-wire-raw-token",
             }
             assert main["stream"]["normalized_events"][0]["delta"] == "hello"
             assert any(log["event"] == "model.request.completed" and log["run_id"] == main["run_id"] for log in logs)
             assert b"sk-zip-private-test" in archive.read("thread-1/models.json")
             assert b"sk-zip-private-test" not in archive.read("thread-1/logs.json")
+        if trace_mode == "off":
+            monkeypatch.setattr(host.diagnostics, "max_export_evidence_bytes", 128)
+            assert client.get(url, headers=admin).status_code == 413
         assert bool(exporter.get_finished_spans()) == (trace_mode == "langfuse")

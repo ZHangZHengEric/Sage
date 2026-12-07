@@ -2,6 +2,8 @@
 from contextvars import ContextVar
 import json
 
+from sagents.v2.runtime.observability.evidence.raw import json_working_size
+
 wire_request_observer = ContextVar('sage_model_wire_request_observer', default=None)
 wire_capture = ContextVar('sage_model_wire_capture', default=None)
 
@@ -14,9 +16,13 @@ class WireCapture:
         self.max_bytes = max_bytes
         self.observed = 0
 
-    def append(self, value):
+    def append(self, value, *, snapshot=True):
         self.observed += 1
         try:
+            remaining = None if self.max_bytes is None else self.max_bytes - self.bytes
+            if remaining is not None and json_working_size(value, remaining) > remaining:
+                self.dropped += 1
+                return
             if hasattr(value, 'model_dump'):
                 value = value.model_dump(mode='json')
             encoded = json.dumps(value, ensure_ascii=False)
@@ -25,7 +31,7 @@ class WireCapture:
                 self.dropped += 1
                 return
             self.bytes += size
-            self.events.append(json.loads(encoded))
+            self.events.append(json.loads(encoded) if snapshot else value)
         except Exception:
             self.dropped += 1
 
@@ -44,7 +50,8 @@ _WIRE_PARAMETERS = frozenset({
 })
 
 
-async def record_wire_request(payload, *, model, provider):
+async def record_wire_request(payload, *, model, provider, request_id=None, request_bytes=None):
+    """Send the body to the request observer and record only attempt metadata in the stream."""
     observer = wire_request_observer.get()
     if observer is not None:
         parameters = {
@@ -54,3 +61,9 @@ async def record_wire_request(payload, *, model, provider):
             if key in _WIRE_PARAMETERS
         }
         await observer(payload, model=payload.get("model") or model, provider=provider, parameters=parameters)
+    if request_id is not None and request_bytes is not None:
+        record_wire_event({
+            "diagnostic_event": "request_attempt",
+            "request_id": request_id,
+            "request_bytes": request_bytes,
+        })

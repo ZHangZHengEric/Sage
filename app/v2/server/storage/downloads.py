@@ -268,21 +268,29 @@ def prepare_session_export(session_id: str, run_ids: set[str], evidence: dict | 
         raise ValueError("invalid Session id")
     output = SpooledTemporaryFile(max_size=8 * 1024 * 1024, mode="w+b")
     total = 0
+    encoder = json.JSONEncoder(ensure_ascii=False, indent=2)
+    chunk_size = 64 * 1024
     try:
         with ZipFile(output, "w", compression=ZIP_DEFLATED) as archive:
 
             def write_json(path, value):
                 nonlocal total
-                encoded = json.dumps(value, ensure_ascii=False, indent=2).encode(
-                    "utf-8"
-                )
-                total += len(encoded)
-                if (
-                    total > MAX_ARCHIVE_BYTES
-                    or len(archive.filelist) >= MAX_ARCHIVE_ENTRIES
-                ):
+                if len(archive.filelist) >= MAX_ARCHIVE_ENTRIES:
                     raise OverflowError("Session is too large to archive")
-                archive.writestr(f"{name}/{path}", encoded)
+                buffer = bytearray()
+                with archive.open(f"{name}/{path}", "w") as entry:
+                    for part in encoder.iterencode(value):
+                        for offset in range(0, len(part), chunk_size):
+                            encoded = part[offset:offset + chunk_size].encode()
+                            total += len(encoded)
+                            if total > MAX_ARCHIVE_BYTES:
+                                raise OverflowError("Session is too large to archive")
+                            buffer.extend(encoded)
+                            if len(buffer) >= chunk_size:
+                                entry.write(buffer)
+                                buffer.clear()
+                    if buffer:
+                        entry.write(buffer)
 
             tools = evidence.get("tools", [])
             failures = evidence.get("failures", [])

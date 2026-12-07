@@ -62,6 +62,8 @@ def json_working_size(value, limit, ancestors=None):
     directly; values that cannot be represented as JSON are best effort loss.
     """
     if isinstance(value, str):
+        if len(value) + 2 > limit:
+            return len(value) + 2
         chars = len(value) + value.count('"') + value.count("\\")
         if not value.isprintable():
             chars += sum(value.count(char) for char in _SHORT_ESCAPED_CONTROLS)

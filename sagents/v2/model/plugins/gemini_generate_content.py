@@ -366,7 +366,7 @@ class GeminiGenerateContentModelProvider:
     async def _stream(self, request: ModelRequest) -> AsyncIterator[ModelStreamEvent]:
         payload = self.diagnostic_request(request)
         signed_urls = await self._publish_videos(payload)
-        await self._limit_media_parts(payload)
+        request_bytes = await self._limit_media_parts(payload)
         model = quote(self.config.model.removeprefix("models/"), safe="-._")
         path = f"models/{model}:streamGenerateContent?alt=sse"
         response_id = new_id("model_response")
@@ -400,9 +400,7 @@ class GeminiGenerateContentModelProvider:
             diagnostic_payload = redact_signed_urls(payload, signed_urls)
             await record_wire_request(
                 diagnostic_payload, model=self.config.model, provider=self.config.provider_id,
-            )
-            record_wire_event(
-                {"diagnostic_event": "request_attempt", "payload": diagnostic_payload}
+                request_id=request.request_id, request_bytes=request_bytes,
             )
             async with self._client.stream("POST", path, json=payload) as response:
                 if response.status_code >= 400:
@@ -614,7 +612,7 @@ class GeminiGenerateContentModelProvider:
             record_wire_event({"diagnostic_event": "video_storage_omitted", "videos": omitted})
         return frozenset(signed.values())
 
-    async def _limit_media_parts(self, payload: dict[str, Any]) -> None:
+    async def _limit_media_parts(self, payload: dict[str, Any]) -> int:
         media_parts = []
         for content in payload["contents"]:
             parts = content["parts"]
@@ -645,6 +643,7 @@ class GeminiGenerateContentModelProvider:
                 size -= saved
         if size > limit:
             raise request_too_large(size, limit)
+        return size
 
     @staticmethod
     async def _media_reference(

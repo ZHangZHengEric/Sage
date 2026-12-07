@@ -11,8 +11,22 @@ from sqlalchemy import delete, select
 
 from app.v2.server.database import Database
 from app.v2.server.observability.diagnostics import DatabaseDiagnostics
+from app.v2.server.observability.evidence_storage import EvidenceExportTooLarge, EvidenceReadBudget, EvidenceStorage
 from app.v2.server.observability.orm import expiry, models
 from tests.app.v2.server.test_default_sql_storage import database as database
+
+
+def test_export_rejects_compressible_parts_before_decoding_over_budget(tmp_path):
+    storage = EvidenceStorage(tmp_path)
+    key = ("session", "run", "request")
+    part = {"text": "x" * 4096}
+    record = storage.pack(key, {"request": part, "response": part})
+    digest = record["_parts"]["request"]
+    assert storage.path(key, digest).stat().st_size < 128
+    budget = EvidenceReadBudget(6200)
+    with pytest.raises(EvidenceExportTooLarge):
+        storage.unpack(key, record, budget=budget)
+    assert 0 < budget.remaining < 4096
 
 
 @pytest.fixture

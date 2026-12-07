@@ -7,6 +7,7 @@ from tempfile import SpooledTemporaryFile
 from typing import Annotated, Literal
 
 import httpx
+from anyio import fail_after
 from sqlalchemy.exc import SQLAlchemyError
 from ag_ui.core import RunAgentInput
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
@@ -22,6 +23,7 @@ from app.v2.server.conversations.cleanup import (
     delete_external_session, delete_tenant_data, finish_file_operation, require_idle,
     reject_local_workspace_drive,
 )
+from app.v2.server.observability.evidence_storage import EvidenceExportTooLarge
 from app.v2.server.observability.logging import get_logger
 from app.v2.server.routers.deps import (
     AdminUser,
@@ -61,6 +63,7 @@ from app.v2.server.storage.workspace_metadata import (
 )
 from sagents.v2.agent.management import AgentPackageBundle
 from sagents.v2.agent.multi_agent.background import BackgroundTaskInstruction, BackgroundTaskReply, BackgroundTaskStop, BackgroundTasks
+from sagents.v2.concurrency import auxiliary_capacity
 from sagents.v2.contracts.common import utc_now
 from sagents.v2.contracts.run_state import TERMINAL_RUN_STATES
 from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
@@ -392,18 +395,21 @@ async def session_download(thread_id: str, user: AdminUser, host: HostDep, servi
     source: DiagnosticEvidenceSource | None = host.observability
     if source is None or not getattr(host.diagnostics, "available", False):
         raise HTTPException(409, "当前观测插件不支持诊断查询")
-    try:
-        async with asyncio.timeout(30):
-            evidence = await source.export_evidence(thread_id, run_ids)
-    except NotImplementedError as exc:
-        raise HTTPException(409, "当前观测插件不支持诊断查询") from exc
-    except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError, sqlite3.Error, TimeoutError) as exc:
-        raise HTTPException(503, "诊断数据暂不可用") from exc
-    if evidence.get("unavailable"):
-        raise HTTPException(503, "诊断数据暂不可用")
-    return download_response(
-        await file_operation(prepare_session_export, thread_id, run_ids, evidence)
-    )
+    async with auxiliary_capacity("diagnostic-export"):
+        try:
+            with fail_after(30):
+                evidence = await source.export_evidence(thread_id, run_ids)
+        except NotImplementedError as exc:
+            raise HTTPException(409, "当前观测插件不支持诊断查询") from exc
+        except EvidenceExportTooLarge as exc:
+            raise HTTPException(413, "会话诊断数据超过导出大小限制") from exc
+        except (httpx.HTTPError, OSError, ValueError, KeyError, TypeError, sqlite3.Error, TimeoutError) as exc:
+            raise HTTPException(503, "诊断数据暂不可用") from exc
+        if evidence.get("unavailable"):
+            raise HTTPException(503, "诊断数据暂不可用")
+        return download_response(
+            await file_operation(prepare_session_export, thread_id, run_ids, evidence, wait_for_worker=True)
+        )
 
 
 class ApprovalExpected(BaseModel):

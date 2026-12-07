@@ -554,8 +554,8 @@ class AnthropicMessagesModelProvider:
                 async def open_attempt():
                     await record_wire_request(
                         payload, model=self.config.model, provider=self.config.provider_id,
+                        request_id=request.request_id, request_bytes=request_bytes,
                     )
-                    record_wire_event({"diagnostic_event": "request_attempt", "payload": payload})
                     return await streams.enter_async_context(self._open_stream(payload))
 
                 response = await open_attempt()

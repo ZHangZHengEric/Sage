@@ -362,9 +362,7 @@ class OpenAIResponsesModelProvider:
             while True:
                 await record_wire_request(
                     payload, model=self.config.model, provider=self.config.provider_id,
-                )
-                record_wire_event(
-                    {"diagnostic_event": "request_attempt", "payload": payload}
+                    request_id=request.request_id, request_bytes=request_bytes,
                 )
                 try:
                     upstream = await self._client.responses.create(**payload)

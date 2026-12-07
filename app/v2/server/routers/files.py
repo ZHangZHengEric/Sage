@@ -6,6 +6,7 @@ import errno
 from functools import partial
 from urllib.parse import quote
 
+from anyio.to_thread import run_sync
 from fastapi import APIRouter, HTTPException, Query
 from fastapi.responses import StreamingResponse
 from starlette.background import BackgroundTask
@@ -19,9 +20,10 @@ from app.v2.server.storage.external_workspaces import delete_workspace_path, wor
 router = APIRouter(tags=["files"])
 
 
-async def file_operation(function, *args, **kwargs):
+async def file_operation(function, *args, wait_for_worker=False, **kwargs):
     try:
-        return await asyncio.to_thread(partial(function, *args, **kwargs))
+        run = run_sync if wait_for_worker else asyncio.to_thread
+        return await run(partial(function, *args, **kwargs))
     except SnapshotChangedError as exc:
         raise HTTPException(503, str(exc)) from exc
     except ValueError as exc:

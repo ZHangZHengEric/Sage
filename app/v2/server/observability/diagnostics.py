@@ -10,13 +10,14 @@ import json
 from pathlib import Path
 import time
 
+from anyio.to_thread import run_sync
 from sqlalchemy import cast, delete, func, or_, select, text, tuple_, update
 from sqlalchemy.dialects.mysql import CHAR
 from sqlalchemy.exc import SQLAlchemyError
 
 from app.v2.server.database.upsert import upsert
 from .orm import dropped, logs, models, expiry, events, timings, maintenance_lock
-from .evidence_storage import EvidenceStorage
+from .evidence_storage import EvidenceReadBudget, EvidenceStorage
 from .retention import EvidenceInventory
 from .writer import ObservationWriter
 from sagents.v2.runtime.observability.evidence.capture import DiagnosticCapture
@@ -43,6 +44,7 @@ def _earlier(observed, existing):
 class DatabaseDiagnostics(DiagnosticCapture):
     max_pending_writes = 4096
     max_pending_evidence_bytes = 64 * 1024 * 1024
+    max_export_evidence_bytes = 64 * 1024 * 1024
     max_storage_bytes = 4 * 1024 * 1024 * 1024
 
     def __init__(self, database, evidence_root: Path):
@@ -229,40 +231,55 @@ class DatabaseDiagnostics(DiagnosticCapture):
     async def export_evidence(self, session_id: str, run_ids: set[str]):
         flushed = await self._flush()
         model_rows, log_rows, dropped_count = [], [], 0
+        budget = EvidenceReadBudget(self.max_export_evidence_bytes)
         try:
             ids = sorted(run_ids)
             async with self._read_snapshot() as db:
                 for offset in range(0, len(ids), 400):
                     batch = ids[offset:offset + 400]
-                    model_rows.extend(await db.scalars(select(models.c.payload).where(
+                    model_query = select(models.c.payload).where(
                         models.c.session_id == session_id, models.c.run_id.in_(batch),
-                    )))
-                    log_rows.extend(await db.scalars(select(logs.c.payload).where(
+                    )
+                    log_query = select(logs.c.payload).where(
                         logs.c.session_id == session_id, logs.c.run_id.in_(batch),
-                    ).order_by(logs.c.run_id, logs.c.id)))
+                    ).order_by(logs.c.run_id, logs.c.id)
+                    for query, rows in ((model_query, model_rows), (log_query, log_rows)):
+                        stream = await db.stream_scalars(query.execution_options(yield_per=1))
+                        try:
+                            async for payload in stream:
+                                budget.retain(payload)
+                                rows.append(payload)
+                        finally:
+                            await stream.close()
                     batch_dropped = await db.scalar(select(func.sum(dropped.c.count)).where(
                         dropped.c.session_id == session_id, dropped.c.run_id.in_(batch),
                     ))
                     dropped_count += int(batch_dropped or 0)
-            return await asyncio.to_thread(self._evidence, model_rows, log_rows, dropped_count, flushed)
+            return await run_sync(self._evidence, model_rows, log_rows, dropped_count, flushed, budget)
         except (SQLAlchemyError, ValueError, OSError):
             return {"models": [], "logs": [], "unavailable": True,
                     "capture_failures_since_start": self.capture_failures}
 
-    def _evidence(self, model_rows, log_rows, dropped_count, flushed):
+    def _evidence(self, model_rows, log_rows, dropped_count, flushed, budget):
         restored = []
         for encoded in model_rows:
             row = json.loads(encoded)
+            budget.retain(row)
             key = tuple(row[name] for name in MODEL_KEY)
             try:
-                restored.append(self.storage.unpack(key, row))
+                restored.append(self.storage.unpack(key, row, budget=budget))
             except (OSError, ValueError):
                 row.pop("_parts", None)
                 row.pop("_storage", None)
                 row["evidence_unavailable"] = True
                 restored.append(row)
         model_rows = restored
-        log_rows = [json.loads(row) for row in log_rows]
+        decoded_logs = []
+        for encoded in log_rows:
+            row = json.loads(encoded)
+            budget.retain(row)
+            decoded_logs.append(row)
+        log_rows = decoded_logs
         model_rows.sort(key=lambda row: (row.get("started_at", ""), row.get("request_id", "")))
         for index, row in enumerate(model_rows, 1):
             row["sequence"] = index

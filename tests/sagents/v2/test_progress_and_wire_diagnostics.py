@@ -11,6 +11,7 @@ import asyncio
 import json
 
 import pytest
+from pydantic import BaseModel
 
 from sagents.v2.context.contracts import ContextReductionScope
 from sagents.v2.context.plugins._shared.progress_summary import bounded_snapshot
@@ -18,7 +19,7 @@ from sagents.v2.context.summary import SummarizationRequest
 from sagents.v2.contracts.items import TextBlock
 from sagents.v2.model.contracts import ModelMessage, ModelRequest, ModelStreamEvent
 from sagents.v2.model.middleware.recording import RecordingModelProvider
-from sagents.v2.model.wire_diagnostics import record_wire_event, record_wire_request
+from sagents.v2.model.wire_diagnostics import WireCapture, record_wire_event, record_wire_request
 
 
 def summary_request(previous=None):
@@ -48,6 +49,26 @@ def test_model_summary_is_not_overwritten_by_an_old_pending_todo_snapshot():
     assert result["open_tasks"] == []
     assert result["summary"] == updated["summary"]
     assert result["files_touched"] == ["/project/result.py"]
+
+
+@pytest.mark.parametrize("snapshot", [True, False])
+def test_oversized_stream_event_is_rejected_before_model_dump(snapshot):
+    serialized_lengths = []
+
+    class StreamEvent(BaseModel):
+        delta: str
+
+        def model_dump(self, **kwargs):
+            serialized_lengths.append(len(self.delta))
+            return super().model_dump(**kwargs)
+
+    capture = WireCapture(max_bytes=1024)
+    capture.append(StreamEvent(delta="x" * 4096), snapshot=snapshot)
+    capture.append(StreamEvent(delta="小事件"), snapshot=snapshot)
+    assert serialized_lengths == [3]
+    assert capture.observed == 2
+    assert capture.dropped == 1
+    assert capture.events == [{"delta": "小事件"}]
 
 
 @pytest.mark.asyncio

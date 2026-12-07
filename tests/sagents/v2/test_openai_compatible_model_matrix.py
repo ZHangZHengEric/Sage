@@ -28,6 +28,8 @@ from sagents.v2.contracts.items import JsonBlock, TextBlock
 from sagents.v2.contracts.provider_state import make_provider_state
 from sagents.v2.runtime.credentials import CredentialMaterial
 from sagents.v2.model.protocols import create_registered_model_provider
+from sagents.v2.model.plugins._shared.image_limits import openai_request_bytes
+from sagents.v2.model.wire_diagnostics import WireCapture, wire_capture, wire_request_observer
 from sagents.v2.package.manifest.models import ModelRoute
 
 
@@ -876,9 +878,31 @@ async def test_reasoning_control_422_retries_once_without_controls_and_learns_ro
         client=FakeClient(completions),
     )
 
-    events = [event async for event in provider.stream(request())]
+    model_request = request()
+    captured = WireCapture()
+    observed_requests = []
+
+    async def observe(payload, **_):
+        observed_requests.append(payload)
+
+    capture_token = wire_capture.set(captured)
+    observer_token = wire_request_observer.set(observe)
+    try:
+        events = [event async for event in provider.stream(model_request)]
+    finally:
+        wire_request_observer.reset(observer_token)
+        wire_capture.reset(capture_token)
 
     assert len(completions.calls) == 2
+    assert observed_requests == completions.calls
+    assert [event for event in captured.events if event.get("diagnostic_event") == "request_attempt"] == [
+        {
+            "diagnostic_event": "request_attempt",
+            "request_id": model_request.request_id,
+            "request_bytes": openai_request_bytes(payload),
+        }
+        for payload in completions.calls
+    ]
     assert completions.calls[0]["extra_body"] == {"reasoning_effort": "minimal"}
     assert "extra_body" not in completions.calls[1]
     response = events[-1].response

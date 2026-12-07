@@ -433,8 +433,15 @@ class OpenAICompatibleModelProvider:
                     excluded_image_ids=video_parts,
                 )
 
+            async def observe_attempt(current):
+                diagnostic_payload = redact_signed_urls(current, signed_urls) if signed_urls else current
+                await record_wire_request(
+                    diagnostic_payload, model=self.config.model, provider=self.config.provider_id,
+                    request_id=request.request_id, request_bytes=request_bytes,
+                )
+
             upstream, compatibility_fallback = await self._create_with_compatibility_negotiation(
-                kwargs, allow_negotiation=allow_negotiation,
+                kwargs, observe_attempt=observe_attempt, allow_negotiation=allow_negotiation,
                 retry_images=retry_images, prepare_attempt=prepare_attempt,
                 signed_video_urls=signed_urls,
             )
@@ -653,7 +660,7 @@ class OpenAICompatibleModelProvider:
     async def _create_with_compatibility_negotiation(
         self,
         kwargs: dict[str, Any],
-        *, allow_negotiation: bool = True, retry_images=None, prepare_attempt=None,
+        *, observe_attempt, allow_negotiation: bool = True, retry_images=None, prepare_attempt=None,
         signed_video_urls=frozenset(),
     ) -> tuple[Any, dict[str, Any] | None]:
         """Create one stream with bounded pre-stream dialect negotiation."""
@@ -670,15 +677,7 @@ class OpenAICompatibleModelProvider:
                 if prepare_attempt is not None:
                     await prepare_attempt(current)
             try:
-                diagnostic_payload = (
-                    redact_signed_urls(current, signed_video_urls) if signed_video_urls else current
-                )
-                await record_wire_request(
-                    diagnostic_payload, model=self.config.model, provider=self.config.provider_id,
-                )
-                record_wire_event(
-                    {"diagnostic_event": "request_attempt", "payload": diagnostic_payload}
-                )
+                await observe_attempt(current)
                 upstream = await self._client.chat.completions.create(**current)
                 self._learn_output_token_field(current)
                 if history_fallback_used:
