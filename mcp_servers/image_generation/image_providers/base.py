@@ -25,6 +25,8 @@ class BaseImageProvider:
     env_key: str = ""  # 环境变量名
     supports_reference_image: bool = False  # 是否支持参考图
 
+    allow_generation_fallback: bool = True
+
     def __init__(self, api_key: str):
         self.api_key = api_key
 

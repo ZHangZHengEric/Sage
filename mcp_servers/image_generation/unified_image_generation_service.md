@@ -46,6 +46,11 @@ export MINIMAX_API_KEY=your_api_key_here
 export MINIMAX_MODEL=image-01
 ```
 
+For H3 text-to-image generation, set `MINIMAX_MODEL` to `MiniMax-H3-Image` or
+`MiniMax-H3-Image-Highspeed`. Set `MINIMAX_IMAGE_REGION=global` for a global
+API key or `cn` for a China API key (the default). A failed H3 generation is
+returned to the caller without resubmitting the prompt.
+
 ### 3. 火山引擎（Seedream / 豆包）
 
 ```bash
