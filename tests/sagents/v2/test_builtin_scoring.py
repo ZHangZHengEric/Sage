@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from sagents.v2 import BuiltinScoring
+from sagents.v2.optimization.builtin_scoring import BuiltinScoringUnavailable
 from sagents.v2.optimization.contracts import OptimizationCaseResult, OptimizationGrade, OptimizationObservation
 from tests.sagents.v2.test_package_optimizer import Runner, bundle, context, optimizer, suite
 
@@ -127,3 +128,31 @@ async def test_resource_objective_keeps_custom_quality_score_and_diagnosis_autho
     for case in result.report.baseline.cases:
         assert case.grade.score == .25 and not case.grade.passed
         assert case.grade.diagnosis is not None and case.objective_score < .25
+
+
+def _token_case(**usage):
+    return OptimizationCaseResult(case=suite().cases[0],
+        observation=OptimizationObservation(state='completed', **usage),
+        grade=OptimizationGrade(score=.8, passed=True, rationale='Correct'))
+
+
+def test_token_score_uses_input_and_output_total_and_keeps_subtotals_visible():
+    case = _token_case(input_tokens=20, output_tokens=10, cached_input_tokens=5, reasoning_tokens=2,
+        usage_reported=True)
+    scored = BuiltinScoring(mode='quality_tokens', token_reference=30, efficiency_weight=.2).apply(case)
+    assert scored.score_metrics['tokens'] == 30  # Cached input and reasoning are not added again.
+    assert scored.score_metrics['cached_input_tokens'] == 5 and scored.score_metrics['reasoning_tokens'] == 2
+    assert scored.score_metrics['input_tokens'] == 20 and scored.score_metrics['output_tokens'] == 10
+    assert scored.objective_score == pytest.approx(.72)
+    assert scored.grade == case.grade and scored.grade.passed
+
+
+def test_reported_zero_usage_differs_from_missing_usage():
+    scoring = BuiltinScoring(mode='quality_tokens', token_reference=30, efficiency_weight=.2)
+    zero = scoring.apply(_token_case(usage_reported=True))
+    assert zero.score_metrics['tokens'] == 0
+    assert zero.objective_score == pytest.approx(.8)
+    for usage in ({}, {'usage_reported': False}):
+        with pytest.raises(BuiltinScoringUnavailable) as error:
+            scoring.apply(_token_case(**usage))
+        assert error.value.code == 'rsi.tokens_unavailable'
