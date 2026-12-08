@@ -83,6 +83,48 @@ gain a Team roster through its parent.
 with execution components or a custom Driver is rejected. Hosts use `load_agent`
 and the public Run APIs for execution and recovery.
 
+## Single-instance Redis scheduling
+
+Install `sage[postgres,redis]` and use one SDK application process. Select
+the Redis scheduler and Redis/PostgreSQL SessionStore with the same Redis URL
+so Run commits can validate the worker lease. Redis needs AOF and `noeviction`.
+Use a direct or session-pooled PostgreSQL connection for archive advisory locks.
+
+```python
+import os
+from pathlib import Path
+
+from sagents.v2.composition.defaults import default_runtime
+from sagents.v2.package.manifest.runtime import RuntimeConfig
+
+state_root = Path("./runtime").resolve()
+config = default_runtime(state_root).model_dump(mode="python")
+config["state_root"] = str(state_root)
+redis_url = os.environ["REDIS_URL"]
+config["capabilities"].update({
+    "execution.scheduler": {
+        "plugin": "sage.scheduler.redis-distributed",
+        "config": {"redis_url": redis_url, "key_prefix": "sage:{my-application}:scheduler"},
+    },
+    "session.store": {
+        "plugin": "sage.session.redis-postgres",
+        "config": {
+            "redis_url": redis_url,
+            "key_prefix": "sage:{my-application}:sessions",
+            "dsn": os.environ["POSTGRES_DSN"],
+        },
+    },
+})
+runtime = RuntimeConfig.model_validate(config)
+```
+
+Pass `runtime` to `main(runtime=runtime)` in the SDK example above, or to
+`SAgentBuilder.build(runtime=runtime, ...)` in your host. The SDK uses its
+in-process JobRuntime and the local SQLite memory providers selected by
+`default_runtime`. Keep the same state directory, Redis key prefixes and SQL
+store on restart so Sage can reload admitted Agent revisions and recover
+pending Runs. Give independent applications distinct storage namespaces.
+
 ## Registration and selection
 
 A registration describes a capability protocol and executable factory. The
