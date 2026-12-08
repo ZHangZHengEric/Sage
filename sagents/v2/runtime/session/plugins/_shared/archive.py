@@ -1,7 +1,8 @@
 """Revision-bounded SQL archival with backend-owned SQL expressions."""
 
 import asyncio
-from sagents.v2.contracts.run_state import TERMINAL_RUN_STATES
+from sagents.v2.contracts.checkpoint import SuspensionStatus
+from sagents.v2.contracts.run_state import RunState, TERMINAL_RUN_STATES
 from .aggregate import _json, _decode_json, _LOCATION_KINDS, _principal_lookup_key, _reference_command_events
 import sagents.v2.runtime.session.plugins._shared.archive_history_index as archive_history_index
 
@@ -14,6 +15,71 @@ _ARCHIVE_DEADLOCK_ATTEMPTS = 4
 class SqlSessionArchive:
     batch_rows = 128
     batch_bytes = 256 * 1024
+
+    async def compact_session_mutations(self, sid: str) -> int:
+        """Fold one prefix and release completed checkpoints with workers offline."""
+        async with self._writer_connection() as connection, connection.cursor() as cursor:
+            await cursor.execute(
+                f"SELECT revision, last_sequence, compact_state FROM {self._table('sessions')} "
+                "WHERE session_id = %s FOR UPDATE", (sid,),
+            )
+            row = await cursor.fetchone()
+            if row is None:
+                return 0
+            revision, last_sequence, base = row
+            await cursor.execute(
+                f"SELECT revision FROM {self._table('session_mutations')} "
+                "WHERE session_id = %s ORDER BY revision LIMIT %s",
+                (sid, _MAX_ARCHIVE_COMPACTION_REVISIONS),
+            )
+            batch = await cursor.fetchall()
+            if not batch:
+                return 0
+            through = batch[-1][0]
+            base_head, = _decode_json(base)["sessions"]
+            if base_head["session_id"] != sid or base_head["revision"] > revision or through > revision:
+                raise ValueError("Session snapshot or mutation boundary does not match its stored head")
+            if through < base_head["revision"]:
+                # The stored snapshot already covers these legacy rows.
+                await self._delete_compacted_prefix(cursor, sid, through)
+            else:
+                replay = await self._replay_sql_journal(cursor, sid, base, through)
+                compact, encoded, removed, released = await asyncio.to_thread(
+                    self._compact_offline_prefix, replay, through, revision, last_sequence,
+                )
+                await self._write_compacted_prefix(cursor, sid, revision, through, encoded)
+                for start in range(0, len(removed), self.batch_rows):
+                    ids = removed[start:start + self.batch_rows]
+                    placeholders = ", ".join(["%s"] * len(ids))
+                    await cursor.execute(
+                        f"DELETE FROM {self._table('locations')} WHERE session_id = %s "
+                        f"AND kind = 'checkpoint_id' AND identity IN ({placeholders})",
+                        (sid, *ids),
+                    )
+                if removed or released:
+                    # MySQL also serves terminal Run rows from derived state.
+                    await self._write_execution_snapshot(cursor, sid, compact)
+            await connection.commit()
+            return len(batch)
+
+    def _compact_offline_prefix(self, replay, through, revision, last_sequence):
+        compact = self._compact_state(replay.finish(
+            through, last_sequence if through == revision else replay.last_sequence,
+        ))
+        if through < revision:
+            return compact, _json(compact), [], False
+        completed = {run["run_id"] for run in compact["runs"] if run["state"] == RunState.COMPLETED}
+        pinned = {row["checkpoint_id"] for row in compact["suspensions"]
+                  if row["status"] in {SuspensionStatus.PENDING, SuspensionStatus.RESOLVING}}
+        removed = {row["checkpoint_id"] for row in compact["checkpoints"]
+                   if row["run_id"] in completed and row["checkpoint_id"] not in pinned}
+        compact["checkpoints"] = [row for row in compact["checkpoints"] if row["checkpoint_id"] not in removed]
+        released = False
+        for run in compact["runs"]:
+            if run["run_id"] in completed and run.get("checkpoint_id") is not None:
+                run["checkpoint_id"] = None
+                released = True
+        return compact, _json(compact), sorted(removed), released
 
     async def _retry_archive_deadlock(self, operation, *args):
         for attempt in range(_ARCHIVE_DEADLOCK_ATTEMPTS):
@@ -364,16 +430,22 @@ class SqlSessionArchive:
 
         compact, compact_json = await asyncio.to_thread(compact_prefix, replay)
         del replay
+        await self._write_compacted_prefix(cursor, sid, revision, through_revision, compact_json)
+        await self._write_execution_snapshot(cursor, sid, compact)
+        return compact
+
+    async def _write_compacted_prefix(self, cursor, sid, revision, through_revision, compact_json):
         await cursor.execute(
             f"UPDATE {self._table('sessions')} SET compact_state = CAST(%s AS {self.json_type}) "
             "WHERE session_id = %s AND revision = %s", (compact_json, sid, revision),
         )
+        await self._delete_compacted_prefix(cursor, sid, through_revision)
+
+    async def _delete_compacted_prefix(self, cursor, sid, through_revision):
         await cursor.execute(
             f"DELETE FROM {self._table('session_mutations')} WHERE session_id = %s AND revision <= %s",
             (sid, through_revision),
         )
-        await self._write_execution_snapshot(cursor, sid, compact)
-        return compact
 
     async def _write_execution_snapshot(self, cursor, sid, compact):
         execution = archive_history_index.execution_snapshot(compact)

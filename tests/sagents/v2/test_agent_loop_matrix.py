@@ -1465,7 +1465,10 @@ async def test_openui_parser_feedback_reaches_the_next_model_request():
 
 
 @pytest.mark.asyncio
-async def test_judge_continue_persists_model_only_guidance():
+async def test_judge_continue_persists_model_only_guidance(monkeypatch):
+    from tests.sagents.v2.test_checkpoint_retention import capture_completion_checkpoints
+
+    checkpoints = capture_completion_checkpoints(monkeypatch)
     def assert_first_request(request):
         assert request.tool_choice == "auto"
 
@@ -1543,7 +1546,8 @@ async def test_judge_continue_persists_model_only_guidance():
     persisted = [message for message in rebuilt
                  if message.metadata.get("runtime_continuation_guidance")]
     assert len(persisted) == 1
-    checkpoint = await runtime.session_store.get_latest_checkpoint(handle.run_id)
+    assert result.checkpoint_id is None
+    checkpoint = checkpoints[handle.run_id]
     through_checkpoint = tuple(event for event in events
                                if event.run_sequence <= checkpoint.run_sequence)
     assert loop._ledger_digest(SessionEventModelProjector().project(through_checkpoint)) == checkpoint.state["ledger_digest"]
@@ -4528,8 +4532,11 @@ def argument_error(*, truncated=True, usage=None):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("truncated", [True, False])
 async def test_model_argument_repair_preserves_prior_tools_and_accounts_failed_usage(
-    truncated,
+    truncated, monkeypatch,
 ):
+    from tests.sagents.v2.test_checkpoint_retention import capture_completion_checkpoints
+
+    checkpoints = capture_completion_checkpoints(monkeypatch)
     executions = []
 
     async def write(call, context):
@@ -4589,7 +4596,8 @@ async def test_model_argument_repair_preserves_prior_tools_and_accounts_failed_u
         == 56
     )
     assert not any(e.type == "interaction.requested" for e in events)
-    checkpoint = await runtime.session_store.get_checkpoint(cast(str, result.checkpoint_id))
+    assert result.checkpoint_id is None
+    checkpoint = checkpoints[handle.run_id]
     assert checkpoint.state["model_argument_recovery_attempts"] == 1
 
 
@@ -4695,7 +4703,11 @@ async def test_unsafe_model_error_with_similar_code_is_not_automatically_retried
 
 
 @pytest.mark.asyncio
-async def test_repaired_step_discards_partial_stream_items_from_model_history():
+async def test_repaired_step_discards_partial_stream_items_from_model_history(monkeypatch):
+    from tests.sagents.v2.test_checkpoint_retention import capture_completion_checkpoints
+
+    checkpoints = capture_completion_checkpoints(monkeypatch)
+
     class PartialErrorModel(ScriptedModelProvider):
         async def _stream(self, request):
             step = await self._claim_step(request)
@@ -4735,7 +4747,8 @@ async def test_repaired_step_discards_partial_stream_items_from_model_history():
     )
     assert "unfinished preview" not in prompt
     assert "abandoned reasoning" not in prompt
-    checkpoint = await runtime.session_store.get_checkpoint(cast(str, result.checkpoint_id))
+    assert result.checkpoint_id is None
+    checkpoint = checkpoints[handle.run_id]
     command = await runtime.session_store.get_start_command(handle.run_id)
     ledger = await loop.ledger_rebuilder.rebuild(
         command, run_id=handle.run_id, through_run_sequence=checkpoint.run_sequence

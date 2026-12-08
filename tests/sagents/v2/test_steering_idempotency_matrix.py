@@ -217,7 +217,10 @@ class BlockingTwoStepModel:
 
 
 @pytest.mark.asyncio
-async def test_agent_loop_applies_steer_at_next_safe_model_boundary():
+async def test_agent_loop_applies_steer_at_next_safe_model_boundary(monkeypatch):
+    from tests.sagents.v2.test_checkpoint_retention import capture_completion_checkpoints
+
+    checkpoints = capture_completion_checkpoints(monkeypatch)
     runtime = ephemeral_runtime()
     handle = await runtime.start_run(start(), CONTEXT)
     model = BlockingTwoStepModel()
@@ -261,7 +264,8 @@ async def test_agent_loop_applies_steer_at_next_safe_model_boundary():
     assert [
         entry.status for entry in await getattr(runtime.session_store, 'list_steers')(handle.run_id)
     ] == [SteerInboxStatus.APPLIED]
-    checkpoint = await runtime.session_store.get_checkpoint(completed.checkpoint_id)
+    assert completed.checkpoint_id is None
+    checkpoint = checkpoints[handle.run_id]
     checkpoint_state = AgentLoopCheckpointCodec.decode(checkpoint.state)
     prefix = await loop.ledger_rebuilder.rebuild(
         await runtime.session_store.get_start_command(handle.run_id),

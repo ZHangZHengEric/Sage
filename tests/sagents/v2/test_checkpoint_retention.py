@@ -52,6 +52,22 @@ def checkpoint(run, number, *, history="knowledge evidence " * 8192):
     )
 
 
+def capture_completion_checkpoints(monkeypatch):
+    """Inspect recovery payloads before the terminal commit releases them."""
+    from sagents.v2.agent.engine import AgentLoopEngine
+
+    complete = AgentLoopEngine._complete
+    captured = {}
+
+    async def capture(engine, run, state, step_id, context):
+        if run.checkpoint_id is not None:
+            captured[run.run_id] = await engine.runtime.session_store.get_checkpoint(run.checkpoint_id)
+        return await complete(engine, run, state, step_id, context)
+
+    monkeypatch.setattr(AgentLoopEngine, "_complete", capture)
+    return captured
+
+
 def commit_arguments(run, saved, *, state=RunState.RUNNING, suspension=None):
     return dict(
         run_id=run.run_id, expected_revision=run.revision,

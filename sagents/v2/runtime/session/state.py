@@ -458,14 +458,19 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
             row.run_id for row in self._runs.values() if row.session_id == session_id
         }
 
-    def _prune_session_checkpoints_locked(self, session_id: str, *, undo: _RunMutationUndo | None = None) -> None:
+    def _prune_session_checkpoints_locked(
+        self, session_id: str, *, completed_run_id: str | None = None,
+        undo: _RunMutationUndo | None = None,
+    ) -> None:
         """Keep recovery points referenced by Runs and Suspension records."""
-        run_ids = self._session_run_ids_locked(session_id)
+        run_ids = {completed_run_id} if completed_run_id is not None else self._session_run_ids_locked(session_id)
         referenced = {self._runs[run_id].checkpoint_id for run_id in run_ids}
         referenced.update(
             suspension.checkpoint_id
             for suspension in self._suspensions.values()
             if suspension.run_id in run_ids
+            and (suspension.run_id != completed_run_id
+                 or suspension.status in {SuspensionStatus.PENDING, SuspensionStatus.RESOLVING})
         )
         obsolete = [
             checkpoint_id
@@ -2183,9 +2188,16 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
             if checkpoint is not None:
                 self._checkpoints[checkpoint.checkpoint_id] = checkpoint
                 row.checkpoint_id = checkpoint.checkpoint_id
+            if new_state == RunState.COMPLETED:
+                row.checkpoint_id = None
+            if checkpoint is not None or new_state == RunState.COMPLETED:
                 # Checkpoints are recovery state; canonical events retain history.
                 # Prune in this CAS so rollback and delta replay include deletions.
-                self._prune_session_checkpoints_locked(row.session_id, undo=undo)
+                self._prune_session_checkpoints_locked(
+                    row.session_id,
+                    completed_run_id=run_id if new_state == RunState.COMPLETED else None,
+                    undo=undo,
+                )
             if interaction is not None:
                 self._interactions[interaction.interaction_id] = interaction
             if rejected_steers:

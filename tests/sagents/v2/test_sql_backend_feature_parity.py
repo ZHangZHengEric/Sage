@@ -472,3 +472,111 @@ async def test_backup_retry_keeps_parent_commit_after_child_failure(
     cold = business_store_factory()
     await cold.restore_session_backup(backup, context=CONTEXT)
     assert await cold.export_session_backup(sid, context=CONTEXT) == backup
+
+
+@pytest.mark.parametrize("business_store_factory", ["mysql", "postgres"], indirect=True)
+async def test_sql_compacts_legacy_mutations_without_changing_run_events(
+    business_store_factory, monkeypatch, capsys,
+):
+    from argparse import Namespace
+    from urllib.parse import urlsplit
+    from types import SimpleNamespace
+
+    from app.v2.server.conversations.compact_session_mutations import run as run_compaction
+    from sagents.v2.contracts.errors import SageV2Error
+    from sagents.v2.contracts.events import RunEventData
+    from sagents.v2.contracts.run_state import RunState, SessionConcurrencyMode
+    from sagents.v2.runtime.session.contracts import EventDraft
+    from sagents.v2.runtime.session.plugins.mysql.archive import MysqlSessionArchive
+    from sagents.v2.runtime.session.plugins.postgres.archive import PostgresSessionArchive
+    from tests.sagents.v2.test_checkpoint_retention import checkpoint, commit_arguments
+    from tests.sagents.v2.test_filesystem_session_store_matrix import command, CONTEXT
+
+    store = business_store_factory()
+    handle = (await store.create_run(command("source"), CONTEXT)).handle
+    run = await store.get_run(handle.run_id)
+    for number in range(131):
+        saved = checkpoint(run, number, history="legacy checkpoint")
+        run = (await store.commit_run(**(commit_arguments(run, saved) | {"context": CONTEXT}))).run
+
+    # Produce a pre-cutover completion which retained its final checkpoint.
+    coordinator = store._coordinator
+    prune = coordinator._prune_session_checkpoints_locked
+
+    def retain_legacy_checkpoint(session_id, *, completed_run_id, undo):
+        coordinator._runs[completed_run_id].checkpoint_id = saved.checkpoint_id
+        prune(session_id, undo=undo)
+
+    complete = dict(
+        run_id=run.run_id, expected_revision=run.revision,
+        expected_states={RunState.RUNNING}, new_state=RunState.COMPLETED,
+        drafts=(EventDraft(type="run.completed", data=RunEventData(state="completed")),),
+        context=CONTEXT, idempotency_key="complete-source",
+    )
+    with monkeypatch.context() as patch:
+        patch.setattr(coordinator, "_prune_session_checkpoints_locked", retain_legacy_checkpoint)
+        legacy = await store.commit_run(**complete)
+    assert legacy.run.checkpoint_id == saved.checkpoint_id
+
+    next_handle = (await store.create_run(command("continue", session_id=run.session_id), CONTEXT)).handle
+    live = await store.get_run(next_handle.run_id)
+    live_checkpoint = checkpoint(live, 0, history="required for recovery")
+    await store.commit_run(**(commit_arguments(live, live_checkpoint) | {"context": CONTEXT}))
+    events = await store.read_events(run.run_id)
+    await store.close()
+
+    mysql = store.plugin_id == "sage.session.mysql"
+    archive_type = MysqlSessionArchive if mysql else PostgresSessionArchive
+    archive = archive_type(store.dsn, table_prefix=store.table_prefix, provision_schema=False)
+    try:
+        if mysql:
+            # The archived Run projection is a second reader of terminal checkpoint IDs.
+            compact = await archive.export_session_state(run.session_id)
+            async with archive._writer_connection() as connection, connection.cursor() as cursor:
+                await archive._write_execution_snapshot(cursor, run.session_id, compact, long_journal=True)
+                await connection.commit()
+            assert (await archive.get_run(run.run_id)).checkpoint_id == saved.checkpoint_id
+        assert await archive.compact_session_mutations(run.session_id) == 128
+        write_prefix = archive._write_compacted_prefix
+
+        async def fail_after_writing_prefix(*args):
+            await write_prefix(*args)
+            raise RuntimeError("compaction interrupted")
+
+        with monkeypatch.context() as patch:
+            patch.setattr(archive, "_write_compacted_prefix", fail_after_writing_prefix)
+            with pytest.raises(RuntimeError, match="compaction interrupted"):
+                await archive.compact_session_mutations(run.session_id)
+        settings = SimpleNamespace(
+            mysql_url=store.dsn if mysql else None, postgres_url=None if mysql else store.dsn,
+            redis_session_store=False,
+        )
+        args = Namespace(database=urlsplit(store.dsn).path.lstrip("/"), schema=None if mysql else "public",
+                         table_prefix=store.table_prefix, apply=False, offline=False)
+        await run_compaction(args, settings)
+        assert "sessions=1 mutations_removed=0 apply=False" in capsys.readouterr().out
+        assert await business_store_factory().get_checkpoint(saved.checkpoint_id) == saved
+        args.apply = args.offline = True
+        await run_compaction(args, settings)
+        assert "sessions=1 mutations_removed=6 apply=True" in capsys.readouterr().out
+        assert await archive.compact_session_mutations(run.session_id) == 0
+    finally:
+        await archive.close()
+
+    fresh = business_store_factory()
+    with pytest.raises(SageV2Error) as missing:
+        await fresh.get_checkpoint(saved.checkpoint_id)
+    assert missing.value.info.code.endswith(".not_found")
+    assert (await fresh.get_run(run.run_id)).checkpoint_id is None
+    assert await fresh.get_checkpoint(live_checkpoint.checkpoint_id) == live_checkpoint
+    assert (await fresh.commit_run(**complete)).duplicate
+    assert await fresh.read_events(run.run_id) == events
+    assert await fresh.read_events(run.run_id, after_sequence=100) == events[100:]
+    branch = await fresh.create_run(
+        command("branch", session_id=run.session_id, mode=SessionConcurrencyMode.FORK)
+        .model_copy(update={"base_session_revision": legacy.session.revision}),
+        CONTEXT,
+    )
+    prefix = await fresh.read_fork_base_events(branch.handle.run_id)
+    assert any(event.type == "run.completed" and event.run_id == run.run_id for event in prefix)
+    assert not any(event.run_id == next_handle.run_id for event in prefix)

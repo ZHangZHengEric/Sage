@@ -120,7 +120,10 @@ async def test_outage_releases_the_only_worker_and_tenant_slot(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_stage_rollover_keeps_completed_writes_and_continues_without_approval():
+async def test_stage_rollover_keeps_completed_writes_and_continues_without_approval(monkeypatch):
+    from tests.sagents.v2.test_checkpoint_retention import capture_completion_checkpoints
+
+    checkpoints = capture_completion_checkpoints(monkeypatch)
     runtime = HarnessRuntime(cast('SessionStore', EphemeralSessionStore()))
     scheduler = InMemoryScheduler()
     dispatcher = LocalWorkerDispatcher(scheduler, max_concurrent_runs=1)
@@ -135,9 +138,11 @@ async def test_stage_rollover_keeps_completed_writes_and_continues_without_appro
     dispatcher.attach_recovery_agent(agent)
     try:
         future = await dispatcher.submit(agent, handle, CONTEXT)
-        assert (await asyncio.wait_for(future, 2)).state == RunState.COMPLETED
+        result = await asyncio.wait_for(future, 2)
+        assert result.state == RunState.COMPLETED
+        assert result.checkpoint_id is None
         assert len(writes) == 2 and len(set(writes)) == 2
-        checkpoint = await runtime.session_store.get_latest_checkpoint(handle.run_id)
+        checkpoint = checkpoints[handle.run_id]
         assert AgentLoopCheckpointCodec.decode(checkpoint.state).stage_number == 3
         events = await runtime.session_store.read_events(handle.run_id)
         assert len([e for e in events if e.type == "step.retry_scheduled" and cast(RunEventData, e.data).state == "stage_scheduled"]) == 2

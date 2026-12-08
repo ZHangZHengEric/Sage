@@ -460,10 +460,23 @@ async def test_postgres_approval_checkpoint_resumes_after_restart(
     model = ScriptedModelProvider((ScriptedModelStep(events=(completed("done"),)),))
     result = await loop_for(runtime, model, executor).resume(handle.run_id, CONTEXT)
     assert result.state == RunState.COMPLETED
+    assert result.checkpoint_id is None
     assert len(executor.calls) == (1 if decision == "approve_once" else 0)
     assert not await reopened.has_nonterminal_session_trees([handle.session_id])
     events = await reopened.read_events(handle.run_id)
     assert [event.run_sequence for event in events] == list(range(1, len(events) + 1))
+    assert "checkpoint.committed" in {event.type for event in events}
+    await reopened.close()
+    fresh = business_store_factory()
+    if "redis-" in fresh.plugin_id:
+        await fresh.start(None, None)
+        await fresh._redis.delete(fresh._session_key(handle.session_id))
+    from sagents.v2.contracts.errors import SageV2Error
+    with pytest.raises(SageV2Error) as missing:
+        await fresh.get_checkpoint(checkpoint.checkpoint_id)
+    assert missing.value.info.code.endswith(".not_found")
+    assert (await fresh.get_run(handle.run_id)).checkpoint_id is None
+    assert await fresh.read_events(handle.run_id) == events
 
 
 async def test_postgres_failed_event_append_rolls_back_head_and_idempotency(
