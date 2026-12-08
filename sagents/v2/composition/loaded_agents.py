@@ -488,8 +488,7 @@ class LoadedAgents:
                 self.application._owned_resources.remove(dispatcher)
             self.application._owned_resources.append(dispatcher)
             dispatcher.attach_recovery_agent(RevisionRecovery(self), replace=True)
-            dispatcher.recovery_filter = lambda run: (self.store.contains(run.resolved_spec_hash)
-                and all(issue.resolved_spec_hash != run.resolved_spec_hash for issue in self.recovery_issues))
+            dispatcher.recovery_filter = self.can_recover_run
             return handle
 
     async def prune_revisions(self, *, protected=None, suppress_errors=False):
@@ -601,6 +600,12 @@ class LoadedAgents:
             raise ValueError("the admitted Agent revision is unavailable")
         return await self.load(
             package, historical=True, expected_hash=run.resolved_spec_hash
+        )
+
+    def can_recover_run(self, run):
+        return (
+            self.store.contains(run.resolved_spec_hash)
+            and all(issue.resolved_spec_hash != run.resolved_spec_hash for issue in self.recovery_issues)
         )
 
     async def restore_pending(self, intents=None):

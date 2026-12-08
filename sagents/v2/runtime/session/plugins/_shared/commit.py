@@ -10,6 +10,9 @@ class SqlSessionCommit:
     def _session_head_projection(self, revision, run_ids):
         return {}
 
+    async def _notify_session_commit(self, connection, session_id):
+        pass
+
     async def _commit_storage_locked(self, session_id: str) -> None:
         started_at = time.perf_counter()
         await self._ensure_ready()
@@ -165,6 +168,8 @@ class SqlSessionCommit:
                         {rid: self._runs[rid].state.value for rid in run_ids},
                     )
                 written_at = time.perf_counter()
+                if any(events.values()):
+                    await self._notify_session_commit(connection, session_id)
                 await connection.commit()
                 committed_at = time.perf_counter()
             except Exception as exc:

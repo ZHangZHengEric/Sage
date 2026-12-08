@@ -13,7 +13,7 @@ from weakref import WeakValueDictionary
 import hashlib
 import json
 from contextlib import asynccontextmanager, nullcontext
-from collections.abc import AsyncGenerator, Callable, Collection, Coroutine, Sequence
+from collections.abc import AsyncGenerator, Callable, Collection, Coroutine, Iterable, Sequence
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from datetime import datetime
@@ -2241,7 +2241,8 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
         )
 
     def _interrupted_item_drafts_locked(
-        self, row: _RunRow, new_state: RunState
+        self, row: _RunRow, new_state: RunState,
+        *, preview_events: Iterable[RuntimeEvent] | None = None,
     ) -> tuple[EventDraft, ...]:
         """Keep visible preview text that a terminal transition would discard.
 
@@ -2250,7 +2251,9 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
         """
 
         partial: dict[str, list[RuntimeEvent]] = {}
-        for event in self._stream_previews.get(row.run_id, ()):
+        if preview_events is None:
+            preview_events = self._stream_previews.get(row.run_id, ())
+        for event in preview_events:
             if event.item_id is not None and isinstance(event.data, ItemEventData):
                 partial.setdefault(event.item_id, []).append(event)
         status = (

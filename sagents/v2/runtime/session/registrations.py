@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import importlib.util
 
+from sagents.v2.runtime.session.plugins.postgres.distributed import DistributedPostgresSessionStore
+
 from sagents.v2.runtime.extensions.contracts import (
     CapabilityOffer,
     ExtensionAvailability,
@@ -213,6 +215,30 @@ def register_session_plugins(registry: ExtensionRegistry) -> None:
         )
     )
 
+    postgres = registry.get(PostgresSessionStore.plugin_id)
+    postgres_schema = postgres.descriptor.config_schema
+    registry.register(ExtensionRegistration(
+        descriptor=postgres.descriptor.model_copy(update={
+            **implementation_identity(DistributedPostgresSessionStore),
+            "config_schema": {
+                **postgres_schema,
+                "properties": {
+                    **{key: value for key, value in postgres_schema["properties"].items() if key != "provision_schema"},
+                    "event_poll_seconds": {"type": "number", "exclusiveMinimum": 0},
+                    "scheduler_table_prefix": {"type": "string", "minLength": 1},
+                    "scheduler_queue_id": {"type": "string", "minLength": 1},
+                },
+            },
+            "capabilities": {
+                **postgres.descriptor.capabilities,
+                "multi_process_writes": True,
+                "cross_process_subscribe": True,
+                "atomic_worker_fence": True,
+            },
+        }),
+        factory=lambda context, dependencies: DistributedPostgresSessionStore(**context.config),
+    ))
+
     registry.register(
         ExtensionRegistration(
             descriptor=ExtensionDescriptor(
@@ -251,6 +277,8 @@ def register_session_plugins(registry: ExtensionRegistry) -> None:
                             "exclusiveMinimum": 0,
                         },
                         "event_poll_seconds": {"type": "number", "exclusiveMinimum": 0},
+                    "scheduler_table_prefix": {"type": "string", "minLength": 1},
+                    "scheduler_queue_id": {"type": "string", "minLength": 1},
                         "max_preview_events": {"type": "integer", "minimum": 1},
                         "preview_retention_seconds": {"type": "integer", "minimum": 1},
                     },
@@ -327,6 +355,8 @@ def register_session_plugins(registry: ExtensionRegistry) -> None:
                             "exclusiveMinimum": 0,
                         },
                         "event_poll_seconds": {"type": "number", "exclusiveMinimum": 0},
+                    "scheduler_table_prefix": {"type": "string", "minLength": 1},
+                    "scheduler_queue_id": {"type": "string", "minLength": 1},
                         "max_preview_events": {"type": "integer", "minimum": 1},
                         "preview_retention_seconds": {"type": "integer", "minimum": 1},
                     },

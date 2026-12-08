@@ -67,6 +67,44 @@ def register_scheduler_plugins(registry: ExtensionRegistry) -> None:
     )
 
     from sagents.v2.runtime.execution.scheduler import RedisDistributedScheduler
+    from sagents.v2.runtime.execution.scheduler.plugins.postgres import PostgresScheduler
+
+    distributed_capabilities = {
+        "durable_across_process_restart": True,
+        "multi_process_writes": True,
+        "supports_distributed_claims": True,
+        "supports_leases": True,
+        "supports_fencing": True,
+        "supports_atomic_tenant_quota": True,
+        "supports_atomic_fenced_mutations": True,
+    }
+    postgres_schema = _scheduler_config_schema(durable=False)
+    postgres_schema["properties"].update({
+        "dsn": {"type": "string", "minLength": 1},
+        "max_connections": {"type": "integer", "minimum": 1},
+        "table_prefix": {"type": "string", "minLength": 1},
+        "queue_id": {"type": "string", "minLength": 1},
+        "poll_seconds": {"type": "number", "exclusiveMinimum": 0},
+    })
+    postgres_schema["properties"]["lease_seconds"]["default"] = PostgresScheduler.default_lease_seconds
+    postgres_schema["required"] = ["dsn"]
+    postgres_available = all(importlib.util.find_spec(name) is not None for name in ("psycopg", "psycopg_pool"))
+    register_plugin(
+        registry,
+        PostgresScheduler,
+        "execution.scheduler",
+        lambda context, dependencies: PostgresScheduler(**{
+            key: value for key, value in context.config.items()
+            if key not in {"lease_seconds", "preserve_runs_on_shutdown"}
+        }),
+        scopes={ExtensionScope.PROCESS},
+        config_schema=postgres_schema,
+        availability=ExtensionAvailability(
+            available=postgres_available,
+            reason=None if postgres_available else "optional psycopg and psycopg_pool packages are required",
+        ),
+        capabilities=distributed_capabilities,
+    )
 
     scheduler_schema = _scheduler_config_schema(durable=False)
 
@@ -105,15 +143,7 @@ def register_scheduler_plugins(registry: ExtensionRegistry) -> None:
             if importlib.util.find_spec("redis") is not None
             else "optional redis package is required",
         ),
-        capabilities={
-            "durable_across_process_restart": True,
-            "multi_process_writes": True,
-            "supports_distributed_claims": True,
-            "supports_leases": True,
-            "supports_fencing": True,
-            "supports_atomic_tenant_quota": True,
-            "supports_atomic_fenced_mutations": True,
-        },
+        capabilities=distributed_capabilities,
     )
 
 

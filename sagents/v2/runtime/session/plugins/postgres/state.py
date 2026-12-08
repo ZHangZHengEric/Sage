@@ -211,29 +211,32 @@ class _PostgresSessionState(
             async with self._dispatch_recovery_lock:
                 if not self._dispatch_recovered:
                     await self._repair_stale_dispatch_projections()
-                    after = ""
-                    while after is not None:
-                        after, session_ids = await self._dispatchable_session_page(after)
-                        for session_id in session_ids:
-                            try:
-                                await self._ensure_session_loaded(session_id, missing_ok=True)
-                            except SageV2Error as exc:
-                                if exc.info.category not in {ErrorCategory.CORRUPT_STATE, ErrorCategory.UNSUPPORTED_SCHEMA}:
-                                    raise
-                                LOGGER.warning(
-                                    "scheduler.recovery.session_unreadable",
-                                    "Isolated unreadable Session during recovery",
-                                    session_id=session_id,
-                                    error_code=exc.info.code,
-                                )
-                            except (ValueError, TypeError, KeyError):
-                                LOGGER.warning(
-                                    "scheduler.recovery.session_unreadable",
-                                    "Isolated unreadable Session during recovery",
-                                    session_id=session_id,
-                                )
+                    await self._scan_dispatchable_sessions(self._ensure_session_loaded)
                     self._dispatch_recovered = True
         return await super().list_dispatchable_runs()
+
+    async def _scan_dispatchable_sessions(self, load_session):
+        after = ""
+        while after is not None:
+            after, session_ids = await self._dispatchable_session_page(after)
+            for session_id in session_ids:
+                try:
+                    await load_session(session_id, missing_ok=True)
+                except SageV2Error as exc:
+                    if exc.info.category not in {ErrorCategory.CORRUPT_STATE, ErrorCategory.UNSUPPORTED_SCHEMA}:
+                        raise
+                    LOGGER.warning(
+                        "scheduler.recovery.session_unreadable",
+                        "Isolated unreadable Session during recovery",
+                        session_id=session_id,
+                        error_code=exc.info.code,
+                    )
+                except (ValueError, TypeError, KeyError):
+                    LOGGER.warning(
+                        "scheduler.recovery.session_unreadable",
+                        "Isolated unreadable Session during recovery",
+                        session_id=session_id,
+                    )
 
     async def close(self):
         self._closed = True

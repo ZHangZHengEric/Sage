@@ -39,6 +39,16 @@ def validate_distributed_pair(store, scheduler, scheduler_capabilities):
             category=ErrorCategory.VALIDATION,
             message="Distributed scheduling and SessionStore must support shared commit-time fencing",
             safe_to_resume=False))
+    if distributed_scheduler:
+        scheduler_postgres = getattr(scheduler, "postgres_fence_identity", None)
+        store_postgres = getattr(store, "postgres_fence_identity", None)
+        if scheduler_postgres != store_postgres:
+            raise SageV2Error(RuntimeErrorInfo(
+                code="runtime.distributed_postgres_mismatch",
+                category=ErrorCategory.VALIDATION,
+                message="Distributed Scheduler and SessionStore must use the same PostgreSQL DSN, scheduler table prefix and queue",
+                safe_to_resume=False,
+            ))
     if distributed_scheduler and getattr(store, "redis_url", None) != getattr(scheduler, "redis_url", None):
         raise SageV2Error(RuntimeErrorInfo(code="runtime.distributed_redis_mismatch",
             category=ErrorCategory.VALIDATION,
@@ -80,6 +90,7 @@ class LeaseFencedSessionStore:
         return await self._execute_fenced(
             run_id,
             lambda: self.session_store.commit_run(*args, **kwargs),
+            storage=True,
         )
 
     async def publish_stream_preview(self, *args, **kwargs):
@@ -94,6 +105,7 @@ class LeaseFencedSessionStore:
         return await self._execute_fenced(
             run.run_id if run is not None else None,
             lambda: self.session_store.commit_model_stream_batch(*args, **kwargs),
+            storage=True,
         )
 
     async def commit_execution_resource(self, *args, **kwargs):
@@ -102,6 +114,7 @@ class LeaseFencedSessionStore:
         return await self._execute_fenced(
             run_id,
             lambda: self.session_store.commit_execution_resource(*args, **kwargs),
+            storage=True,
         )
 
     async def create_run(self, command, context):
@@ -110,6 +123,7 @@ class LeaseFencedSessionStore:
             return await self._execute_fenced(
                 origin,
                 lambda: self.session_store.create_run(command, context),
+                storage=True,
             )
         return await self.session_store.create_run(command, context)
 
@@ -118,6 +132,7 @@ class LeaseFencedSessionStore:
         return await self._execute_fenced(
             run_id,
             lambda: self.session_store.claim_steers(*args, **kwargs),
+            storage=True,
         )
 
     async def put_derived_state(self, session_id, namespace, key, value):
@@ -170,10 +185,12 @@ class LeaseFencedSessionStore:
         return lease
 
     async def _execute_fenced(
-        self, run_id, operation: Callable[[], Awaitable[_T]]
+        self, run_id, operation: Callable[[], Awaitable[_T]], *, storage: bool = False
     ) -> _T:
         lease = self._active_lease()
         execute_fenced = getattr(self.scheduler, "execute_fenced", None)
+        if storage:
+            execute_fenced = getattr(self.scheduler, "execute_storage_fenced", execute_fenced)
         if not callable(execute_fenced):
             raise SageV2Error(
                 RuntimeErrorInfo(
@@ -193,7 +210,7 @@ class LeaseFencedSessionStore:
 
         require_execution_ownership()
         try:
-            return await self.scheduler.execute_fenced(lease, owned_operation)
+            return await execute_fenced(lease, owned_operation)
         except SageV2Error as exc:
             if is_lease_loss(exc):
                 revoke_ownership()

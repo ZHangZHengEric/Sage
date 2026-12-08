@@ -3,6 +3,7 @@
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
+    from sagents.v2.runtime.execution.scheduler.plugins.postgres import PostgresScheduler as PostgresScheduler
     from sagents.v2.runtime.execution.scheduler.plugins.redis_distributed import RedisDistributedScheduler as RedisDistributedScheduler
     from sagents.v2.runtime.execution.scheduler.plugins.filesystem import FilesystemScheduler as FilesystemScheduler
     from sagents.v2.runtime.execution.scheduler.plugins.ephemeral import InMemoryScheduler as InMemoryScheduler
@@ -19,6 +20,7 @@ from sagents.v2._lazy import exported_names, resolve_export
 
 
 _EXPORTS = {
+    "PostgresScheduler": ("sagents.v2.runtime.execution.scheduler.plugins.postgres", "PostgresScheduler"),
     "RedisDistributedScheduler": (
         "sagents.v2.runtime.execution.scheduler.plugins.redis_distributed", "RedisDistributedScheduler",
     ),
@@ -52,6 +54,7 @@ _EXPORTS = {
 }
 
 __all__ = [
+    "PostgresScheduler",
     "RedisDistributedScheduler",
     "FilesystemScheduler",
     "InMemoryScheduler",
