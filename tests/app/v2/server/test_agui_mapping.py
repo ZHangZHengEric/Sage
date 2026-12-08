@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import json
 from typing import cast
 
 from sagents.v2.contracts.items import TextBlock
@@ -163,7 +164,6 @@ async def test_interrupted_marker_replays_after_message_end_cursor():
     from tests.sagents.v2.test_protocol_adapters_matrix import event, item_snapshot
     from sagents.v2.contracts.events import ItemEventData, RunEventData
     from sagents.v2.contracts.items import ItemStatus, MessageItemData, TextBlock
-    import json
 
     item = item_snapshot('partial', MessageItemData(role='assistant', content=(TextBlock(text='partial'),))).model_copy(update={'status': ItemStatus.CANCELLED})
     events = [
@@ -193,3 +193,60 @@ async def test_interrupted_marker_replays_after_message_end_cursor():
     assert marker_cursor.endswith(':5')
     assert not any(frame['type'] == 'TEXT_MESSAGE_CONTENT' for _, frame in replay)
     assert not any(frame.get('name') == 'sage.message.interrupted' for _, frame in await frames(marker_cursor))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("family,content_type", [("message", "TEXT_MESSAGE_CONTENT"),
+                                                ("reasoning", "REASONING_MESSAGE_CONTENT")])
+@pytest.mark.parametrize("preview,expected", [
+    ("先显示", [("后半段", False)]),
+    ("先显示后半段", []),
+    ("先显示半段", [("先显示后半段", True)]),
+])
+async def test_canonical_stream_reconciles_a_preview_before_finishing(family, content_type, preview, expected):
+    from sagents.v2.contracts.events import ItemEventData, RunEventData
+    from sagents.v2.contracts.items import MessageItemData, ReasoningItemData
+    from tests.sagents.v2.test_protocol_adapters_matrix import event, item_snapshot
+
+    content = (TextBlock(text="先显示后半段"),)
+    item = item_snapshot("answer", MessageItemData(role="assistant", content=content)
+                         if family == "message" else ReasoningItemData(content=content))
+    sources = (
+        event("run.started", sequence=1, data=RunEventData(state="running")),
+        event(f"{family}.started", sequence=2, item_id="answer"),
+        event(f"{family}.delta", sequence=2, item_id="answer",
+              data=ItemEventData(operation="delta", delta=preview)).model_copy(
+                  update={"preview_sequence": 1, "preview_epoch": "epoch"}),
+        event(f"{family}.completed", sequence=3, item_id="answer",
+              data=ItemEventData(operation="completed", item=item)),
+        event("run.completed", sequence=4, data=RunEventData(state="completed")),
+    )
+
+    async def project(cursor=None):
+        async def source():
+            for value in sources:
+                yield value
+
+        output = []
+        async for frame in canonical_agui_sse(
+            source(), thread_id="session_1", run_id="run_1", last_event_id=cursor,
+        ):
+            lines = frame.splitlines()
+            output.append((lines[0][4:], json.loads(lines[1][6:])))
+        return output
+
+    live = await project()
+    assert live[-1][1]["type"] == "RUN_FINISHED"
+    assert [(f["delta"], f.get("replace", False)) for _, f in live if f["type"] == content_type] == [
+        (preview, False), *expected,
+    ]
+    if expected:
+        repair_cursor = "v1:3:1" if family == "message" else "v1:3:2"
+        repair_index = next(i for i, (cursor, _) in enumerate(live) if cursor == repair_cursor)
+        assert live[repair_index + 1][1]["type"] == content_type.replace("CONTENT", "END")
+        # The previous connection may have consumed a different subset of the previews.
+        replayed = await project("v2:2:1:0:epoch")
+        assert [(cursor, f["delta"], f.get("replace", False)) for cursor, f in replayed if f["type"] == content_type] == [
+            (repair_cursor, "先显示后半段", True),
+        ]
+        assert all(f["type"] != content_type for _, f in await project(repair_cursor))

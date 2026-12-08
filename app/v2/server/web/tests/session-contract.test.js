@@ -25,6 +25,32 @@ test('page transport sends the same session_id and compatibility threadId', asyn
   assert.equal(agent.threadId, 'Kept-ID')
 })
 
+test('durable completion replaces incomplete assistant and reasoning previews', async (t) => {
+  t.mock.method(globalThis, 'fetch', async () => new Response([
+    { type: 'RUN_STARTED', threadId: 'thread', runId: 'run' },
+    { type: 'REASONING_START', messageId: 'reasoning' },
+    { type: 'REASONING_MESSAGE_START', messageId: 'reasoning', role: 'reasoning' },
+    { type: 'REASONING_MESSAGE_CONTENT', messageId: 'reasoning', delta: '第一部分第三部分' },
+    { type: 'REASONING_MESSAGE_CONTENT', messageId: 'reasoning', delta: '第一部分第二部分第三部分', replace: true },
+    { type: 'REASONING_MESSAGE_END', messageId: 'reasoning' },
+    { type: 'REASONING_END', messageId: 'reasoning' },
+    { type: 'TEXT_MESSAGE_START', messageId: 'answer', role: 'assistant' },
+    { type: 'TEXT_MESSAGE_CONTENT', messageId: 'answer', delta: '旧片段' },
+    { type: 'TEXT_MESSAGE_CONTENT', messageId: 'answer', delta: '完整正文', replace: true },
+    { type: 'TEXT_MESSAGE_END', messageId: 'answer' },
+    { type: 'RUN_FINISHED', threadId: 'thread', runId: 'run' },
+  ].map(event => `data: ${JSON.stringify(event)}\n\n`).join(''), {
+    headers: { 'Content-Type': 'text/event-stream' },
+  }))
+  const agent = createAguiAgent()
+  agent.threadId = 'thread'
+  await agent.runAgent({ runId: 'run', tools: [], context: [] })
+  assert.deepEqual(agent.messages.map(({ id, content }) => [id, content]), [
+    ['reasoning', '第一部分第二部分第三部分'],
+    ['answer', '完整正文'],
+  ])
+})
+
 test('known pre-execution denials remain not executed in live and replayed results', () => {
   const sequence = [
     { type: 'TOOL_CALL_START', toolCallId: 'todo', toolCallName: 'todo_write', parentMessageId: 'p' },

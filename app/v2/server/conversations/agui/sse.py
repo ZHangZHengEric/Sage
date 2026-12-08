@@ -8,7 +8,7 @@ from typing import Any
 from time import perf_counter
 
 from sagents.v2.contracts.events import RuntimeEvent, ItemEventData
-from sagents.v2.contracts.items import MessageItemData
+from sagents.v2.contracts.items import MessageItemData, ReasoningItemData, TextBlock
 from sagents.v2.interfaces.protocols.ag_ui import AgUiProtocolAdapter
 from sagents.v2.interfaces.protocols.contracts import ProtocolFrame
 
@@ -30,6 +30,12 @@ _TEXT_MESSAGE_EVENTS = {
     "TEXT_MESSAGE_CONTENT",
     "TEXT_MESSAGE_END",
 }
+_CONTENT_BEFORE_END = {
+    "TEXT_MESSAGE_END": "TEXT_MESSAGE_CONTENT",
+    "REASONING_MESSAGE_END": "REASONING_MESSAGE_CONTENT",
+}
+_CONTENT_EVENTS = frozenset(_CONTENT_BEFORE_END.values())
+_COMPLETION_EVENTS = {"message.completed", "reasoning.completed", "item.completed"}
 
 
 def frame_to_agui_event(
@@ -120,6 +126,41 @@ class CanonicalSseCursor:
         )
 
 
+def _reconcile_completion(
+    event: RuntimeEvent,
+    frames: tuple[ProtocolFrame, ...],
+    previews: dict[str, list[str]],
+    messages_at_cursor: set[str],
+) -> tuple[ProtocolFrame, ...]:
+    item = event.data.item if isinstance(event.data, ItemEventData) else None
+    if item is None or not isinstance(item.data, (MessageItemData, ReasoningItemData)):
+        return frames
+    chunks = previews.pop(item.item_id, ())
+    replace = item.item_id in messages_at_cursor
+    if not chunks and not replace:
+        return frames
+    for index, frame in enumerate(frames):
+        if frame.name in _CONTENT_EVENTS:
+            return frames  # The adapter already emitted the durable content.
+        kind = _CONTENT_BEFORE_END.get(frame.name)
+        if kind is None:
+            continue
+        # The adapter saw a delta, but the store may discard later previews
+        # once completion is readable. Keep the durable text authoritative.
+        text = "\n".join(block.text for block in item.data.content if isinstance(block, TextBlock))
+        prefix = "".join(chunks)
+        payload: dict[str, Any] = {"messageId": item.item_id}
+        if replace or not text.startswith(prefix):
+            payload.update(delta=text, replace=True)
+        elif len(text) > len(prefix):
+            payload["delta"] = text[len(prefix):]
+        else:
+            return frames
+        content = frame.model_copy(update={"name": kind, "payload": payload})
+        return (*frames[:index], content, *frames[index:])
+    return frames
+
+
 async def canonical_agui_sse(
     events: AsyncIterator[RuntimeEvent],
     *,
@@ -151,14 +192,19 @@ async def canonical_agui_sse(
     opened = False
     first_text_logged = False
     assistant_messages: set[str] = set()
+    messages_at_cursor: set[str] = set()
+    previews: dict[str, list[str]] = {}
     async for event in events_with_heartbeats(
         events, heartbeat_seconds=heartbeat_seconds
     ):
         if event is None:
             yield ": heartbeat\n\n"
             continue
-        result = adapter.translate(event)
-        for frame_index, frame in enumerate(result.frames):
+        frames = adapter.translate(event).frames
+        is_completion = event.type in _COMPLETION_EVENTS
+        if is_completion:
+            frames = _reconcile_completion(event, frames, previews, messages_at_cursor)
+        for frame_index, frame in enumerate(frames):
             payload = frame_to_agui_event(
                 frame,
                 thread_id=thread_id,
@@ -186,9 +232,7 @@ async def canonical_agui_sse(
                     # AG-UI requires its run lifecycle frame first. Native
                     # accepted/queued/input facts remain in the canonical log.
                     continue
-            if event.type in {
-                "message.completed", "reasoning.completed", "item.completed"
-            }:
+            if is_completion:
                 frame_index = _ITEM_COMPLETION_FRAME_INDEX.get(frame.name, frame_index)
                 if payload.get("name") == "sage.message.interrupted":
                     # Completion may omit already-streamed start/content frames.
@@ -201,7 +245,16 @@ async def canonical_agui_sse(
                 event.preview_epoch,
             )
             if not position.follows(cursor):
+                if kind in {"TEXT_MESSAGE_START", "REASONING_MESSAGE_START"}:
+                    messages_at_cursor.add(payload["messageId"])
+                elif kind in {"TEXT_MESSAGE_END", "REASONING_MESSAGE_END"}:
+                    messages_at_cursor.discard(payload["messageId"])
                 continue
+            if kind in _CONTENT_EVENTS:
+                if is_completion and payload["messageId"] in messages_at_cursor:
+                    payload["replace"] = True
+                elif event.type in {"message.delta", "reasoning.delta"}:
+                    previews.setdefault(payload["messageId"], []).append(payload["delta"] or "")
             if (not first_text_logged and kind == "TEXT_MESSAGE_CONTENT" and payload.get("delta")
                     and str(payload.get("messageId")) in assistant_messages):
                 first_text_logged = True

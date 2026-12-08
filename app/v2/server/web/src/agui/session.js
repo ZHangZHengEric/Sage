@@ -30,6 +30,15 @@ export function messageForAguiError(event, fallback) {
   return event?.details?.failure_summary?.message || event?.message || fallback?.message || fallback || 'run failed'
 }
 
+function replaceStreamedContent({ event, messages }) {
+  if (event.replace !== true) return
+  return {
+    messages: messages.map(message => message.id === event.messageId
+      ? { ...message, content: event.delta } : message),
+    stopPropagation: true,
+  }
+}
+
 export function createAguiAgent({ onMessages, onError, onInteraction, onStarted, onSteerApplied, onRecovery, agentId = '' } = {}) {
   let interaction = null
   function updateInteraction(event) {
@@ -65,6 +74,7 @@ export function createAguiAgent({ onMessages, onError, onInteraction, onStarted,
           : [...messages, { id: messageId, role, content: "", name, subagentRunId, ...details }],
       };
     },
+    onTextMessageContentEvent: replaceStreamedContent,
     onReasoningMessageStartEvent({ event, messages }) {
       const existing = messages.find(message => message.id === event.messageId)
       return { messages: existing
@@ -72,6 +82,7 @@ export function createAguiAgent({ onMessages, onError, onInteraction, onStarted,
           ? { ...message, reasoningStreaming: true } : message)
         : [...messages, { id: event.messageId, role: 'reasoning', content: '', reasoningStreaming: true }] }
     },
+    onReasoningMessageContentEvent: replaceStreamedContent,
     onReasoningMessageEndEvent({ event, messages }) {
       return { messages: messages.map(message => message.id === event.messageId
         ? { ...message, reasoningStreaming: false } : message) }
