@@ -56,6 +56,7 @@ class RedisDistributedScheduler:
         self._redis = None
         self._closed = False
         self._namespace_lock = None
+        self._claim_wakeup = asyncio.Event()
 
     @property
     def _mutation_lock(self):
@@ -489,7 +490,10 @@ class RedisDistributedScheduler:
         return {"execution.scheduler": self}
 
     async def submit(self, work):
-        return await self._mutate(lambda value: value.submit(work), submitted_work=work)
+        submitted = await self._mutate(lambda value: value.submit(work), submitted_work=work)
+        if submitted:
+            self._claim_wakeup.set()
+        return submitted
 
     async def existing_work_ids(self):
         redis = await self._client()
@@ -531,7 +535,10 @@ class RedisDistributedScheduler:
         return await asyncio.to_thread(identities)
 
     async def restore_queued(self, work):
-        return await self._mutate(lambda value: value.restore_queued(work), submitted_work=work)
+        restored = await self._mutate(lambda value: value.restore_queued(work), submitted_work=work)
+        if restored:
+            self._claim_wakeup.set()
+        return restored
 
     async def claim(self, worker_id, *, lease_duration, policy=None, wait_timeout=None):
         if lease_duration.total_seconds() <= 0:
@@ -540,6 +547,8 @@ class RedisDistributedScheduler:
             raise ValueError("wait_timeout must be nonnegative")
         deadline = None if wait_timeout is None else time.monotonic() + wait_timeout
         while True:
+            # Clear before reading so writes during the read wake this poller.
+            self._claim_wakeup.clear()
             result = None
             if await self._may_claim():
                 def select(queue):
@@ -550,7 +559,12 @@ class RedisDistributedScheduler:
             if result is not None or (deadline is not None and time.monotonic() >= deadline):
                 return result
             delay = self.poll_seconds if deadline is None else min(self.poll_seconds, max(0, deadline - time.monotonic()))
-            await asyncio.sleep(delay)
+            try:
+                async with asyncio.timeout(delay):
+                    await self._claim_wakeup.wait()
+            except TimeoutError:
+                # Other processes and due-time transitions have no local notification.
+                pass
 
     @staticmethod
     def _erase_json_entry(patches, key, start, end, first):
@@ -683,6 +697,7 @@ class RedisDistributedScheduler:
         result = await self._update_lease(lease, update, release=True, requeue=requeue)
         if result is NotImplemented:
             await self._mutate(update, blocked_run=lease.work.run_id)
+        self._claim_wakeup.set()
 
     async def assert_fence(self, lease):
         return await self._mutate(lambda value: value.assert_fence(lease))
@@ -710,10 +725,16 @@ class RedisDistributedScheduler:
                 active_worker_fence.reset(token)
 
     async def reschedule_pending(self, work_id, available_at):
-        return await self._mutate(lambda value: value.reschedule_pending(work_id, available_at))
+        rescheduled = await self._mutate(lambda value: value.reschedule_pending(work_id, available_at))
+        if rescheduled:
+            self._claim_wakeup.set()
+        return rescheduled
 
     async def cancel(self, work_id):
-        return await self._mutate(lambda value: value.cancel(work_id), blocked_work=work_id)
+        cancelled = await self._mutate(lambda value: value.cancel(work_id), blocked_work=work_id)
+        if cancelled:
+            self._claim_wakeup.set()
+        return cancelled
 
     async def pending_count(self):
         return await self._mutate(lambda value: value.pending_count())
@@ -725,5 +746,6 @@ class RedisDistributedScheduler:
         if self._closed:
             return
         self._closed = True
+        self._claim_wakeup.set()
         if self._redis is not None:
             await self._redis.aclose()

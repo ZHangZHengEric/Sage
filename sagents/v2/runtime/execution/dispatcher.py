@@ -119,6 +119,9 @@ class LocalWorkerDispatcher:
         self._run_gates: dict[str, tuple[asyncio.Lock, int]] = {}
         self._cleanup_requests: dict[str, _CleanupRequest] = {}
         self._workers: list[asyncio.Task[None]] = []
+        # An idle worker reserves its own execution slot. Only one idle worker
+        # polls a distributed queue at a time, including during claim retries.
+        self._claim_slot = asyncio.Lock() if distributed_claims else _NullAsyncScope()
         self._claim_policy: SchedulerClaimPolicy | None = SchedulerClaimPolicy(
             max_active_per_tenant=max_concurrent_runs_per_tenant
         )
@@ -458,7 +461,7 @@ class LocalWorkerDispatcher:
                 request.result.cancel()
         self._cleanup_requests.clear()
 
-    async def _worker(self, index: int) -> None:
+    async def _claim_next(self, index: int) -> WorkerLease | None:
         worker_id = f"local-{index}"
         retry_delay = 0.1
         while self._claim_error is None and index < self.max_concurrent_runs:
@@ -493,7 +496,7 @@ class LocalWorkerDispatcher:
                         "scheduler claim failed permanently",
                         exc,
                     )
-                    return
+                    return None
                 self._claim_retrying = True
                 _LOGGER.warning(
                     "scheduler.claim.retry",
@@ -504,8 +507,14 @@ class LocalWorkerDispatcher:
                 await asyncio.sleep(retry_delay)
                 retry_delay = min(retry_delay * 2, 5.0)
                 continue
-            retry_delay = 0.1
             self._claim_retrying = False
+            return lease
+        return None
+
+    async def _worker(self, index: int) -> None:
+        while self._claim_error is None and index < self.max_concurrent_runs:
+            async with self._claim_slot:
+                lease = await self._claim_next(index)
             if lease is None:
                 continue
             cleanup = self._cleanup_requests.get(lease.work.work_id)

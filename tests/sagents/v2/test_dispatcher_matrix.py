@@ -302,12 +302,27 @@ async def test_tenant_quota_does_not_claim_and_requeue_in_a_spin_loop():
 
 
 @pytest.mark.asyncio
-async def test_dispatcher_runs_many_conversations_at_configured_parallelism():
-    scheduler = InMemoryScheduler()
+@pytest.mark.parametrize(("distributed_claims", "capacity"), [(False, 8), (True, 100)])
+async def test_dispatcher_runs_many_conversations_at_configured_parallelism(distributed_claims, capacity):
+    class ClaimTrackingScheduler(InMemoryScheduler):
+        active_claims = 0
+        peak_claims = 0
+
+        async def claim(self, *args, **kwargs):
+            self.active_claims += 1
+            self.peak_claims = max(self.peak_claims, self.active_claims)
+            try:
+                await asyncio.sleep(0)
+                return await super().claim(*args, **kwargs)
+            finally:
+                self.active_claims -= 1
+
+    scheduler = ClaimTrackingScheduler()
     dispatcher = LocalWorkerDispatcher(
         scheduler,
-        max_concurrent_runs=8,
-        max_concurrent_runs_per_tenant=8,
+        max_concurrent_runs=capacity,
+        max_concurrent_runs_per_tenant=capacity,
+        distributed_claims=distributed_claims,
     )
 
     class PeakAgent(FakeAgent):
@@ -324,7 +339,7 @@ async def test_dispatcher_runs_many_conversations_at_configured_parallelism():
             async def execute():
                 self.active += 1
                 self.peak = max(self.peak, self.active)
-                if self.active == 8:
+                if self.active == capacity:
                     self.capacity_reached.set()
                 try:
                     await self.release.wait()
@@ -335,23 +350,27 @@ async def test_dispatcher_runs_many_conversations_at_configured_parallelism():
             return asyncio.create_task(execute())
 
     agent = PeakAgent()
-    results = await asyncio.gather(
-        *(
-            dispatcher.submit(
-                cast('RecoveryAgentPort', agent),
-                cast('RunHandle | RunSnapshot', SimpleNamespace(run_id=f"parallel-run-{index}", run_revision=0)),
-                CONTEXT,
+    try:
+        results = await asyncio.gather(
+            *(
+                dispatcher.submit(
+                    cast('RecoveryAgentPort', agent),
+                    cast('RunHandle | RunSnapshot', SimpleNamespace(run_id=f"parallel-run-{index}", run_revision=0)),
+                    CONTEXT,
+                )
+                for index in range(101)
             )
-            for index in range(100)
         )
-    )
-    await asyncio.wait_for(agent.capacity_reached.wait(), timeout=1)
-    assert agent.peak == 8
-    agent.release.set()
-    snapshots = await asyncio.wait_for(asyncio.gather(*results), timeout=3)
-    assert len(snapshots) == 100
-    assert all(snapshot.state == RunState.COMPLETED for snapshot in snapshots)
-    await dispatcher.close()
+        await asyncio.wait_for(agent.capacity_reached.wait(), timeout=1)
+        assert agent.peak == capacity
+        agent.release.set()
+        snapshots = await asyncio.wait_for(asyncio.gather(*results), timeout=3)
+        assert len(snapshots) == 101
+        assert all(snapshot.state == RunState.COMPLETED for snapshot in snapshots)
+        if distributed_claims:
+            assert scheduler.peak_claims == 1
+    finally:
+        await dispatcher.close()
 
 
 @pytest.mark.asyncio

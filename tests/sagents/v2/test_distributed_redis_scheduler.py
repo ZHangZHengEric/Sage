@@ -59,6 +59,42 @@ async def claim(scheduler, worker="worker", *, duration=30, wait=0):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("free_capacity", [False, True])
+async def test_local_write_wakes_a_waiting_redis_claim(scheduler_pair, monkeypatch, free_capacity):
+    scheduler, _ = scheduler_pair(poll_seconds=60, max_concurrent_runs=1)
+    assert await scheduler.pending_count() == 0
+    target = work("target")
+    if free_capacity:
+        await scheduler.submit(work("busy"))
+        busy = await claim(scheduler)
+        assert busy is not None
+        await scheduler.submit(target)
+
+    idle_poll = asyncio.Event()
+    may_claim = scheduler._may_claim
+
+    async def observe_idle_poll():
+        result = await may_claim()
+        if not result:
+            idle_poll.set()
+        return result
+
+    monkeypatch.setattr(scheduler, "_may_claim", observe_idle_poll)
+    waiting = asyncio.create_task(claim(scheduler, "waiting", wait=60))
+    try:
+        await asyncio.wait_for(idle_poll.wait(), timeout=1)
+        if free_capacity:
+            await scheduler.release(busy, LeaseReleaseReason.COMPLETED)
+        else:
+            await scheduler.submit(target)
+        lease = await asyncio.wait_for(waiting, timeout=1)
+        assert lease is not None and lease.work == target
+    finally:
+        waiting.cancel()
+        await asyncio.gather(waiting, return_exceptions=True)
+
+
+@pytest.mark.asyncio
 async def test_submit_and_claim_are_shared_and_idempotent_between_instances(scheduler_pair):
     first, second = scheduler_pair()
     item = work("one")
@@ -70,6 +106,18 @@ async def test_submit_and_claim_are_shared_and_idempotent_between_instances(sche
     await second.assert_fence(lease)
     await second.release(lease, LeaseReleaseReason.COMPLETED)
     assert await claim(first) is None
+
+
+@pytest.mark.asyncio
+async def test_waiting_claim_polls_delayed_work_submitted_by_another_instance(scheduler_pair):
+    sender, receiver = scheduler_pair(poll_seconds=0.01)
+    target = work("delayed", available_at=utc_now() + timedelta(milliseconds=50))
+    await sender.submit(target)
+
+    lease = await claim(receiver, wait=1)
+
+    assert lease is not None and lease.work == target
+    assert lease.acquired_at >= target.available_at
 
 
 @pytest.mark.asyncio
