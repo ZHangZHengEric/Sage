@@ -144,7 +144,9 @@ def test_token_score_uses_input_and_output_total_and_keeps_subtotals_visible():
     assert scored.score_metrics['cached_input_tokens'] == 5 and scored.score_metrics['reasoning_tokens'] == 2
     assert scored.score_metrics['input_tokens'] == 20 and scored.score_metrics['output_tokens'] == 10
     assert scored.objective_score == pytest.approx(.72)
-    assert scored.grade == case.grade and scored.grade.passed
+    # The raw grade stays at 0.8 on the result and on the input case; only the objective moves.
+    assert scored.grade.score == pytest.approx(.8) and scored.grade.passed
+    assert case.grade.score == pytest.approx(.8) and case.objective_score is None
 
 
 def test_reported_zero_usage_differs_from_missing_usage():
