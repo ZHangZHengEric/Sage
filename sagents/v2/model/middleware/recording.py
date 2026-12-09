@@ -78,7 +78,7 @@ class RecordingModelProvider:
         self.provider = provider
         self._sink = sink
         self.performance = performance
-        self._timed_methods: dict[str, bool] = {}
+        self._diagnostic_timestamps: dict[str, tuple[bool, bool]] = {}
         self.session_id_resolver = session_id_resolver
         self.provider_metadata = dict(provider_metadata or {})
         self.trace_sink = trace_sink
@@ -120,16 +120,30 @@ class RecordingModelProvider:
 
     async def _diagnose(self, method: str, **kwargs: Any) -> None:
         try:
-            callback = getattr(self.sink, method)
+            sink = self.sink
+            callback = getattr(sink, method)
             if "observed_at" in kwargs and method != "record_model_first_token":
-                if method not in self._timed_methods:
+                legacy_token_callback = getattr(sink, "record_model_first_token", None)
+                if method not in self._diagnostic_timestamps:
                     parameters = signature(callback).parameters
-                    self._timed_methods[method] = "observed_at" in parameters or any(
+                    accepts_kwargs = any(
                         parameter.kind == Parameter.VAR_KEYWORD for parameter in parameters.values()
                     )
-                if not self._timed_methods[method]:
-                    # Existing SDK sinks may implement the original callback signature.
+                    self._diagnostic_timestamps[method] = (
+                        "observed_at" in parameters or accepts_kwargs,
+                        "first_token_at" in parameters or (accepts_kwargs and not callable(legacy_token_callback)),
+                    )
+                accepts_observed_at, accepts_first_token_at = self._diagnostic_timestamps[method]
+                if not accepts_observed_at:
                     kwargs.pop("observed_at")
+                if not accepts_first_token_at:
+                    first_token_at = kwargs.pop("first_token_at", None)
+                    if first_token_at is not None and callable(legacy_token_callback):
+                        # SDK sinks using the earlier callback still receive their timing.
+                        await self._diagnose(
+                            "record_model_first_token", session_id=kwargs["session_id"],
+                            request=kwargs["request"], observed_at=first_token_at,
+                        )
             await callback(**kwargs)
         except Exception:
             if self.logger is not None:
@@ -251,27 +265,20 @@ class RecordingModelProvider:
         finalized = False
         first_token_at = None
         first_text_at = None
-        first_output_persisted = False
+        first_output_traced = False
 
-        async def persist_first_output() -> None:
-            nonlocal first_output_persisted
-            if first_output_persisted:
+        def trace_first_output() -> None:
+            nonlocal first_output_traced
+            if first_output_traced:
                 return
             if first_token_at is not None:
-                if callable(getattr(self.sink, "record_model_first_token", None)):
-                    await self._diagnose(
-                        "record_model_first_token",
-                        session_id=session_id,
-                        request=request,
-                        observed_at=first_token_at,
-                    )
                 span.add_event("first_token", timestamp=first_token_at)
             if first_text_at is not None:
                 span.add_event("first_text", timestamp=first_text_at)
                 span.span.attributes["first_text_ms"] = elapsed_ms(
                     started_at, first_text_at
                 )
-            first_output_persisted = True
+            first_output_traced = True
 
         provider_stream = None
         capture = None
@@ -317,13 +324,14 @@ class RecordingModelProvider:
                 if completed:
                     with measure_framework_phase("model_observation_finalize"):
                         assert event.response is not None and observed_at is not None
-                        await persist_first_output()
+                        trace_first_output()
                         await self._diagnose(
                             "complete_model_request",
                             session_id=session_id,
                             request=request,
                             response=event.response,
                             observed_at=observed_at,
+                            first_token_at=first_token_at,
                         )
                         with measure_framework_phase("model_trace_completion_wall"):
                             _end_model_span(
@@ -356,13 +364,14 @@ class RecordingModelProvider:
                 raise
             observed_at = utc_now()
             await begin()
-            await persist_first_output()
+            trace_first_output()
             await self._diagnose(
                 "fail_model_request",
                 session_id=session_id,
                 request=request,
                 error=exc,
                 observed_at=observed_at,
+                first_token_at=first_token_at,
             )
             _end_model_span(span, started_at, first_token_at, finished=observed_at, error=exc)
             self._log(
@@ -397,13 +406,14 @@ class RecordingModelProvider:
                     observed_at = utc_now()
                     try:
                         await begin()
-                        await persist_first_output()
+                        trace_first_output()
                         await self._diagnose(
                             "fail_model_request",
                             session_id=session_id,
                             request=request,
                             error=closed,
                             observed_at=observed_at,
+                            first_token_at=first_token_at,
                         )
                         self._log(
                             "model.request.failed",

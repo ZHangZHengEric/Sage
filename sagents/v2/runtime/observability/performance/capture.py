@@ -8,7 +8,7 @@ import json
 import time
 from threading import RLock
 from sagents.v2.contracts.common import utc_now
-from ..contracts import LogRecord, TraceEvent, TraceExportSink, TraceSpan, TraceStatus
+from ..contracts import LogRecord, TraceExportSink, TraceSpan, TraceStatus
 from .aggregation import EVENTS, build_run, normalize_timing_rows, timestamp
 
 SPAN_NAME = "agent.run"
@@ -227,13 +227,8 @@ class PerformanceCapture:
             pending["finished_requested"] = True
             return
         self._performance.pop(key)
-        enriched, additions = self._build_performance_span(
-            pending, interrupted=incomplete
-        )
-        sink = pending["sink"]
-        for event in additions:
-            sink.add_event(enriched.span_id, event)
-        sink.export_span(enriched)
+        enriched = self._build_performance_span(pending, interrupted=incomplete)
+        pending["sink"].export_span(enriched)
 
     def _build_performance_span(self, pending, *, interrupted):
         """Project a finished timing buffer without changing capture state."""
@@ -305,21 +300,7 @@ class PerformanceCapture:
                     if summary.get(field) is not None
                 }
             )
-        additions = [
-            TraceEvent(
-                name="sage.performance." + r["kind"],
-                timestamp=datetime.fromtimestamp(r["at"], timezone.utc),
-                attributes={
-                    "kind": r["kind"],
-                    PAYLOAD: json.dumps(r["data"], default=str),
-                },
-            )
-            for r in rows
-        ]
-        enriched = span.model_copy(
-            update={"attributes": attrs, "events": [*span.events, *additions]}
-        )
-        return enriched, additions
+        return span.model_copy(update={"attributes": attrs})
 
     def begin_log(self, record: LogRecord) -> None:
         if (

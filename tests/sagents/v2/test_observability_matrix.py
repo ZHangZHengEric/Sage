@@ -193,6 +193,84 @@ async def test_recording_sink_keeps_requests_and_redacts_secrets(tmp_path):
     assert not (tmp_path / "diagnostics/journal.jsonl").exists()
 
 
+def test_combined_model_patch_preserves_earliest_token_and_first_terminal_status():
+    from sagents.v2.runtime.observability.evidence.capture import merge_model_patch
+
+    first = "2026-01-01T00:00:01+00:00"
+    later = "2026-01-01T00:00:02+00:00"
+    completed_at = "2026-01-01T00:00:03+00:00"
+    record = {"status": "started", "first_token_at": first}
+    completion = {"status": "completed", "completed_at": completed_at, "first_token_at": later}
+    assert merge_model_patch(record, completion)
+    assert record == {**completion, "first_token_at": first}
+    assert not merge_model_patch(record, {**completion, "status": "failed"})
+    assert record["status"] == "completed"
+    assert record["first_token_at"] == first
+
+    terminal_without_token = {"status": "failed", "completed_at": completed_at}
+    assert merge_model_patch(terminal_without_token, completion)
+    assert terminal_without_token == {
+        "status": "failed", "completed_at": completed_at, "first_token_at": later,
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("outcome", ["completed", "failed", "closed", "failed_before_token"])
+async def test_filesystem_model_timing_is_written_with_terminal_record(tmp_path, monkeypatch, outcome):
+    sink = FilesystemDiagnosticSink(tmp_path)
+    traces = _CapturingTraceSink()
+    writes = []
+    write_record = sink._write_record
+
+    def observe_write(path, record):
+        writes.append((record["status"], record.get("first_token_at")))
+        write_record(path, record)
+
+    monkeypatch.setattr(sink, "_write_record", observe_write)
+
+    class Model:
+        async def stream(self, request):
+            if outcome != "failed_before_token":
+                yield ModelStreamEvent(kind=ModelEventKind.TEXT_DELTA, delta="answer")
+            if outcome == "completed":
+                yield ModelStreamEvent(
+                    kind=ModelEventKind.COMPLETED, response=ModelResponse(response_id="resp", text="answer", finish_reason="stop"),
+                )
+            else:
+                raise TimeoutError("interrupted")
+
+    async def resolve_session(run_id):
+        return "session_1"
+
+    recording = RecordingModelProvider(
+        cast(ModelProvider, Model()), sink=sink, trace_sink=traces, session_id_resolver=resolve_session,
+    )
+    request = ModelRequest(request_id="req", run_id="run_1", model_binding="primary", messages=())
+    stream = recording.stream(request)
+    if outcome == "closed":
+        assert (await anext(stream)).delta == "answer"
+        await stream.aclose()
+    elif outcome == "completed":
+        assert [event.kind async for event in stream] == [ModelEventKind.TEXT_DELTA, ModelEventKind.COMPLETED]
+    else:
+        with pytest.raises(TimeoutError, match="interrupted"):
+            async for _ in stream:
+                pass
+
+    record = await sink.get_model_request(session_id="session_1", run_id="run_1", request_id="req")
+    status = "completed" if outcome == "completed" else "failed"
+    first_token_at = record.get("first_token_at")
+    assert writes == [("started", None), (status, first_token_at)]
+    assert [event.name for event in traces.ended[0].events] == (
+        ["first_token", "first_text"] if outcome != "failed_before_token" else []
+    )
+    if outcome == "failed_before_token":
+        assert first_token_at is None and "ttfb_ms" not in record
+    else:
+        assert record["started_at"] <= first_token_at <= record["completed_at"]
+        assert 0 <= record["ttfb_ms"] <= record["duration_ms"]
+
+
 @pytest.mark.asyncio
 async def test_request_filenames_sort_by_start_order_and_include_kind(tmp_path):
     sink = FilesystemDiagnosticSink(tmp_path / "diagnostics")

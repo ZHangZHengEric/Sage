@@ -497,6 +497,7 @@ def test_performance_events_collapse_to_one_linked_summary_per_execution():
     setattr(sink, 'trace_sink', trace)
     sink.bind_trace_sink(trace)
     parent = StructuredTracer(cast('TraceSink | None', trace), "test").start_span("agent.run", session_id="s", run_id="r")
+    parent.add_event("native.marker")
     capture_sample(sink)
     parent.end()
     summaries = [s for s in trace.spans if s.name == "agent.run"]
@@ -508,7 +509,8 @@ def test_performance_events_collapse_to_one_linked_summary_per_execution():
     assert summary.attributes["sage.performance.total_ms"] == 10000
     assert summary.attributes["sage.performance.first_text_ms"] == 4000
     assert summary.attributes["sage.performance.framework_ms"] == 4000
-    assert len(summary.events) == 8
+    assert [event.name for event in summary.events] == ["native.marker"]
+    assert len(json.loads(summary.attributes["sage.performance.data"])) == 8
     assert not sink._timings._performance
 
 

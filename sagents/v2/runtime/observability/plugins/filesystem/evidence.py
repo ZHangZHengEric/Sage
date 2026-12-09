@@ -107,6 +107,7 @@ class FilesystemDiagnosticSink:
         request: ModelRequest,
         response: ModelResponse,
         observed_at: datetime | None = None,
+        first_token_at: datetime | None = None,
     ) -> None:
         await asyncio.to_thread(
             self._finish_model_record,
@@ -116,22 +117,9 @@ class FilesystemDiagnosticSink:
             {
                 "response": self._redact(
                     response.model_dump(mode="json", exclude={"provider_metadata"})
-                )
+                ),
+                **({"first_token_at": first_token_at.isoformat()} if first_token_at is not None else {}),
             },
-            observed_at,
-        )
-
-    async def record_model_first_token(
-        self,
-        *,
-        session_id: str,
-        request: ModelRequest,
-        observed_at: datetime,
-    ) -> None:
-        await asyncio.to_thread(
-            self._record_model_first_token,
-            session_id,
-            request,
             observed_at,
         )
 
@@ -142,6 +130,7 @@ class FilesystemDiagnosticSink:
         request: ModelRequest,
         error: BaseException,
         observed_at: datetime | None = None,
+        first_token_at: datetime | None = None,
     ) -> None:
         error_record: dict[str, Any] = {
             "type": type(error).__name__,
@@ -166,7 +155,10 @@ class FilesystemDiagnosticSink:
             session_id,
             request,
             "failed",
-            {"error": error_record},
+            {
+                "error": error_record,
+                **({"first_token_at": first_token_at.isoformat()} if first_token_at is not None else {}),
+            },
             observed_at,
         )
 
@@ -241,25 +233,6 @@ class FilesystemDiagnosticSink:
                 record["duration_ms"] = duration_ms
             if ttfb_ms is not None:
                 record["ttfb_ms"] = ttfb_ms
-            self._write_record(path, record)
-
-    def _record_model_first_token(
-        self,
-        session_id: str,
-        request: ModelRequest,
-        observed_at: datetime,
-    ) -> None:
-        with self._write_lock:
-            self._migrate_flat_records(session_id)
-            path = self._find_model_record_path(
-                session_id, request.run_id, request.request_id
-            )
-            if path is None:
-                return
-            record = json.loads(path.read_text(encoding="utf-8"))
-            if record.get("first_token_at"):
-                return
-            record["first_token_at"] = observed_at.isoformat()
             self._write_record(path, record)
 
     def _list_model_requests_sync(

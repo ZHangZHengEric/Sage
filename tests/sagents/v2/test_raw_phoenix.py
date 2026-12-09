@@ -121,6 +121,7 @@ async def test_redacted_performance_summary_keeps_timing_json_beyond_content_lim
         capture_sample(diagnostics)
         spans = [span for span in exporter.get_finished_spans() if span.name == 'agent.run']
         assert len(spans) == 1
+        assert not any(event.name.startswith("sage.performance.") for event in spans[0].events)
         payload = ''.join(cast('Iterable[str]', cast('Mapping[str, str | bool | int | float | Sequence[str] | Sequence[bool] | Sequence[int] | Sequence[float]]', spans[0].attributes)['sage.performance.data']))
         assert len(payload) > 256
         rows = json.loads(payload)

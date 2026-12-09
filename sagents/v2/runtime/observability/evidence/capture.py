@@ -1,11 +1,34 @@
 """Shared bounded evidence payloads and capture callbacks."""
 
-from datetime import datetime
 import json
 
 from sagents.v2.contracts.common import utc_now
+from sagents.v2.runtime.observability.performance.aggregation import timestamp
 from .redaction import redact
 from .requests import model_request_payload
+
+
+def merge_model_patch(record, patch) -> bool:
+    """Preserve terminal status and the earliest timings across diagnostic patches."""
+    terminal = record.get("status") in {"completed", "failed"}
+    if "started_at" in patch:
+        previous, observed = timestamp(record.get("started_at")), timestamp(patch["started_at"])
+        if observed is None or (previous is not None and previous <= observed):
+            return False
+        if terminal:
+            patch = {key: value for key, value in patch.items() if key != "status"}
+    elif "completed_at" in patch and terminal:
+        # A combined patch can still supply first-token evidence missing from
+        # an earlier terminal record.
+        patch = {key: value for key, value in patch.items() if key == "first_token_at"}
+    if "first_token_at" in patch:
+        previous, observed = timestamp(record.get("first_token_at")), timestamp(patch["first_token_at"])
+        if observed is None or (previous is not None and previous <= observed):
+            patch = {key: value for key, value in patch.items() if key != "first_token_at"}
+    if not patch:
+        return False
+    record.update(patch)
+    return True
 
 
 class DiagnosticCapture:
@@ -61,25 +84,27 @@ class DiagnosticCapture:
             },
         )
 
-    async def complete_model_request(self, *, session_id, request, response, observed_at=None):
+    async def complete_model_request(self, *, session_id, request, response, observed_at=None, first_token_at=None):
         self._record_model_change(
             session_id,
             request,
             {
                 "status": "completed",
                 "completed_at": (observed_at or utc_now()).isoformat(),
+                **({"first_token_at": first_token_at.isoformat()} if first_token_at is not None else {}),
                 "response_format": "normalized",
                 "response": response.model_dump(mode="json"),
             },
         )
 
-    async def fail_model_request(self, *, session_id, request, error, observed_at=None):
+    async def fail_model_request(self, *, session_id, request, error, observed_at=None, first_token_at=None):
         self._record_model_change(
             session_id,
             request,
             {
                 "status": "failed",
                 "completed_at": (observed_at or utc_now()).isoformat(),
+                **({"first_token_at": first_token_at.isoformat()} if first_token_at is not None else {}),
                 "error": {
                     "type": type(error).__name__,
                     "message": str(error),
@@ -92,15 +117,6 @@ class DiagnosticCapture:
 
     async def record_model_stream(self, *, session_id, request, evidence):
         self._record_model_change(session_id, request, {"stream": evidence})
-
-    async def record_model_first_token(
-        self, *, session_id, request, observed_at: datetime
-    ):
-        self._record_model_change(
-            session_id,
-            request,
-            {"first_token_at": observed_at.isoformat()},
-        )
 
     def _record_model_change(self, session_id, request, change):
         self._enqueue(self._update, session_id, request, change)

@@ -18,9 +18,6 @@ class NoopDiagnosticSink:
     async def complete_model_request(self, **kwargs: Any) -> None:
         return None
 
-    async def record_model_first_token(self, **kwargs: Any) -> None:
-        return None
-
     async def fail_model_request(self, **kwargs: Any) -> None:
         return None
 

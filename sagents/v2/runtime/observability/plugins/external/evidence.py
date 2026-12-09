@@ -89,14 +89,13 @@ class ExternalEvidenceSink:
             turn_id=request.metadata.get("turn_id"),
         )
 
-    async def complete_model_request(self, *, session_id, request, observed_at=None, **kwargs):
-        self._model(session_id, request, completed_at=(observed_at or utc_now()).isoformat())
+    async def complete_model_request(self, *, session_id, request, observed_at=None, first_token_at=None, **kwargs):
+        timestamps = {"completed_at": (observed_at or utc_now()).isoformat()}
+        if first_token_at is not None:
+            timestamps["first_token_at"] = first_token_at.isoformat()
+        self._model(session_id, request, **timestamps)
 
-    async def fail_model_request(self, *, session_id, request, observed_at=None, **kwargs):
-        self._model(session_id, request, completed_at=(observed_at or utc_now()).isoformat())
-
-    async def record_model_first_token(self, *, session_id, request, observed_at):
-        self._model(session_id, request, first_token_at=observed_at.isoformat())
+    fail_model_request = complete_model_request
 
     async def close(self):
         self.closed = True

@@ -110,19 +110,17 @@ class DiagnosticSink(Protocol):
         request: ModelRequest,
         response: ModelResponse,
         observed_at: datetime | None = None,
+        first_token_at: datetime | None = None,
     ) -> None: ...
 
-    async def record_model_first_token(
+    async def fail_model_request(
         self,
         *,
         session_id: str,
         request: ModelRequest,
-        observed_at: datetime,
-    ) -> None: ...
-
-    async def fail_model_request(
-        self, *, session_id: str, request: ModelRequest, error: BaseException,
+        error: BaseException,
         observed_at: datetime | None = None,
+        first_token_at: datetime | None = None,
     ) -> None: ...
 
 

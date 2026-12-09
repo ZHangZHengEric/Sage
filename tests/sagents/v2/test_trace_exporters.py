@@ -404,8 +404,10 @@ async def test_execute_resume_and_cancel_have_distinct_traces_and_propagate_cont
         state = RunState.SUSPENDED if len(contexts) == 1 else RunState.CANCELLED
         return (await runtime.get_run(run_id)).model_copy(update={"state": state})
 
-    await getattr(loop, '_observe_run')(handle.run_id, CONTEXT, resumed=False, body=body)
-    await getattr(loop, '_observe_run')(handle.run_id, CONTEXT, resumed=True, body=body)
+    run = await runtime.get_run(handle.run_id)
+    command = await runtime.session_store.get_start_command(run.run_id)
+    await loop._observe_run(run, command, CONTEXT, resumed=False, body=body)
+    await loop._observe_run(run, command, CONTEXT, resumed=True, body=body)
     spans = exporter.get_finished_spans()
     assert len(spans) == 2
     assert spans[0].context.trace_id != spans[1].context.trace_id

@@ -20,7 +20,7 @@ from .orm import dropped, logs, models, expiry, events, timings, maintenance_loc
 from .evidence_storage import EvidenceReadBudget, EvidenceStorage
 from .retention import EvidenceInventory
 from .writer import ObservationWriter
-from sagents.v2.runtime.observability.evidence.capture import DiagnosticCapture
+from sagents.v2.runtime.observability.evidence.capture import DiagnosticCapture, merge_model_patch
 from sagents.v2.runtime.observability.evidence.raw import retained_size
 from sagents.v2.runtime.observability.evidence.tools import tool_evidence
 from sagents.v2.runtime.observability.performance.aggregation import timestamp
@@ -35,10 +35,6 @@ MODEL_KEY = ("session_id", "run_id", "request_id")
 
 def _model_scope(key):
     return dict(zip(MODEL_KEY, key))
-
-
-def _earlier(observed, existing):
-    return observed is not None and (existing is None or observed < existing)
 
 
 class DatabaseDiagnostics(DiagnosticCapture):
@@ -112,20 +108,8 @@ class DatabaseDiagnostics(DiagnosticCapture):
                 continue
             changed = False
             for patch in patches:
-                terminal = record.get("status") in {"completed", "failed"}
-                if "started_at" in patch:
-                    if not _earlier(timestamp(patch["started_at"]), timestamp(record.get("started_at"))):
-                        continue
-                    if terminal:
-                        patch = {field: value for field, value in patch.items() if field != "status"}
-                elif "completed_at" in patch and terminal:
-                    continue
-                elif "first_token_at" in patch and not _earlier(
-                    timestamp(patch["first_token_at"]), timestamp(record.get("first_token_at")),
-                ):
-                    continue
-                record.update(patch)
-                changed = True
+                if merge_model_patch(record, patch):
+                    changed = True
             if changed:
                 token = sha256(payload.encode()).hexdigest() if digest else payload
                 record.setdefault("capture_mode", "raw" if payload == "{}" else "legacy")
