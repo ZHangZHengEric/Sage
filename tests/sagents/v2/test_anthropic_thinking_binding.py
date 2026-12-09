@@ -494,7 +494,7 @@ async def test_agent_loop_binds_workspace_for_model_image_fallback(tmp_path, res
                 await runtime.session_store.get_start_command(run.run_id), run_id=run.run_id,
             ),
         )
-        suspended = await loop._suspend_at_safe_point(
+        suspended = await loop.commit_safe_point_suspension(
             await runtime.get_run(run.run_id), state, CONTEXT,
         )
         suspension = await runtime.session_store.get_suspension(suspended.suspension_id)

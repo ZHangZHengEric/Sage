@@ -11,10 +11,13 @@ from dataclasses import dataclass
 from sagents.v2.agent.checkpoint_history import CheckpointHistory
 from sagents.v2.agent.observed import observe_state_commit
 from sagents.v2.agent.state import AgentLoopCheckpointCodec, AgentLoopCheckpointState
-from sagents.v2.contracts.checkpoint import Checkpoint, Suspension
+from sagents.v2.contracts.checkpoint import Checkpoint, Suspension, SuspensionReason
 from sagents.v2.contracts.common import new_id
 from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
-from sagents.v2.contracts.events import CheckpointEventData, RuntimeEvent, SkillStateEventData, UsageEventData
+from sagents.v2.contracts.events import (
+    CheckpointEventData, RuntimeEvent, SkillStateEventData, StepEventData, UsageEventData,
+)
+from sagents.v2.contracts.interactions import InteractionRequest
 from sagents.v2.contracts.run_state import RunSnapshot, RunState
 from sagents.v2.model.contracts import ModelMessage
 from sagents.v2.runtime.framework_phases import measure_framework_phase
@@ -80,6 +83,18 @@ def digest_ledger(messages) -> str:
 
 
 @dataclass(frozen=True)
+class ContinuationCheckpoint:
+    """The recovery state successfully committed with an ordinary step completion."""
+
+    state: AgentLoopCheckpointState
+    checkpoint_id: str
+    digest: str
+
+    def digest_for(self, state: AgentLoopCheckpointState) -> str | None:
+        return self.digest if state.messages is self.state.messages else None
+
+
+@dataclass(frozen=True)
 class InterruptedRunLog:
     checkpoint: Checkpoint | None
     events: tuple[RuntimeEvent, ...]
@@ -102,6 +117,44 @@ class AgentRunPersistence:
 
     def release_run(self, run_id: str) -> None:
         self._skill_states.pop(run_id, None)
+
+    async def commit_continuation(self, run, state, context, step_id, drafts):
+        digest = digest_ledger(state.messages)
+        run = await self.commit_running(
+            run, context, (
+                *drafts,
+                EventDraft(
+                    type="step.completed", turn_id=state.turn_id, step_id=step_id,
+                    data=StepEventData(state="completed", attempt=state.step_number - 1),
+                ),
+            ), recovery_state=state, ledger_digest=digest,
+        )
+        assert run.checkpoint_id is not None
+        return run, ContinuationCheckpoint(state, run.checkpoint_id, digest)
+
+    async def commit_model_response(self, run, context, drafts, recovery_state):
+        with measure_framework_phase("model_response_checkpoint_wall"):
+            return await self.commit_running(run, context, drafts, recovery_state=recovery_state)
+
+    async def begin_model_step(
+        self, run, state, context, step_id, continuation: ContinuationCheckpoint | None,
+    ) -> RunSnapshot:
+        step_started = EventDraft(
+            type="step.started", turn_id=state.turn_id, step_id=step_id,
+            data=StepEventData(state="started", attempt=state.step_number),
+        )
+        digest = continuation.digest_for(state) if continuation is not None else None
+        return await self.commit_running(
+            run, context, (step_started,), recovery_state=state, ledger_digest=digest,
+        )
+
+    async def dispatch_model(self, run, state, context):
+        if state.model_recovery.pending_action is not None:
+            state = state.model_copy(update={"model_recovery": state.model_recovery.model_copy(
+                update={"dispatch_started": True},
+            )})
+            run = await self.commit_running(run, context, (), recovery_state=state)
+        return run, state
 
     async def commit_running(
         self, run, context, drafts, *, expected_states=None, recovery_state=None,
@@ -166,7 +219,26 @@ class AgentRunPersistence:
                 self._skill_states[run.run_id] = snapshot
             return committed
 
-    async def suspension_records(self, run, state, context, *, reason, interaction_id=None) -> tuple[Checkpoint, Suspension]:
+    async def suspend(
+        self, run, state, context, *, reason: SuspensionReason, key_prefix: str,
+        interaction: InteractionRequest | None = None, preceding_draft: EventDraft | None = None,
+    ) -> RunSnapshot:
+        interaction_id = interaction.interaction_id if interaction is not None else None
+        checkpoint, suspension = await self._suspension_records(
+            run, state, context, reason=reason, interaction_id=interaction_id,
+        )
+        if preceding_draft is not None:
+            run = await self.commit_running(run, context, (preceding_draft,))
+            session = await self.store.get_session(run.session_id)
+            checkpoint = checkpoint.model_copy(update={
+                "run_sequence": run.last_run_sequence, "session_revision": session.revision,
+            })
+        return await self.lifecycle.suspend(
+            run, checkpoint=checkpoint, suspension=suspension, interaction=interaction,
+            context=context, idempotency_key=f"{key_prefix}:{interaction_id or suspension.suspension_id}",
+        )
+
+    async def _suspension_records(self, run, state, context, *, reason, interaction_id=None) -> tuple[Checkpoint, Suspension]:
         """Build matching Checkpoint/Suspension records for one atomic commit."""
 
         if self.skill_loader is not None:
@@ -239,6 +311,7 @@ class AgentRunPersistence:
         run_id = run.run_id
         store = self.store
         read_indexed_events = getattr(store, "read_indexed_run_events", None)
+
         async def read_current_events(after=0):
             remaining = run.last_run_sequence - after
             if remaining <= 0:
@@ -359,4 +432,3 @@ class AgentRunPersistence:
         return state.model_copy(
             update={"messages": rebuilt_messages, "ledger_digest": rebuilt_digest}
         )
-

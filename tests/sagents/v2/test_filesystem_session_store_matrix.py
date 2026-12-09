@@ -1865,7 +1865,7 @@ async def test_filesystem_opt_in_manual_pause_eviction_reloads_and_resumes(tmp_p
                 await store.get_start_command(handle.run_id), run_id=handle.run_id,
             ),
         )
-        paused = await engine._suspend_at_safe_point(await store.get_run(handle.run_id), state, CONTEXT)
+        paused = await engine.commit_safe_point_suspension(await store.get_run(handle.run_id), state, CONTEXT)
         assert paused.suspension_id
         suspension = await store.get_suspension(paused.suspension_id)
         async with asyncio.timeout(2):

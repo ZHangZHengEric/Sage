@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from contextlib import nullcontext
 from contextvars import ContextVar
+from dataclasses import dataclass
 from functools import partial
 from typing import Any, cast
 from sagents.v2.contracts.common import utc_now
@@ -41,14 +42,20 @@ from sagents.v2.runtime.observability.traces import (
 )
 
 
-_active_observation: ContextVar[tuple[str, ObservedRunDriver] | None] = ContextVar(
+@dataclass(slots=True)
+class _ObservationScope:
+    run_id: str
+    driver: ObservedRunDriver | None
+
+
+_active_observation: ContextVar[_ObservationScope | None] = ContextVar(
     "agent_run_observation", default=None,
 )
 
 
 def current_agent_observation(run_id):
     active = _active_observation.get()
-    return active[1] if active is not None and active[0] == run_id else None
+    return active.driver if active is not None and active.run_id == run_id else None
 
 
 def observe_preparation(run_id, phase, message, *, aggregate_phase=None, **scope):
@@ -292,7 +299,8 @@ class ObservedRunDriver:
             self._observed_trace_sink is not None
             and getattr(self._observed_trace_sink, "content_mode", "redacted") != "metadata"
         )
-        observation_token = _active_observation.set((run_id, self))
+        observation = _ObservationScope(run_id, self)
+        observation_token = _active_observation.set(observation)
         try:
             with (
                 structured_log_context(**correlation, run_id=run.run_id, session_id=run.session_id),
@@ -322,6 +330,7 @@ class ObservedRunDriver:
                 )
             raise
         finally:
+            observation.driver = None
             _active_observation.reset(observation_token)
         if snapshot is None:
             handle.end(TraceStatus.UNSET, attributes={"outcome": "recovery_unavailable"})

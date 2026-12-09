@@ -27,11 +27,12 @@ from sagents.v2.runtime.execution.ownership import (
 )
 from sagents.v2.runtime.framework_phases import measure_framework_phase
 from sagents.v2.contracts.conversation import order_tool_context
-from sagents.v2.agent.observed import current_agent_observation, observe_preparation
+from sagents.v2.agent.observed import observe_preparation
+from sagents.v2.agent.tool_execution import capture_tool_execution
 from sagents.v2.runtime.framework_phases import measure_framework_phase
 from sagents.v2.agent.progress import inspection_progress, repeated_cycles, tool_cycle_fingerprint
 from sagents.v2.agent.persistence import (
-    AgentRunPersistence, LedgerDigest, active_ledger_digest, digest_ledger,
+    AgentRunPersistence, ContinuationCheckpoint, LedgerDigest, active_ledger_digest,
 )
 from sagents.v2.agent.state import AgentLoopCheckpointCodec, AgentLoopCheckpointState
 from sagents.v2.agent.stream_batcher import StreamEventBatcher
@@ -186,7 +187,7 @@ class _DriveIteration:
     empty_response_retries: int
     context_overflow_retries: int
     stop: bool = False
-    ledger_digest: str | None = None
+    continuation_checkpoint: ContinuationCheckpoint | None = None
 
 
 @dataclass
@@ -416,7 +417,7 @@ class AgentLoopEngine:
         try:
             run = await self._initialize_skills(run, command, context)
         except _SkillInitializationPaused:
-            return await self._suspend_at_safe_point(
+            return await self.commit_safe_point_suspension(
                 await self.runtime.get_run(run.run_id), state, context
             )
         except Exception as exc:
@@ -538,7 +539,7 @@ class AgentLoopEngine:
             data=StepEventData(state="failed", error=error),
         ),), expected_states={RunState.RUNNING, RunState.SUSPEND_REQUESTED})
         if current.state == RunState.SUSPEND_REQUESTED:
-            return await self._suspend_at_safe_point(current, state, context)
+            return await self.commit_safe_point_suspension(current, state, context)
         return await self._fail(current, state, step_id, error, context)
 
     async def _prepare_self_configuration(self, run_id, context) -> None:
@@ -1604,7 +1605,7 @@ class AgentLoopEngine:
         max_steps = command.config.max_steps or 24
         empty_response_retries = 0
         context_overflow_retries = 0
-        ledger_digest = None
+        continuation_checkpoint = None
         from sagents.v2.model.recovery_scope import recovery_scope
         from sagents.v2.runtime.artifact.workspace_images import bind_image_workspace
         scope = await self._create_recovery_scope(run, state, command, context)
@@ -1625,9 +1626,9 @@ class AgentLoopEngine:
                     state = state.model_copy(update={"model_recovery": state.model_recovery.model_copy(
                         update={"run_requests": max(scope.run_requests, state.model_recovery.run_requests)})})
                     iteration = await self._drive_step(run, state, context, command, max_steps,
-                        empty_response_retries, context_overflow_retries, ledger_digest)
+                        empty_response_retries, context_overflow_retries, continuation_checkpoint)
                     run, state = iteration.run, iteration.state
-                    ledger_digest = iteration.ledger_digest
+                    continuation_checkpoint = iteration.continuation_checkpoint
                     empty_response_retries = iteration.empty_response_retries
                     context_overflow_retries = iteration.context_overflow_retries
                     if iteration.stop:
@@ -1644,11 +1645,12 @@ class AgentLoopEngine:
     async def _drive_step(
         self, run: RunSnapshot, state: AgentLoopCheckpointState,
         context: RequestContext, command: StartRun, max_steps: int,
-        empty_response_retries: int, context_overflow_retries: int, ledger_digest: str | None,
+        empty_response_retries: int, context_overflow_retries: int,
+        continuation_checkpoint: ContinuationCheckpoint | None,
     ) -> _DriveIteration:
         from sagents.v2.runtime.execution.budgets import evaluate_run_budget
         if run.state == RunState.SUSPEND_REQUESTED:
-            return _DriveIteration(await self._suspend_at_safe_point(run, state, context), state, empty_response_retries, context_overflow_retries, stop=True)
+            return _DriveIteration(await self.commit_safe_point_suspension(run, state, context), state, empty_response_retries, context_overflow_retries, stop=True)
         budget = await evaluate_run_budget(
             self.runtime.session_store, run, self.clock(),
             usage_cache=self._budget_usage_cache, run_command=command,
@@ -1672,7 +1674,7 @@ class AgentLoopEngine:
                 return _DriveIteration(run, state, empty_response_retries, context_overflow_retries, stop=True)
             current = await self.runtime.get_run(run.run_id)
             if current.state == RunState.SUSPEND_REQUESTED:
-                return _DriveIteration(await self._suspend_at_safe_point(current, state, context), state, empty_response_retries, context_overflow_retries, stop=True)
+                return _DriveIteration(await self.commit_safe_point_suspension(current, state, context), state, empty_response_retries, context_overflow_retries, stop=True)
             if current.state in TERMINAL_RUN_STATES:
                 await self._release_run_resources(run.run_id)
                 return _DriveIteration(current, state, empty_response_retries, context_overflow_retries, stop=True)
@@ -1694,7 +1696,7 @@ class AgentLoopEngine:
         try:
             run = await self._initialize_skills(run, command, context)
         except _SkillInitializationPaused:
-            return _DriveIteration(await self._suspend_at_safe_point(await self.runtime.get_run(run.run_id), state, context), state, empty_response_retries, context_overflow_retries, stop=True)
+            return _DriveIteration(await self.commit_safe_point_suspension(await self.runtime.get_run(run.run_id), state, context), state, empty_response_retries, context_overflow_retries, stop=True)
         except Exception as exc:
             return _DriveIteration(await self._fail_skill_initialization(run, state, command, exc, context), state, empty_response_retries, context_overflow_retries, stop=True)
         if state.model_recovery.pending_action is not None and state.model_recovery.dispatch_started:
@@ -1722,7 +1724,7 @@ class AgentLoopEngine:
             )
         ordered_messages = order_tool_context(state.messages)
         if ordered_messages != state.messages:
-            ledger_digest = None
+
             state = state.model_copy(update={"messages": ordered_messages})
         # Phase 1: observe control-plane state only at a safe boundary. A
         # pause never snapshots the middle of arbitrary Python mutation.
@@ -1738,7 +1740,7 @@ class AgentLoopEngine:
             )
         current = claimed.run if claimed is not None else await self.runtime.get_run(run.run_id)
         if current.state == RunState.SUSPEND_REQUESTED:
-            return _DriveIteration(await self._suspend_at_safe_point(current, state, context), state, empty_response_retries, context_overflow_retries, stop=True)
+            return _DriveIteration(await self.commit_safe_point_suspension(current, state, context), state, empty_response_retries, context_overflow_retries, stop=True)
         if current.state in TERMINAL_RUN_STATES:
             await self._release_run_resources(run.run_id)
             return _DriveIteration(current, state, empty_response_retries, context_overflow_retries, stop=True)
@@ -1764,7 +1766,7 @@ class AgentLoopEngine:
                 # order. It is not an Interaction reply and does not resume a
                 # suspended Run by itself.
                 run = claimed.run
-                ledger_digest = None
+
                 steering_messages = tuple(
                     ModelMessage(
                         role=item.role,
@@ -1783,21 +1785,8 @@ class AgentLoopEngine:
                     update={"messages": (*state.messages, *steering_messages)}
                 )
             step_id = new_id("step")
-            run = await self.persistence.commit_running(
-                run,
-                context,
-                (
-                    EventDraft(
-                        type="step.started",
-                        turn_id=state.turn_id,
-                        step_id=step_id,
-                        data=StepEventData(
-                            state="started", attempt=state.step_number
-                        ),
-                    ),
-                ),
-                recovery_state=state,
-                ledger_digest=ledger_digest,
+            run = await self.persistence.begin_model_step(
+                run, state, context, step_id, continuation_checkpoint,
             )
             # Phase 2: ContextAssembler creates the provider-facing projection.
             # The raw ledger and canonical RuntimeEvents are left unchanged.
@@ -1862,9 +1851,7 @@ class AgentLoopEngine:
                     if request_size >= state.rejected_input_characters:
                         raise SageV2Error(RuntimeErrorInfo(code="model.context_irreducible",
                             category=ErrorCategory.VALIDATION, message="Context recovery did not reduce the rejected input."))
-                if state.model_recovery.pending_action is not None:
-                    state = state.model_copy(update={"model_recovery": state.model_recovery.model_copy(update={"dispatch_started": True})})
-                    run = await self.persistence.commit_running(run, context, (), recovery_state=state)
+                run, state = await self.persistence.dispatch_model(run, state, context)
                 run, response, partial_suspension = await self._stream_model(
                     run, request, context, state, step_id
                 )
@@ -1873,7 +1860,7 @@ class AgentLoopEngine:
                 # Items before raising; use its latest durable revision.
                 run = await self.runtime.get_run(run.run_id)
                 if run.state == RunState.SUSPEND_REQUESTED:
-                    return _DriveIteration(await self._suspend_at_safe_point(run, state.model_copy(update={'retry_model_step': True}), context), state, empty_response_retries, context_overflow_retries, stop=True)
+                    return _DriveIteration(await self.commit_safe_point_suspension(run, state.model_copy(update={'retry_model_step': True}), context), state, empty_response_retries, context_overflow_retries, stop=True)
                 if run.state in TERMINAL_RUN_STATES:
                     return _DriveIteration(run, state, empty_response_retries, context_overflow_retries, stop=True)
                 if request_size is None:
@@ -2134,7 +2121,7 @@ class AgentLoopEngine:
                         "messages": (*state.messages, *followups),
                     }
                 )
-                return _DriveIteration(await self._suspend_at_safe_point(run, state, context), state, empty_response_retries, context_overflow_retries, stop=True)
+                return _DriveIteration(await self.commit_safe_point_suspension(run, state, context), state, empty_response_retries, context_overflow_retries, stop=True)
             if approval_calls:
                 tool_call, policy = approval_calls[0]
                 run, followups = await self._persist_followup_user_messages(
@@ -2474,30 +2461,12 @@ class AgentLoopEngine:
                 "pending_continuation_reason": continuation_reason,
             }
         )
-        # The next step can reuse this digest if ordering and steering leave
-        # the ledger intact. Only the digest crosses the iteration boundary.
-        next_ledger_digest = digest_ledger(state.messages)
-        run = await self.persistence.commit_running(
-            run,
-            context,
-            (
-                *decision_drafts,
-                *continuation_drafts,
-                EventDraft(
-                    type="step.completed",
-                    turn_id=state.turn_id,
-                    step_id=step_id,
-                    data=StepEventData(
-                        state="completed", attempt=state.step_number - 1
-                    ),
-                ),
-            ),
-            recovery_state=state,
-            ledger_digest=next_ledger_digest,
+        run, checkpoint = await self.persistence.commit_continuation(
+            run, state, context, step_id, (*decision_drafts, *continuation_drafts),
         )
         return _DriveIteration(
             run, state, empty_response_retries, context_overflow_retries,
-            ledger_digest=next_ledger_digest,
+            continuation_checkpoint=checkpoint,
         )
 
     def _state_after_model_response(
@@ -2924,7 +2893,7 @@ class AgentLoopEngine:
                             tuple(drafts),
                             expected_states={RunState.SUSPEND_REQUESTED},
                         )
-                    suspended = await self._suspend_at_safe_point(
+                    suspended = await self.commit_safe_point_suspension(
                         current,
                         state.model_copy(update={"retry_model_step": True}),
                         context,
@@ -3178,14 +3147,13 @@ class AgentLoopEngine:
                 data=UsageEventData(usage=response.usage),
             )
         )
-        with measure_framework_phase("model_response_checkpoint_wall"):
-            recovery_state = self._state_after_model_response(
-                state, response, step_id, self._system_requirements(request.messages),
-                tuple(tool.name for tool in request.tools),
-            )
-            run = await self.persistence.commit_running(
-                run, context, tuple(drafts), recovery_state=recovery_state
-            )
+        recovery_state = self._state_after_model_response(
+            state, response, step_id, self._system_requirements(request.messages),
+            tuple(tool.name for tool in request.tools),
+        )
+        run = await self.persistence.commit_model_response(
+            run, context, tuple(drafts), recovery_state
+        )
         reads = _ACTIVE_DRIVE_READS.get()
         if (
             self._builtin_step_request_builder
@@ -3584,8 +3552,8 @@ class AgentLoopEngine:
             )
 
         async def execute(call):
-            _, result = await self._capture_tool_execution(
-                run, call, context, turn_id, step_id, state=state,
+            _, result = await capture_tool_execution(
+                self._execute_tool_with_control, run, call, context, turn_id, step_id, state=state,
                 definition=definitions[call.tool_call_id],
             )
             return call, result
@@ -3817,79 +3785,6 @@ class AgentLoopEngine:
             step_id,
         )
 
-    async def _capture_tool_execution(
-        self, run, call, context, turn_id, step_id=None, state=None, *,
-        definition: ToolDefinition,
-    ) -> tuple[RunSnapshot, ToolExecutionResult | None]:
-        observer = current_agent_observation(run.run_id)
-        if observer is None:
-            return await self._execute_tool_and_capture_result(
-                run, call, context, turn_id, step_id, state, definition=definition,
-            )
-        return await observer._observe_tool_call(
-            run, call, context, turn_id, step_id, state,
-            body=partial(self._execute_tool_and_capture_result, definition=definition),
-        )
-
-    async def _execute_tool_and_capture_result(
-        self, run, call, context, turn_id, step_id=None, state=None, *,
-        definition: ToolDefinition,
-    ) -> tuple[RunSnapshot, ToolExecutionResult | None]:
-        observer = current_agent_observation(run.run_id)
-        try:
-            run, result = await self._execute_tool_with_control(
-                run, call, context, definition=definition, state=state
-            )
-            if result is None and run.state in TERMINAL_RUN_STATES:
-                # A confirmed cancellation owns the terminal state.
-                return run, None
-            if (
-                not isinstance(result, ToolExecutionResult)
-                or result.tool_call_id != call.tool_call_id
-                or result.operation_id != call.operation_id
-            ):
-                raise SageV2Error(
-                    RuntimeErrorInfo(
-                        code="tool.invalid_result",
-                        category=ErrorCategory.PROVIDER_PERMANENT,
-                        message="The tool returned no valid result for the dispatched operation. Inspect its status or outputs before considering another execution.",
-                        safe_to_resume=True,
-                    )
-                )
-        except asyncio.CancelledError:
-            # The durable started barrier is sufficient for crash recovery.
-            # The batch owner drains every sibling before releasing resources.
-            raise
-        except SageV2Error as exc:
-            if observer is not None:
-                observer._log_tool_exception(exc, run, call, turn_id, step_id)
-            localized = localize_error(exc.info, context.language)
-            result = ToolExecutionResult(
-                tool_call_id=call.tool_call_id,
-                operation_id=call.operation_id,
-                content=(TextBlock(text=error_diagnostic_message(localized)),),
-                error=localized,
-            )
-        except Exception as exc:
-            if observer is not None:
-                observer._log_tool_exception(exc, run, call, turn_id, step_id)
-            localized = localize_error(
-                RuntimeErrorInfo(
-                    code="tool.provider_error",
-                    category=ErrorCategory.PROVIDER_PERMANENT,
-                    message=exception_diagnostic_message(exc),
-                    safe_to_resume=True,
-                ),
-                context.language,
-            )
-            result = ToolExecutionResult(
-                tool_call_id=call.tool_call_id,
-                operation_id=call.operation_id,
-                content=(TextBlock(text=error_diagnostic_message(localized)),),
-                error=localized,
-            )
-        return run, result
-
     async def dispatch_tool_call(
         self, run, call, context, turn_id, step_id=None, state=None, *,
         definition: ToolDefinition | None = None,
@@ -3962,8 +3857,8 @@ class AgentLoopEngine:
                     run, call, context, turn_id, step_id, authorization_drafts=authorization_drafts,
                 )
             try:
-                run, result = await self._capture_tool_execution(
-                    run, call, context, turn_id, step_id, state=state,
+                run, result = await capture_tool_execution(
+                    self._execute_tool_with_control, run, call, context, turn_id, step_id, state=state,
                     definition=definition,
                 )
             except asyncio.CancelledError:
@@ -4077,7 +3972,7 @@ class AgentLoopEngine:
                     ),
                 }
             )
-            return await self._suspend_at_safe_point(run, paused_state, context), None
+            return await self.commit_safe_point_suspension(run, paused_state, context), None
         run, result = await self._commit_tool_result(
             run, call, result, context, turn_id, step_id=step_id
         )
@@ -4264,13 +4159,6 @@ class AgentLoopEngine:
         raw = pending.get("interaction") if isinstance(pending, dict) else None
         child = InteractionRequest.model_validate(raw)
         interaction_id = new_id("interaction")
-        checkpoint, suspension = await self.persistence.suspension_records(
-            run,
-            state,
-            context,
-            reason=SuspensionReason.INPUT_REQUIRED,
-            interaction_id=interaction_id,
-        )
         interaction = InteractionRequest(
             interaction_id=interaction_id,
             run_id=run.run_id,
@@ -4289,14 +4177,9 @@ class AgentLoopEngine:
             },
             requested_at=self.clock(),
         )
-        return await self.runtime.commit_suspension(
-            run_id=run.run_id,
-            expected_revision=run.revision,
-            checkpoint=checkpoint,
-            suspension=suspension,
-            interaction=interaction,
-            context=context,
-            idempotency_key=f"delegation-suspend:{interaction_id}",
+        return await self.persistence.suspend(
+            run, state, context,
+            reason=SuspensionReason.INPUT_REQUIRED, interaction=interaction, key_prefix="delegation-suspend",
         )
 
     async def _record_tool_unknown(self, run, call, error, context, turn_id, step_id) -> RunSnapshot:
@@ -4870,13 +4753,6 @@ class AgentLoopEngine:
                 "pending_tool_error": error.model_dump(mode="json"),
             }
         )
-        checkpoint, suspension = await self.persistence.suspension_records(
-            run,
-            pending_state,
-            context,
-            reason=SuspensionReason.POLICY_HOLD,
-            interaction_id=interaction_id,
-        )
         decisions = ["confirm_succeeded", "mark_failed", "cancel"]
         if can_reconcile:
             decisions.insert(0, "reconcile")
@@ -4910,27 +4786,15 @@ class AgentLoopEngine:
             },
             requested_at=self.clock(),
         )
-        return await self.runtime.commit_suspension(
-            run_id=run.run_id,
-            expected_revision=run.revision,
-            checkpoint=checkpoint,
-            suspension=suspension,
-            interaction=interaction,
-            context=context,
-            idempotency_key=f"uncertain-tool-suspend:{interaction_id}",
+        return await self.persistence.suspend(
+            run, pending_state, context,
+            reason=SuspensionReason.POLICY_HOLD, interaction=interaction, key_prefix="uncertain-tool-suspend",
         )
 
     async def _suspend_for_tool_approval(self, run, state, policy, context, step_id) -> RunSnapshot:
         """Checkpoint before dispatch so approval cannot race the side effect."""
 
         interaction_id = new_id("interaction")
-        checkpoint, suspension = await self.persistence.suspension_records(
-            run,
-            state,
-            context,
-            reason=SuspensionReason.APPROVAL_REQUIRED,
-            interaction_id=interaction_id,
-        )
         payload = dict(policy.interaction_payload)
         diagnostic_risk = payload.get("risk_reason")
         if payload.get("risk_category") == "plan_approval":
@@ -4959,39 +4823,22 @@ class AgentLoopEngine:
             payload=payload,
             requested_at=self.clock(),
         )
-        run = await self.persistence.commit_running(
-            run,
-            context,
-            (
-                EventDraft(
-                    type="tool.call.awaiting_approval",
-                    turn_id=state.turn_id,
-                    step_id=step_id,
-                    data=ToolEventData(
-                        tool_call_id=state.pending_tool_call.tool_call_id,
-                        tool_name=state.pending_tool_call.tool_name,
-                        state="awaiting_approval",
-                        operation_id=state.pending_tool_call.operation_id,
-                        idempotency_key=state.pending_tool_call.idempotency_key,
-                    ),
-                ),
+        awaiting_approval = EventDraft(
+            type="tool.call.awaiting_approval",
+            turn_id=state.turn_id,
+            step_id=step_id,
+            data=ToolEventData(
+                tool_call_id=state.pending_tool_call.tool_call_id,
+                tool_name=state.pending_tool_call.tool_name,
+                state="awaiting_approval",
+                operation_id=state.pending_tool_call.operation_id,
+                idempotency_key=state.pending_tool_call.idempotency_key,
             ),
         )
-        return await self.runtime.commit_suspension(
-            run_id=run.run_id,
-            expected_revision=run.revision,
-            checkpoint=checkpoint.model_copy(
-                update={
-                    "run_sequence": run.last_run_sequence,
-                    "session_revision": (
-                        await self.runtime.session_store.get_session(run.session_id)
-                    ).revision,
-                }
-            ),
-            suspension=suspension,
-            interaction=interaction,
-            context=context,
-            idempotency_key=f"approval-suspend:{interaction_id}",
+        return await self.persistence.suspend(
+            run, state, context,
+            reason=SuspensionReason.APPROVAL_REQUIRED, interaction=interaction, key_prefix="approval-suspend",
+            preceding_draft=awaiting_approval,
         )
 
     async def _suspend_for_continuation_interaction(
@@ -5007,13 +4854,6 @@ class AgentLoopEngine:
             if preserve_budget
             else state.step_number + 1
         )
-        checkpoint, suspension = await self.persistence.suspension_records(
-            run,
-            state.model_copy(update={"step_number": next_step}),
-            context,
-            reason=SuspensionReason.INPUT_REQUIRED,
-            interaction_id=interaction_id,
-        )
         draft = decision.interaction
         assert draft is not None
         interaction = InteractionRequest(
@@ -5027,32 +4867,16 @@ class AgentLoopEngine:
             payload=draft.payload,
             requested_at=self.clock(),
         )
-        return await self.runtime.commit_suspension(
-            run_id=run.run_id,
-            expected_revision=run.revision,
-            checkpoint=checkpoint,
-            suspension=suspension,
-            interaction=interaction,
-            context=context,
-            idempotency_key=f"continuation-suspend:{interaction_id}",
+        return await self.persistence.suspend(
+            run, state.model_copy(update={"step_number": next_step}), context,
+            reason=SuspensionReason.INPUT_REQUIRED, interaction=interaction, key_prefix="continuation-suspend",
         )
-
-    async def _suspend_at_safe_point(self, run, state, context) -> RunSnapshot:
-        return await self.commit_safe_point_suspension(run, state, context)
 
     async def commit_safe_point_suspension(self, run, state, context) -> RunSnapshot:
-        """Commit a manual-pause checkpoint between externally visible actions."""
+        """Suspend between externally visible actions."""
 
-        checkpoint, suspension = await self.persistence.suspension_records(
-            run, state, context, reason=SuspensionReason.MANUAL_PAUSE
-        )
-        return await self.runtime.commit_suspension(
-            run_id=run.run_id,
-            expected_revision=run.revision,
-            checkpoint=checkpoint,
-            suspension=suspension,
-            context=context,
-            idempotency_key=f"manual-suspend:{suspension.suspension_id}",
+        return await self.persistence.suspend(
+            run, state, context, reason=SuspensionReason.MANUAL_PAUSE, key_prefix="manual-suspend",
         )
 
     @staticmethod
@@ -5240,7 +5064,7 @@ class AgentLoopEngine:
             await self._release_run_resources(run.run_id)
             return current
         if current.state == RunState.SUSPEND_REQUESTED and error.category == ErrorCategory.CANCELLED:
-            return await self._suspend_at_safe_point(current, state.model_copy(update={
+            return await self.commit_safe_point_suspension(current, state.model_copy(update={
                 "retry_model_step": state.pending_response_step_id is None}), context)
         # Retryability describes execution safety, not a reason to lock the
         # conversation behind a pending interaction. Explicit approvals, manual

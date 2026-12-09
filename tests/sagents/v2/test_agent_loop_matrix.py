@@ -2619,7 +2619,7 @@ async def test_manual_pause_at_safe_point_can_resume_same_run():
             run_id=handle.run_id,
         ),
     )
-    suspended = await loop._suspend_at_safe_point(
+    suspended = await loop.commit_safe_point_suspension(
         await runtime.get_run(handle.run_id), state, CONTEXT
     )
     suspension = await runtime.session_store.get_suspension(cast(str, suspended.suspension_id))
@@ -2750,7 +2750,7 @@ async def test_resume_rejects_checkpoint_ledger_digest_that_disagrees_with_event
             command, run_id=handle.run_id
         ),
     )
-    suspended = await loop._suspend_at_safe_point(
+    suspended = await loop.commit_safe_point_suspension(
         await runtime.get_run(handle.run_id), state, CONTEXT
     )
     suspension = await runtime.session_store.get_suspension(cast(str, suspended.suspension_id))
