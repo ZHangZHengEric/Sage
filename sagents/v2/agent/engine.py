@@ -32,7 +32,7 @@ from sagents.v2.agent.tool_execution import capture_tool_execution
 from sagents.v2.runtime.framework_phases import measure_framework_phase
 from sagents.v2.agent.progress import inspection_progress, repeated_cycles, tool_cycle_fingerprint
 from sagents.v2.agent.persistence import (
-    AgentRunPersistence, ContinuationCheckpoint, LedgerDigest, active_ledger_digest,
+    AgentRunPersistence, LedgerDigest, StepCheckpoint, active_ledger_digest,
 )
 from sagents.v2.agent.state import AgentLoopCheckpointCodec, AgentLoopCheckpointState
 from sagents.v2.agent.stream_batcher import StreamEventBatcher
@@ -187,7 +187,7 @@ class _DriveIteration:
     empty_response_retries: int
     context_overflow_retries: int
     stop: bool = False
-    continuation_checkpoint: ContinuationCheckpoint | None = None
+    step_checkpoint: StepCheckpoint | None = None
 
 
 @dataclass
@@ -389,6 +389,9 @@ class AgentLoopEngine:
         command = with_session_context(command, run.session_id)
         context = self._context_for_command(context, command)
         await self._prepare_self_configuration(run_id, context)
+        configuration_revision = (
+            self.self_configuration.revision if self.self_configuration is not None else None
+        )
         await self.persistence.restore_skill_state(run_id)
         turn_id = new_id("turn")
         messages = await self.context_assembler.initial_ledger(
@@ -401,9 +404,11 @@ class AgentLoopEngine:
             messages=messages,
             storage_history_base=get_storage_base(run_id) if callable(get_storage_base) else None,
             pending_flow_boundary=command.config.flow_boundary,
+            self_configuration_revision=configuration_revision,
         )
-        run = await self.persistence.commit_running(
+        run, turn_checkpoint = await self.persistence.commit_step_checkpoint(
             run,
+            state,
             context,
             (
                 EventDraft(
@@ -412,7 +417,6 @@ class AgentLoopEngine:
                     data=TurnEventData(state="started"),
                 ),
             ),
-            recovery_state=state,
         )
         try:
             run = await self._initialize_skills(run, command, context)
@@ -472,7 +476,7 @@ class AgentLoopEngine:
                         run, state, new_id("step_preparation"), error, context
                     )
                 raise
-            return await self._drive(run, state, context)
+            return await self._drive(run, state, context, step_checkpoint=turn_checkpoint)
 
     async def _initialize_skills(self, run, command, context) -> RunSnapshot:
         with observe_preparation(run.run_id, "skill_preloads", "技能预加载结束", session_id=run.session_id) if self.preload_skills else nullcontext():
@@ -1587,6 +1591,7 @@ class AgentLoopEngine:
         *,
         ledger_hasher: LedgerDigest | None = None,
         start_command: StartRun | None = None,
+        step_checkpoint: StepCheckpoint | None = None,
     ) -> RunSnapshot:
         """Run Steps until completion, failure, or a durable suspension.
 
@@ -1605,7 +1610,6 @@ class AgentLoopEngine:
         max_steps = command.config.max_steps or 24
         empty_response_retries = 0
         context_overflow_retries = 0
-        continuation_checkpoint = None
         from sagents.v2.model.recovery_scope import recovery_scope
         from sagents.v2.runtime.artifact.workspace_images import bind_image_workspace
         scope = await self._create_recovery_scope(run, state, command, context)
@@ -1626,9 +1630,9 @@ class AgentLoopEngine:
                     state = state.model_copy(update={"model_recovery": state.model_recovery.model_copy(
                         update={"run_requests": max(scope.run_requests, state.model_recovery.run_requests)})})
                     iteration = await self._drive_step(run, state, context, command, max_steps,
-                        empty_response_retries, context_overflow_retries, continuation_checkpoint)
+                        empty_response_retries, context_overflow_retries, step_checkpoint)
                     run, state = iteration.run, iteration.state
-                    continuation_checkpoint = iteration.continuation_checkpoint
+                    step_checkpoint = iteration.step_checkpoint
                     empty_response_retries = iteration.empty_response_retries
                     context_overflow_retries = iteration.context_overflow_retries
                     if iteration.stop:
@@ -1646,7 +1650,7 @@ class AgentLoopEngine:
         self, run: RunSnapshot, state: AgentLoopCheckpointState,
         context: RequestContext, command: StartRun, max_steps: int,
         empty_response_retries: int, context_overflow_retries: int,
-        continuation_checkpoint: ContinuationCheckpoint | None,
+        step_checkpoint: StepCheckpoint | None,
     ) -> _DriveIteration:
         from sagents.v2.runtime.execution.budgets import evaluate_run_budget
         if run.state == RunState.SUSPEND_REQUESTED:
@@ -1786,7 +1790,7 @@ class AgentLoopEngine:
                 )
             step_id = new_id("step")
             run = await self.persistence.begin_model_step(
-                run, state, context, step_id, continuation_checkpoint,
+                run, state, context, step_id, step_checkpoint,
             )
             # Phase 2: ContextAssembler creates the provider-facing projection.
             # The raw ledger and canonical RuntimeEvents are left unchanged.
@@ -2349,7 +2353,11 @@ class AgentLoopEngine:
                         }
                     )
         decision_drafts = self._continuation_drafts(decision, state.turn_id, step_id)
-        if decision.action != ContinuationAction.CONTINUE_STEP:
+        completing = decision.action in {
+            ContinuationAction.COMPLETE_RUN, ContinuationAction.COMPLETE_TURN, ContinuationAction.HANDOFF,
+        }
+        commit_decision_with_completion = completing and command.background_of_run_id is None
+        if decision.action != ContinuationAction.CONTINUE_STEP and not commit_decision_with_completion:
             run = await self.persistence.commit_running(run, context, decision_drafts)
         state = state.model_copy(
             update={
@@ -2361,9 +2369,12 @@ class AgentLoopEngine:
         )
         if decision.reason_code in {"flow.node_complete", "flow.node_continue"}:
             state = state.model_copy(update={"pending_flow_boundary": None})
-        if decision.action in {ContinuationAction.COMPLETE_RUN, ContinuationAction.COMPLETE_TURN, ContinuationAction.HANDOFF}:
+        if completing:
             try:
-                completed = await self._complete(run, state, step_id, context)
+                completed = await self._complete(
+                    run, state, step_id, context,
+                    decision_drafts=decision_drafts if commit_decision_with_completion else (),
+                )
             except SageV2Error as exc:
                 if exc.info.code != "background.instructions_pending":
                     raise
@@ -2466,7 +2477,7 @@ class AgentLoopEngine:
         )
         return _DriveIteration(
             run, state, empty_response_retries, context_overflow_retries,
-            continuation_checkpoint=checkpoint,
+            step_checkpoint=checkpoint,
         )
 
     def _state_after_model_response(
@@ -5026,12 +5037,13 @@ class AgentLoopEngine:
         )
         return result.run
 
-    async def _complete(self, run, state, step_id, context) -> RunSnapshot:
+    async def _complete(self, run, state, step_id, context, *, decision_drafts=()) -> RunSnapshot:
         completed = await self.persistence.lifecycle.commit(
             run,
             new_state=RunState.COMPLETED,
             expected_states={RunState.RUNNING},
             drafts=(
+                *decision_drafts,
                 EventDraft(
                     type="step.completed",
                     turn_id=state.turn_id,

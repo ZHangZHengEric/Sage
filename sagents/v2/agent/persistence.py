@@ -83,12 +83,13 @@ def digest_ledger(messages) -> str:
 
 
 @dataclass(frozen=True)
-class ContinuationCheckpoint:
-    """The recovery state successfully committed with an ordinary step completion."""
+class StepCheckpoint:
+    """Durable recovery state available to the next model step."""
 
     state: AgentLoopCheckpointState
     checkpoint_id: str
     digest: str
+    skill_state: dict | None
 
     def digest_for(self, state: AgentLoopCheckpointState) -> str | None:
         return self.digest if state.messages is self.state.messages else None
@@ -118,34 +119,40 @@ class AgentRunPersistence:
     def release_run(self, run_id: str) -> None:
         self._skill_states.pop(run_id, None)
 
-    async def commit_continuation(self, run, state, context, step_id, drafts):
+    async def commit_step_checkpoint(self, run, state, context, drafts):
         digest = digest_ledger(state.messages)
         run = await self.commit_running(
-            run, context, (
+            run, context, drafts, recovery_state=state, ledger_digest=digest,
+        )
+        assert run.checkpoint_id is not None
+        return run, StepCheckpoint(state, run.checkpoint_id, digest, self._skill_states.get(run.run_id))
+
+    async def commit_continuation(self, run, state, context, step_id, drafts):
+        return await self.commit_step_checkpoint(
+            run, state, context, (
                 *drafts,
                 EventDraft(
                     type="step.completed", turn_id=state.turn_id, step_id=step_id,
                     data=StepEventData(state="completed", attempt=state.step_number - 1),
                 ),
-            ), recovery_state=state, ledger_digest=digest,
+            ),
         )
-        assert run.checkpoint_id is not None
-        return run, ContinuationCheckpoint(state, run.checkpoint_id, digest)
 
     async def commit_model_response(self, run, context, drafts, recovery_state):
         with measure_framework_phase("model_response_checkpoint_wall"):
             return await self.commit_running(run, context, drafts, recovery_state=recovery_state)
 
     async def begin_model_step(
-        self, run, state, context, step_id, continuation: ContinuationCheckpoint | None,
+        self, run, state, context, step_id, previous: StepCheckpoint | None,
     ) -> RunSnapshot:
         step_started = EventDraft(
             type="step.started", turn_id=state.turn_id, step_id=step_id,
             data=StepEventData(state="started", attempt=state.step_number),
         )
-        digest = continuation.digest_for(state) if continuation is not None else None
         return await self.commit_running(
-            run, context, (step_started,), recovery_state=state, ledger_digest=digest,
+            run, context, (step_started,), recovery_state=state,
+            ledger_digest=previous.digest_for(state) if previous is not None else None,
+            previous_checkpoint=previous,
         )
 
     async def dispatch_model(self, run, state, context):
@@ -158,7 +165,7 @@ class AgentRunPersistence:
 
     async def commit_running(
         self, run, context, drafts, *, expected_states=None, recovery_state=None,
-        ledger_digest: str | None = None,
+        ledger_digest: str | None = None, previous_checkpoint: StepCheckpoint | None = None,
     ) -> RunSnapshot:
         with observe_state_commit(run, drafts):
             snapshot = None
@@ -172,7 +179,13 @@ class AgentRunPersistence:
                         ),
                     )
             checkpoint = None
-            if recovery_state is not None:
+            reuse_checkpoint = (
+                previous_checkpoint is not None
+                and previous_checkpoint.checkpoint_id == run.checkpoint_id
+                and previous_checkpoint.state == recovery_state
+                and previous_checkpoint.skill_state == snapshot
+            )
+            if recovery_state is not None and not reuse_checkpoint:
                 if snapshot is not None:
                     recovery_state = recovery_state.model_copy(
                         update={"skill_state": snapshot}

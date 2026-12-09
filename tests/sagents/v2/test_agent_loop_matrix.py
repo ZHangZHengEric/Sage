@@ -387,13 +387,13 @@ async def test_tool_cycle_uses_settled_evidence_instead_of_narration(changes, ex
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("first_step", [True, False], ids=("first-step", "next-step"))
 @pytest.mark.parametrize(
-    ("omit_next_checkpoint", "configuration_changes"),
-    [(False, False), (True, False), (False, True)],
-    ids=("both-checkpoints", "reuse-identical-checkpoint", "new-capability-revision"),
+    "configuration_changes", [False, True],
+    ids=("reuse-identical-checkpoint", "new-capability-revision"),
 )
 async def test_restart_between_step_checkpoints(
-    tmp_path, monkeypatch, omit_next_checkpoint, configuration_changes,
+    tmp_path, monkeypatch, configuration_changes, first_step,
 ):
     store = FilesystemSessionStore(tmp_path / "sessions")
     runtime = HarnessRuntime(store)
@@ -412,12 +412,15 @@ async def test_restart_between_step_checkpoints(
     original_commit = store.commit_run
     completed_checkpoint = None
     next_checkpoint = None
+    next_step_started = False
 
     class Configuration:
         revision = 1
 
         async def prepare(self, run_id, context):
-            changed = completed_checkpoint is not None and self.revision == 1
+            changed = (
+                configuration_changes and completed_checkpoint is not None and self.revision == 1
+            )
             if changed:
                 self.revision = 2
             return changed
@@ -427,46 +430,43 @@ async def test_restart_between_step_checkpoints(
 
     verified_revisions = []
     configuration = Configuration()
-    if configuration_changes:
-        loop.self_configuration = configuration
+    loop.self_configuration = configuration
+    previous_boundary = "turn.started" if first_step else "step.completed"
 
     async def checkpoint_probe(**kwargs):
-        nonlocal completed_checkpoint, next_checkpoint
+        nonlocal completed_checkpoint, next_checkpoint, next_step_started
         kinds = {draft.type for draft in kwargs["drafts"]}
-        if "step.completed" in kinds and kwargs.get("checkpoint") is not None:
+        if previous_boundary in kinds and kwargs.get("checkpoint") is not None:
             completed_checkpoint = kwargs["checkpoint"]
         elif "step.started" in kinds and completed_checkpoint is not None:
+            next_step_started = True
             next_checkpoint = kwargs["checkpoint"]
-            if omit_next_checkpoint:
-                kwargs["checkpoint"] = None
-                kwargs["drafts"] = tuple(
-                    draft for draft in kwargs["drafts"] if draft.type != "checkpoint.committed"
-                )
         return await original_commit(**kwargs)
 
     monkeypatch.setattr(store, "commit_run", checkpoint_probe)
     at_boundary = asyncio.Event()
     original_stream = loop._stream_model
 
-    async def interrupt_second_request(*args):
-        if next_checkpoint is not None:
+    async def interrupt_request(*args, **kwargs):
+        if next_step_started:
             at_boundary.set()
             await asyncio.Event().wait()
-        return await original_stream(*args)
+        return await original_stream(*args, **kwargs)
 
-    monkeypatch.setattr(loop, "_stream_model", interrupt_second_request)
+    monkeypatch.setattr(loop, "_stream_model", interrupt_request)
     task = asyncio.create_task(loop.execute(handle.run_id, CONTEXT))
     try:
         await asyncio.wait_for(at_boundary.wait(), 5)
-        assert next_checkpoint is not None and completed_checkpoint is not None
+        assert completed_checkpoint is not None
+        assert completed_checkpoint.state["self_configuration_revision"] == 1
         if configuration_changes:
-            assert completed_checkpoint.state["self_configuration_revision"] == 1
+            assert next_checkpoint is not None
             assert next_checkpoint.state["self_configuration_revision"] == 2
             assert completed_checkpoint.state["ledger_digest"] == next_checkpoint.state["ledger_digest"]
         else:
-            assert completed_checkpoint.state == next_checkpoint.state
+            assert next_checkpoint is None
         latest = await store.get_latest_checkpoint(handle.run_id)
-        expected = completed_checkpoint if omit_next_checkpoint else next_checkpoint
+        expected = next_checkpoint if configuration_changes else completed_checkpoint
         assert latest.checkpoint_id == expected.checkpoint_id
     finally:
         task.cancel()
@@ -475,26 +475,68 @@ async def test_restart_between_step_checkpoints(
         await store.close()
 
     reopened = FilesystemSessionStore(tmp_path / "sessions")
-    recovered_model = ScriptedModelProvider((ScriptedModelStep(events=(completed("done"),)),))
+    steps = (ScriptedModelStep(events=(completed("done"),)),)
+    if first_step:
+        steps = (ScriptedModelStep(events=(completed("checking", calls=(tool_call(),)),)), *steps)
+    recovered_model = ScriptedModelProvider(steps)
     recovered = AgentLoopEngine(
         runtime=HarnessRuntime(reopened), model=recovered_model,
         tool_catalog=InMemoryToolCatalog((READ_TOOL,)),
         tool_executor=InMemoryToolExecutor({READ_TOOL.name: READ_TOOL}, {READ_TOOL.name: execute}),
     )
-    if configuration_changes:
-        recovered.self_configuration = configuration
+    recovered.self_configuration = configuration
     try:
         result = await recovered.recover_interrupted(handle.run_id, CONTEXT)
         assert result is not None and result.state == RunState.COMPLETED
         assert len(effects) == 1
-        assert len(recovered_model.requests) == 1
-        assert verified_revisions == ([2] if configuration_changes else [])
+        events = await reopened.read_events(handle.run_id)
+        assert sum(event.type == "tool.call.succeeded" for event in events) == 1
+        assert len(recovered_model.requests) == len(steps)
+        assert verified_revisions == [2 if configuration_changes else 1]
         assert any(
             message.role == "tool" and any(isinstance(block, TextBlock) and block.text == "42" for block in message.content)
-            for message in recovered_model.requests[0].messages
+            for message in recovered_model.requests[-1].messages
         )
     finally:
         await reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_step_start_checkpoints_skill_changes_written_as_events(monkeypatch):
+    model = ScriptedModelProvider((ScriptedModelStep(events=(completed(),)),))
+    runtime, handle, loop, _ = await setup_loop(model)
+    store = runtime.session_store
+    checkpoints = {}
+    original_commit = store.commit_run
+
+    class SkillState:
+        history_initialized = False
+
+        async def snapshot_run(self, run_id):
+            return {"history_initialized": self.history_initialized}
+
+    skill_state = SkillState()
+    loop.persistence.skill_loader = skill_state
+    original_prepare = loop._prepare_tool_selection
+
+    async def commit_skill_change(**kwargs):
+        if not skill_state.history_initialized:
+            skill_state.history_initialized = True
+            run = await runtime.get_run(kwargs["run_id"])
+            await loop.persistence.commit_running(run, CONTEXT, ())
+        await original_prepare(**kwargs)
+
+    async def record_checkpoint(**kwargs):
+        for draft in kwargs["drafts"]:
+            if draft.type in {"turn.started", "step.started"}:
+                checkpoints[draft.type] = kwargs["checkpoint"]
+        return await original_commit(**kwargs)
+
+    monkeypatch.setattr(loop, "_prepare_tool_selection", commit_skill_change)
+    monkeypatch.setattr(store, "commit_run", record_checkpoint)
+    assert (await loop.execute(handle.run_id, CONTEXT)).state == RunState.COMPLETED
+    assert checkpoints["turn.started"].state["skill_state"] == {"history_initialized": False}
+    assert checkpoints["step.started"].state["skill_state"] == {"history_initialized": True}
 
 
 def test_incremental_checkpoint_hash_and_request_size_match_legacy_serialization():
@@ -574,6 +616,10 @@ async def test_default_policy_and_continuation_commit_adjacent_events_atomically
         "tool.call.proposed", "policy.decision.recorded", "tool.call.dispatching", "tool.call.started",
     ) in transactions
     assert ("continuation.decided", "step.completed", "checkpoint.committed") in transactions
+    assert ("turn.started", "checkpoint.committed") in transactions
+    assert transactions.count(("step.started",)) == 2
+    assert ("continuation.decided", "step.completed", "turn.completed", "run.completed") in transactions
+    assert sum("checkpoint.committed" in transaction for transaction in transactions) == 4
     events = await runtime.session_store.read_events(handle.run_id)
     assert sum(event.type == "tool.call.succeeded" for event in events) == 1
 

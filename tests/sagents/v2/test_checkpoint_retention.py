@@ -59,10 +59,10 @@ def capture_completion_checkpoints(monkeypatch):
     complete = AgentLoopEngine._complete
     captured = {}
 
-    async def capture(engine, run, state, step_id, context):
+    async def capture(engine, run, state, step_id, context, **kwargs):
         if run.checkpoint_id is not None:
             captured[run.run_id] = await engine.runtime.session_store.get_checkpoint(run.checkpoint_id)
-        return await complete(engine, run, state, step_id, context)
+        return await complete(engine, run, state, step_id, context, **kwargs)
 
     monkeypatch.setattr(AgentLoopEngine, "_complete", capture)
     return captured
