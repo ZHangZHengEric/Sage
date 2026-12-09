@@ -126,11 +126,12 @@ class PostgresScheduler:
                 raise SchedulerQueue._error("scheduler.queue_full", ErrorCategory.RATE_LIMITED,
                                              "scheduler pending queue is full", retryable=True)
             await connection.execute(f"""INSERT INTO {self._table}
-                (queue_id, idempotency_key, work_id, run_id, tenant_id, priority, available_at, attempt, payload)
+                (queue_id, idempotency_key, work_id, run_id, tenant_id, dispatch_priority, available_at, attempt, payload)
                 VALUES (%s,%s,%s,%s,%s,%s,%s,%s,%s::jsonb)
                 ON CONFLICT (queue_id,idempotency_key) DO UPDATE SET
                     work_id=EXCLUDED.work_id, run_id=EXCLUDED.run_id, tenant_id=EXCLUDED.tenant_id,
-                    priority=EXCLUDED.priority, available_at=EXCLUDED.available_at, attempt=EXCLUDED.attempt,
+                    dispatch_priority=EXCLUDED.dispatch_priority, available_at=EXCLUDED.available_at,
+                    attempt=EXCLUDED.attempt,
                     payload=EXCLUDED.payload, terminal_at=NULL, cancelled=FALSE""",
                 (self.queue_id, work.idempotency_key, work.work_id, work.run_id, work.tenant_id, work.priority,
                  work.available_at, work.attempt, work.model_dump_json()))
@@ -158,7 +159,7 @@ class PostgresScheduler:
                   AND (SELECT count(*) FROM active) < %s
                   AND (SELECT count(*) FROM active WHERE tenant_id IS NOT DISTINCT FROM work.tenant_id) < %s
                   AND NOT EXISTS (SELECT 1 FROM active WHERE queue_id=work.queue_id AND run_id=work.run_id)
-                ORDER BY priority DESC, available_at, work_id
+                ORDER BY work.dispatch_priority DESC, work.available_at, work.work_id
                 LIMIT 1 FOR UPDATE OF work SKIP LOCKED
             ) UPDATE {self._table} work SET
                 lease_id=%s, worker_id=%s, acquired_at=clock_timestamp(),
