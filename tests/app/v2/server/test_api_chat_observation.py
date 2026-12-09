@@ -143,7 +143,8 @@ def test_session_diagnostic_zip_is_independent_of_trace(tmp_path, monkeypatch, t
             manifest = json.loads(archive.read("thread-1/manifest.json"))
             logs = json.loads(archive.read("thread-1/logs.json"))
             index = json.loads(archive.read("thread-1/requests/index.json"))
-            main, = (json.loads(archive.read(f"thread-1/{row['path']}")) for row in index if row["purpose"] == "agent")
+            models = json.loads(archive.read("thread-1/models.json"))
+            main, = (models[row["model_index"]] for row in index if row["purpose"] == "agent")
             assert manifest["diagnostic_source"] == "local"
             assert manifest["diagnostic_storage_available"]
             assert not manifest["diagnostic_writes_pending"]

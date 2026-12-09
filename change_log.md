@@ -1,4 +1,10 @@
 
+## 2026-12-09 精简 SAgents V2 的导出字段和诊断包
+
+- OTLP 和 Phoenix 使用各自的原生模型、用量和工具字段。诊断读取同时支持历史平铺字段。
+- Langfuse 使用原生 Generation 字段和可筛选的 observation metadata。Run 阶段汇总由结构化 Run 日志记录。未绑定日志接收器的 SDK Run 将汇总写入 Span。
+- Server 诊断包升级为 v3。请求索引通过 `model_index` 引用 `models.json`，每次尝试的完整记录保存一份。历史 v2 包可继续按索引中的 `path` 读取。
+
 ## 2026-12-09 精简 SAgents V2 的模型诊断与性能 Trace
 
 - 性能时间线通过 Run Span 的属性导出一次。模型首 token、首段正文的原生 Span Event 继续记录。

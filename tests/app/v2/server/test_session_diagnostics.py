@@ -166,7 +166,7 @@ async def test_large_model_stream_preserves_request_and_export_after_restart(tmp
     output, _ = prepare_session_export("large", {"run-large"}, evidence)
     with output, ZipFile(output) as archive:
         index = json.loads(archive.read("large/requests/index.json"))
-        exported = json.loads(archive.read("large/" + index[0]["path"]))
+        exported = json.loads(archive.read("large/" + index[0]["path"]))[index[0]["model_index"]]
         assert exported["stream"] == stream
         assert "never-export-this" not in json.dumps(exported)
         manifest = json.loads(archive.read("large/manifest.json"))
@@ -320,7 +320,10 @@ def test_direct_package_uses_server_model_diagnostics(client, service):
         assert not manifest["models_missing_for_runs"]
         index = json.loads(archive.read(f"{session_id}/requests/index.json"))
         assert len(index) == len(records)
-        assert all(archive.read(f"{session_id}/" + entry["path"]) for entry in index)
+        models = json.loads(archive.read(f"{session_id}/models.json"))
+        assert [models[entry["model_index"]]["request_id"] for entry in index] == [
+            entry["request_id"] for entry in index
+        ]
 
 
 def test_web_export_captures_real_model_response_and_correlated_logs(client, service):
@@ -336,8 +339,12 @@ def test_web_export_captures_real_model_response_and_correlated_logs(client, ser
         models = json.loads(archive.read("thread-1/models.json"))
         index = json.loads(archive.read("thread-1/requests/index.json"))
         assert len(index) == len(models)
+        assert [name for name in archive.namelist() if name.startswith("thread-1/requests/")] == [
+            "thread-1/requests/index.json",
+        ]
         for attempt, model in zip(index, models, strict=True):
-            assert json.loads(archive.read("thread-1/" + attempt["path"])) == model
+            assert attempt["path"] == "models.json"
+            assert models[attempt["model_index"]] == model
             assert attempt["request_id"] == model["request_id"]
         assert any(row["response"].get("text") == "hello" for row in models)
         assert all(row["request"] and row["status"] == "completed" for row in models)

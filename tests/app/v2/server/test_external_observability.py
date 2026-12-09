@@ -484,7 +484,7 @@ def test_download_queries_observation_capability_after_authorization(client, ser
     if expected == 200:
         with ZipFile(BytesIO(response.content)) as archive:
             manifest = json.loads(archive.read("thread-1/manifest.json"))
-            assert manifest["format_version"].endswith("/v2")
+            assert manifest["format_version"] == "sage.session-diagnostic-bundle/v3"
             assert manifest["diagnostic_source"] == "phoenix"
             assert manifest["external_traces_truncated"] is True
             assert "thread-1/state.json" not in archive.namelist()
@@ -602,7 +602,9 @@ async def test_download_projects_model_spans_when_raw_diagnostics_were_not_captu
         manifest = json.loads(archive.read("s/manifest.json"))
         assert models[0]["response"]["text"] == "answer"
         assert index[0]["evidence_source"] == "trace_projection"
-        assert len(index) == 1 and index[0]["path"] in {n.removeprefix("s/") for n in archive.namelist()}
+        attempt, = index
+        assert attempt["path"] == "models.json"
+        assert models[attempt["model_index"]]["request_id"] == attempt["request_id"]
         assert not manifest["model_request_ids_missing"]
         assert manifest["stream_evidence_missing_for_requests"] == ["m"]
         assert manifest["evidence_availability"]["models"]["status"] == "partial"

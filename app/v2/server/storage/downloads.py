@@ -298,13 +298,11 @@ def prepare_session_export(session_id: str, run_ids: set[str], evidence: dict | 
             requests_index = []
             for sequence, row in enumerate(models, 1):
                 row["sequence"] = sequence
-                path = f"requests/{sequence:06d}-{quote(str(row.get('request_id', 'unknown')), safe='')}.json"
-                write_json(path, row)
                 requests_index.append({key: row.get(key) for key in (
                     "sequence", "run_id", "request_id", "step_id", "purpose", "started_at", "completed_at", "status",
                     "evidence_source", "request_format", "truncated", "evidence_expired",
                     "evidence_expired_reason", "evidence_unavailable"
-                )} | {"path": path})
+                )} | {"path": "models.json", "model_index": sequence - 1})
             write_json("requests/index.json", requests_index)
             captured_ids = {row.get("request_id") for row in models}
             expected_ids = {row.get("request_id") for row in evidence.get("logs", [])
@@ -346,7 +344,7 @@ def prepare_session_export(session_id: str, run_ids: set[str], evidence: dict | 
             write_json(
                 "manifest.json",
                 {
-                    "format_version": "sage.session-diagnostic-bundle/v2",
+                    "format_version": "sage.session-diagnostic-bundle/v3",
                     "session_id": session_id,
                     "generated_at": datetime.now(timezone.utc).isoformat(),
                     "redacted": not raw_models,
@@ -409,7 +407,7 @@ def prepare_session_export(session_id: str, run_ids: set[str], evidence: dict | 
                     ),
                     "limitations": [
                         "Historical evidence not captured before diagnostics were enabled is unavailable.",
-                        "Model responses are normalized; stream.wire_events contains SDK-decoded provider events when capture is available, not HTTP bytes. requests/index.json lists chronological attempts.",
+                        "Model responses are normalized; stream.wire_events contains SDK-decoded provider events when capture is available, not HTTP bytes. requests/index.json references attempts by zero-based index in models.json.",
                         "Only logs with an exact Session and Run association are included.",
                         "Model evidence is exported as stored and may contain credentials; legacy records may already have been redacted."
                         if raw_models else "Credential fields and recognizable inline secrets are redacted.",

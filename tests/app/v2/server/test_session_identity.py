@@ -122,7 +122,7 @@ def test_todo_write_uses_durable_id_instead_of_model_argument(tmp_path):
             assert any(row["tool_name"] == "todo_write" and row["outcome"] == "completed" for row in tools)
             assert any(row["tool_name"] == "todo_write" and row["result_available"] for row in tools)
             manifest = json.loads(archive.read("Todo-ID/manifest.json"))
-            assert manifest["format_version"] == "sage.session-diagnostic-bundle/v2"
+            assert manifest["format_version"] == "sage.session-diagnostic-bundle/v3"
             assert json.loads(archive.read("Todo-ID/models.json"))
             assert json.loads(archive.read("Todo-ID/logs.json"))
 
