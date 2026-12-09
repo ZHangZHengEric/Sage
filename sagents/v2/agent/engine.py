@@ -11,7 +11,6 @@ import asyncio
 import hashlib
 import inspect
 import json
-import os
 from datetime import timedelta, datetime, timezone
 from dataclasses import dataclass
 from collections.abc import Callable, AsyncGenerator, Awaitable
@@ -28,10 +27,12 @@ from sagents.v2.runtime.execution.ownership import (
 )
 from sagents.v2.runtime.framework_phases import measure_framework_phase
 from sagents.v2.contracts.conversation import order_tool_context
-from sagents.v2.agent.observed import current_agent_observation, observe_preparation, observe_state_commit
+from sagents.v2.agent.observed import current_agent_observation, observe_preparation
 from sagents.v2.runtime.framework_phases import measure_framework_phase
 from sagents.v2.agent.progress import inspection_progress, repeated_cycles, tool_cycle_fingerprint
-from sagents.v2.agent.checkpoint_history import CheckpointHistory
+from sagents.v2.agent.persistence import (
+    AgentRunPersistence, LedgerDigest, active_ledger_digest, digest_ledger,
+)
 from sagents.v2.agent.state import AgentLoopCheckpointCodec, AgentLoopCheckpointState
 from sagents.v2.agent.stream_batcher import StreamEventBatcher
 from sagents.v2.agent.model_recovery import (
@@ -109,8 +110,6 @@ from sagents.v2.tool.selection import (
     ToolSelectionPrepareContext,
 )
 from sagents.v2.contracts.checkpoint import (
-    Checkpoint,
-    Suspension,
     SuspensionReason,
 )
 from sagents.v2.contracts.common import new_id, utc_now
@@ -122,11 +121,9 @@ from sagents.v2.contracts.errors import (
     exception_diagnostic_message,
 )
 from sagents.v2.contracts.events import (
-    CheckpointEventData,
     ContinuationEventData,
     ItemEventData,
     InteractionEventData,
-    SkillStateEventData,
     PolicyEventData,
     RunEventData,
     StepEventData,
@@ -190,58 +187,6 @@ class _DriveIteration:
     context_overflow_retries: int
     stop: bool = False
     ledger_digest: str | None = None
-
-
-class _LedgerDigest:
-    """Extend the canonical checkpoint hash as the active ledger grows."""
-
-    def __init__(self) -> None:
-        self.messages: tuple[ModelMessage, ...] = ()
-        self.prefix = hashlib.sha256(b"[")
-        self.previous_prefix = self.prefix.copy()
-        self.previous_count = 0
-
-    def calculate(self, messages: tuple[ModelMessage, ...]) -> str:
-        offset = len(self.messages)
-        prefix = self.prefix
-        if messages is not self.messages:
-            common = next(
-                (index for index, (previous, current) in enumerate(zip(self.messages, messages))
-                 if previous is not current),
-                min(offset, len(messages)),
-            )
-            if common < offset:
-                # Model completion may rebuild the assistant message before
-                # appending tool results. The prior committed prefix still fits.
-                if common >= self.previous_count:
-                    prefix = self.previous_prefix
-                    offset = self.previous_count
-                else:
-                    prefix = hashlib.sha256(b"[")
-                    offset = 0
-        if offset < len(messages):
-            # Keep the persisted JSON and hash format byte-for-byte compatible.
-            extended = prefix.copy()
-            encoder = json.JSONEncoder(sort_keys=True, separators=(",", ":"), ensure_ascii=False)
-            exclude = {"metadata": {"source_session_id", "source_run_id", "source_item_id"}}
-            for index in range(offset, len(messages)):
-                if index:
-                    extended.update(b",")
-                extended.update(encoder.encode(messages[index].model_dump(mode="json", exclude=exclude)).encode())
-            self.previous_prefix = prefix
-            self.previous_count = offset
-            prefix = extended
-        elif offset < self.previous_count:
-            self.previous_prefix = prefix
-            self.previous_count = offset
-        self.prefix = prefix
-        self.messages = messages
-        digest = prefix.copy()
-        digest.update(b"]")
-        return f"sha256:{digest.hexdigest()}"
-
-
-_ACTIVE_LEDGER_DIGEST: ContextVar[_LedgerDigest | None] = ContextVar("agent_ledger_digest", default=None)
 
 
 @dataclass
@@ -364,15 +309,7 @@ class AgentLoopEngine:
             )
         self.skill_loader = skill_loader
         self.preload_skills = preload_skills
-        self._checkpoint_skills = skill_loader is not None and (
-            bool(preload_skills) or getattr(skill_loader, "run_provider", None) is not None
-        )
-        self._last_skill_states: dict[str, dict] = {}
         self.runtime = runtime
-        self._checkpoint_history = CheckpointHistory(
-            runtime.session_store,
-            write_references=os.environ.get("SAGE_V2_CHECKPOINT_HISTORY_REFERENCES") == "1",
-        )
         self.model = model
         self.tool_catalog = tool_catalog
         self.tool_executor = tool_executor
@@ -423,9 +360,7 @@ class AgentLoopEngine:
         self.expected_resolved_spec_hash = expected_resolved_spec_hash
         self.clock = clock
         self._budget_usage_cache: dict[str, tuple[int, int]] = {}
-        from sagents.v2.runtime.lifecycle import DurableRunLifecycle
-
-        self.lifecycle = DurableRunLifecycle(runtime)
+        self.persistence = AgentRunPersistence(runtime, skill_loader=skill_loader, preload_skills=preload_skills, clock=clock)
 
     async def execute(self, run_id: str, context: RequestContext) -> RunSnapshot:
         return await self.execute_coordinated(run_id, context)
@@ -453,7 +388,7 @@ class AgentLoopEngine:
         command = with_session_context(command, run.session_id)
         context = self._context_for_command(context, command)
         await self._prepare_self_configuration(run_id, context)
-        await self._restore_skill_state(run_id)
+        await self.persistence.restore_skill_state(run_id)
         turn_id = new_id("turn")
         messages = await self.context_assembler.initial_ledger(
             command, run_id=run.run_id
@@ -466,7 +401,7 @@ class AgentLoopEngine:
             storage_history_base=get_storage_base(run_id) if callable(get_storage_base) else None,
             pending_flow_boundary=command.config.flow_boundary,
         )
-        run = await self._commit_running(
+        run = await self.persistence.commit_running(
             run,
             context,
             (
@@ -538,22 +473,6 @@ class AgentLoopEngine:
                 raise
             return await self._drive(run, state, context)
 
-    async def _restore_skill_state(self, run_id, *, checkpoint_state=None, legacy=False) -> None:
-        if not self._checkpoint_skills or self.skill_loader is None:
-            return
-        snapshot = checkpoint_state
-        if snapshot is None:
-            events = await self.runtime.session_store.read_events(run_id)
-            snapshot = next((event.data.state for event in reversed(events)
-                             if event.type == "skill.state" and isinstance(event.data, SkillStateEventData)), None)
-        if snapshot is None and legacy:
-            # Old suspended Runs never acquire newly configured defaults.
-            snapshot = await self.skill_loader.snapshot_run(run_id)
-            snapshot.update(preloads_complete=True, history_initialized=True)
-        if snapshot is not None:
-            await self.skill_loader.restore_run(run_id, snapshot)
-            self._last_skill_states[run_id] = snapshot
-
     async def _initialize_skills(self, run, command, context) -> RunSnapshot:
         with observe_preparation(run.run_id, "skill_preloads", "技能预加载结束", session_id=run.session_id) if self.preload_skills else nullcontext():
             if not self.preload_skills:
@@ -565,7 +484,7 @@ class AgentLoopEngine:
                 nonlocal run
                 current = await self.runtime.get_run(run.run_id)
                 try:
-                    run = await self._commit_running(
+                    run = await self.persistence.commit_running(
                         current, context, (),
                         expected_states={RunState.RUNNING, RunState.SUSPEND_REQUESTED},
                     )
@@ -577,7 +496,7 @@ class AgentLoopEngine:
                     current = await self.runtime.get_run(run.run_id)
                     if current.state != RunState.SUSPEND_REQUESTED:
                         raise
-                    run = await self._commit_running(
+                    run = await self.persistence.commit_running(
                         current, context, (), expected_states={RunState.SUSPEND_REQUESTED}
                     )
                 if run.state == RunState.SUSPEND_REQUESTED:
@@ -614,7 +533,7 @@ class AgentLoopEngine:
             and not (error.safe_to_resume or error.retryable)
         ):
             return await self._fail(current, state, step_id, error, context)
-        current = await self._commit_running(current, context, (EventDraft(
+        current = await self.persistence.commit_running(current, context, (EventDraft(
             type="step.failed", turn_id=state.turn_id, step_id=step_id,
             data=StepEventData(state="failed", error=error),
         ),), expected_states={RunState.RUNNING, RunState.SUSPEND_REQUESTED})
@@ -747,7 +666,7 @@ class AgentLoopEngine:
                 arguments=model_call.arguments,
             ),
         )
-        run = await self._commit_running(
+        run = await self.persistence.commit_running(
             run,
             context,
             (
@@ -818,7 +737,7 @@ class AgentLoopEngine:
                 )
             }
         )
-        run = await self._commit_running(
+        run = await self.persistence.commit_running(
             run,
             context,
             (
@@ -864,42 +783,9 @@ class AgentLoopEngine:
         start_command = command
         command = with_session_context(command, run.session_id)
         context = self._context_for_command(context, command)
-        read_indexed_events = getattr(store, "read_indexed_run_events", None)
-        async def read_current_events(after=0):
-            remaining = run.last_run_sequence - after
-            if remaining <= 0:
-                return ()
-            if recovered is not None and callable(read_indexed_events):
-                return await read_indexed_events(
-                    run_id, run.session_id, after_sequence=after, limit=remaining,
-                )
-            return await store.read_events(run_id, after_sequence=after, limit=remaining)
-
-        checkpoint = None
-        saved_state = None
-        delta_only = False
-        if run.checkpoint_id is not None:
-            checkpoint = recovered.checkpoint if recovered is not None else await store.get_checkpoint(run.checkpoint_id)
-            if checkpoint is None:
-                raise self._conflict("checkpoint.not_found_for_run", "interrupted Run checkpoint is missing")
-            if (checkpoint.checkpoint_codec_version == AgentLoopCheckpointCodec.version
-                    and checkpoint.state.get("execution_checkpoint") is True
-                    and "recovery_run_prefix" in checkpoint.state
-                    and checkpoint.run_sequence <= run.last_run_sequence):
-                saved_state = await self._checkpoint_history.decode(checkpoint, context)
-                events = await read_current_events(checkpoint.run_sequence)
-                delta_only = (
-                    saved_state.storage_history_base is not None
-                    and saved_state.recovery_run_prefix is not None
-                    and len(events) == run.last_run_sequence - checkpoint.run_sequence
-                    and all(
-                        (event.run_id, event.session_id, event.run_sequence) == (run_id, run.session_id, sequence)
-                        for sequence, event in enumerate(events, checkpoint.run_sequence + 1)
-                    )
-                    and self._can_apply_recovery_delta(events)
-                )
-        if not delta_only:
-            events = await read_current_events()
+        recovery_log = await self.persistence.read_interrupted_log(run, recovered, context)
+        checkpoint, events = recovery_log.checkpoint, recovery_log.events
+        delta_only = recovery_log.delta_only
         if checkpoint is not None:
             resumed_after_checkpoint = any(
                 event.type == "run.resumed"
@@ -926,38 +812,10 @@ class AgentLoopEngine:
                     run.resolved_spec_hash,
                     checkpoint_hash=checkpoint.resolved_spec_hash,
                 )
-                state = saved_state or await self._checkpoint_history.decode(checkpoint, context)
-                if delta_only:
-                    self.ledger_rebuilder.restore_storage_base(run_id, state.storage_history_base)
-                    prefix = (*state.storage_history_base, *state.recovery_run_prefix)
-                elif state.storage_history_base is not None:
-                    async def rebuild(command, *, run_id, through_run_sequence=None):
-                        return await self.ledger_rebuilder.rebuild_from_storage_base(
-                            command, run_id=run_id, base=state.storage_history_base,
-                            through_run_sequence=through_run_sequence, events=events,
-                        )
-                else:
-                    rebuild = self.ledger_rebuilder.rebuild
-                    prepare = getattr(self.ledger_rebuilder, "prepare_rebuild", None)
-                    if callable(prepare):
-                        rebuild = await prepare(run_id)
-                if not delta_only:
-                    prefix = await rebuild(
-                        command, run_id=run_id, through_run_sequence=checkpoint.run_sequence,
-                    )
-                verified_ledger = _LedgerDigest()
-                if state.ledger_digest != verified_ledger.calculate(prefix):
-                    raise SageV2Error(
-                        RuntimeErrorInfo(
-                            code="loop.checkpoint_ledger_mismatch",
-                            category=ErrorCategory.CORRUPT_STATE,
-                            message="canonical Items do not match the running checkpoint ledger",
-                            safe_to_resume=False,
-                        )
-                    )
-                messages = prefix if delta_only else await rebuild(command, run_id=run_id)
-                del prefix
-                await self._restore_skill_state(
+                state, messages, verified_ledger = await self.persistence.restore_running_ledger(
+                    recovery_log, command, run, context, self.ledger_rebuilder,
+                )
+                await self.persistence.restore_skill_state(
                     run_id, checkpoint_state=state.skill_state, legacy=True
                 )
                 self.tool_selection_policy.restore_expanded_tools(
@@ -1049,7 +907,7 @@ class AgentLoopEngine:
                 return await self._drive(
                     run, state, context, ledger_hasher=verified_ledger, start_command=start_command,
                 )
-        await self._restore_skill_state(run_id, legacy=True)
+        await self.persistence.restore_skill_state(run_id, legacy=True)
         if any(
             event.type in {"tool.call.succeeded", "tool.call.reconciled"}
             and isinstance(event.data, ToolEventData)
@@ -1265,15 +1123,6 @@ class AgentLoopEngine:
             ),
         )
 
-    @staticmethod
-    def _can_apply_recovery_delta(events) -> bool:
-        # These events cannot change the model ledger or settle a tool. A
-        # response, interaction, or tool boundary needs canonical replay.
-        return all(
-            event.type in {"run.started", "step.started"} or isinstance(event.data, UsageEventData)
-            for event in events
-        )
-
     def _recovered_questionnaire_completed(self, run, state, events) -> bool:
         items = {
             event.item_id: event.data.item
@@ -1350,8 +1199,8 @@ class AgentLoopEngine:
                     message="checkpoint is not an Agent Loop checkpoint",
                 )
             )
-        state = await self._checkpoint_history.decode(checkpoint, context)
-        await self._restore_skill_state(
+        state = await self.persistence.history.decode(checkpoint, context)
+        await self.persistence.restore_skill_state(
             run_id, checkpoint_state=state.skill_state, legacy=True
         )
         if state.self_configuration_revision is not None:
@@ -1370,43 +1219,8 @@ class AgentLoopEngine:
         command = with_session_context(command, run.session_id)
         context = self._context_for_command(context, command)
         await self._prepare_self_configuration(run_id, context)
-        if state.storage_history_base is not None and state.recovery_run_prefix is not None:
-            self.ledger_rebuilder.restore_storage_base(run_id, state.storage_history_base)
-            rebuilt_messages = (*state.storage_history_base, *state.recovery_run_prefix)
-        elif state.storage_history_base is None:
-            rebuilt_messages = await self.ledger_rebuilder.rebuild(
-                command, run_id=run_id, through_run_sequence=checkpoint.run_sequence,
-            )
-        else:
-            rebuilt_messages = await self.ledger_rebuilder.rebuild_from_storage_base(
-                command, run_id=run_id, base=state.storage_history_base,
-                through_run_sequence=checkpoint.run_sequence,
-            )
-        rebuilt_digest = self._ledger_digest(rebuilt_messages)
-        if state.ledger_digest is not None and state.ledger_digest != rebuilt_digest:
-            raise SageV2Error(
-                RuntimeErrorInfo(
-                    code="loop.checkpoint_ledger_mismatch",
-                    category=ErrorCategory.CORRUPT_STATE,
-                    message=(
-                        "canonical Item events do not match the checkpoint ledger "
-                        "digest"
-                    ),
-                    safe_to_resume=False,
-                )
-            )
-        # Old reference checkpoints embedded messages. Prefer canonical events
-        # when equivalent, but retain the old payload as a one-time migration
-        # fallback if it contains facts (for example old steering input) that
-        # were not yet emitted as completed Items.
-        if (
-            state.state_version == "1"
-            and state.messages
-            and self._ledger_digest(state.messages) != rebuilt_digest
-        ):
-            rebuilt_messages = state.messages
-        state = state.model_copy(
-            update={"messages": rebuilt_messages, "ledger_digest": rebuilt_digest}
+        state = await self.persistence.restore_suspended_ledger(
+            state, checkpoint, command, run_id, self.ledger_rebuilder,
         )
         if (
             state.pending_tool_call is not None
@@ -1418,7 +1232,7 @@ class AgentLoopEngine:
                 update={
                     "pending_response_step_id": state.pending_tool_step_id,
                     "pending_response_system_requirements": self._system_requirements(
-                        rebuilt_messages
+                        state.messages
                     ),
                 }
             )
@@ -1728,7 +1542,7 @@ class AgentLoopEngine:
                     "attempt": reservation.episode_requests, "run_attempts": reservation.run_requests,
                     "episode_key": scope.step_key, "deadline": reservation.deadline.isoformat() if reservation.deadline else None}}})
             phase = error.metadata.get("recovery_phase", "retry_scheduled")
-            await self._commit_running(current, context, (
+            await self.persistence.commit_running(current, context, (
                 EventDraft(type=f"step.{phase}", turn_id=state.turn_id,
                     data=StepEventData(state=phase, attempt=max(1, reservation.episode_requests),
                         retry_at=self.clock() + timedelta(seconds=decision.delay_seconds), error=error)),
@@ -1745,7 +1559,7 @@ class AgentLoopEngine:
             async with scope.reservation_lock:
                 current = await self.runtime.get_run(run.run_id)
                 if current.state in {RunState.RUNNING, RunState.SUSPEND_REQUESTED}:
-                    await self._commit_running(current, context, (
+                    await self.persistence.commit_running(current, context, (
                         EventDraft(type="usage.recorded", turn_id=state.turn_id, data=UsageEventData(usage=usage)),
                     ), expected_states={RunState.RUNNING, RunState.SUSPEND_REQUESTED})
         scope.record_failed_usage = record_failed_usage
@@ -1770,7 +1584,7 @@ class AgentLoopEngine:
         state: AgentLoopCheckpointState,
         context: RequestContext,
         *,
-        ledger_hasher: _LedgerDigest | None = None,
+        ledger_hasher: LedgerDigest | None = None,
         start_command: StartRun | None = None,
     ) -> RunSnapshot:
         """Run Steps until completion, failure, or a durable suspension.
@@ -1794,8 +1608,8 @@ class AgentLoopEngine:
         from sagents.v2.model.recovery_scope import recovery_scope
         from sagents.v2.runtime.artifact.workspace_images import bind_image_workspace
         scope = await self._create_recovery_scope(run, state, command, context)
-        ledger = ledger_hasher if ledger_hasher is not None else _LedgerDigest()
-        token = _ACTIVE_LEDGER_DIGEST.set(ledger)
+        ledger = ledger_hasher if ledger_hasher is not None else LedgerDigest()
+        token = active_ledger_digest.set(ledger)
         reads = _DriveReads(run.run_id, store, start_command)
         reads_token = _ACTIVE_DRIVE_READS.set(reads)
         try:
@@ -1823,7 +1637,7 @@ class AgentLoopEngine:
             reads.store = None
             reads.command = None
             reads.response_checkpoint = None
-            _ACTIVE_LEDGER_DIGEST.reset(token)
+            active_ledger_digest.reset(token)
             _ACTIVE_DRIVE_READS.reset(reads_token)
         return run
 
@@ -1969,7 +1783,7 @@ class AgentLoopEngine:
                     update={"messages": (*state.messages, *steering_messages)}
                 )
             step_id = new_id("step")
-            run = await self._commit_running(
+            run = await self.persistence.commit_running(
                 run,
                 context,
                 (
@@ -2050,7 +1864,7 @@ class AgentLoopEngine:
                             category=ErrorCategory.VALIDATION, message="Context recovery did not reduce the rejected input."))
                 if state.model_recovery.pending_action is not None:
                     state = state.model_copy(update={"model_recovery": state.model_recovery.model_copy(update={"dispatch_started": True})})
-                    run = await self._commit_running(run, context, (), recovery_state=state)
+                    run = await self.persistence.commit_running(run, context, (), recovery_state=state)
                 run, response, partial_suspension = await self._stream_model(
                     run, request, context, state, step_id
                 )
@@ -2549,7 +2363,7 @@ class AgentLoopEngine:
                     )
         decision_drafts = self._continuation_drafts(decision, state.turn_id, step_id)
         if decision.action != ContinuationAction.CONTINUE_STEP:
-            run = await self._commit_running(run, context, decision_drafts)
+            run = await self.persistence.commit_running(run, context, decision_drafts)
         state = state.model_copy(
             update={
                 "pending_response_step_id": None,
@@ -2588,7 +2402,7 @@ class AgentLoopEngine:
                     "Preserve completed work and verify remaining requirements."
                 ),
             })
-            run = await self._commit_running(
+            run = await self.persistence.commit_running(
                 run, context, (*decision_drafts, EventDraft(
                     type="step.completed", turn_id=state.turn_id, step_id=step_id,
                     data=StepEventData(state="completed", attempt=completed_step),
@@ -2662,8 +2476,8 @@ class AgentLoopEngine:
         )
         # The next step can reuse this digest if ordering and steering leave
         # the ledger intact. Only the digest crosses the iteration boundary.
-        next_ledger_digest = self._ledger_digest(state.messages)
-        run = await self._commit_running(
+        next_ledger_digest = digest_ledger(state.messages)
+        run = await self.persistence.commit_running(
             run,
             context,
             (
@@ -2875,7 +2689,7 @@ class AgentLoopEngine:
             "total_input_tokens": state.total_input_tokens + usage.input_tokens,
             "total_output_tokens": state.total_output_tokens + usage.output_tokens,
         })
-        run = await self._commit_running(run, context, (
+        run = await self.persistence.commit_running(run, context, (
             EventDraft(type="usage.recorded", turn_id=state.turn_id, step_id=step_id,
                 data=UsageEventData(usage=usage)),
         ))
@@ -2933,7 +2747,7 @@ class AgentLoopEngine:
                 "episode_key": scope.step_key if scope else recovery.logical_call_id,
                 "deadline": recovery.deadline.isoformat() if recovery.deadline else None},
         }})
-        run = await self._commit_running(run, context, (
+        run = await self.persistence.commit_running(run, context, (
             EventDraft(type="step.retry_scheduled", turn_id=state.turn_id, step_id=step_id,
                 data=StepEventData(state="retry_scheduled", attempt=recovery.episode_requests,
                     retry_at=retry_at, error=error)),
@@ -3104,7 +2918,7 @@ class AgentLoopEngine:
                                     reasoning=True,
                                 )
                             )
-                        current = await self._commit_running(
+                        current = await self.persistence.commit_running(
                             current,
                             context,
                             tuple(drafts),
@@ -3254,7 +3068,7 @@ class AgentLoopEngine:
                         if started
                     )
                     if cancelled_drafts:
-                        run = await self._commit_running(current, context, cancelled_drafts)
+                        run = await self.persistence.commit_running(current, context, cancelled_drafts)
                         await batcher.observe_run(run)
             if text_started or reasoning_started:
                 raise SageV2Error(
@@ -3369,7 +3183,7 @@ class AgentLoopEngine:
                 state, response, step_id, self._system_requirements(request.messages),
                 tuple(tool.name for tool in request.tools),
             )
-            run = await self._commit_running(
+            run = await self.persistence.commit_running(
                 run, context, tuple(drafts), recovery_state=recovery_state
             )
         reads = _ACTIVE_DRIVE_READS.get()
@@ -3394,7 +3208,7 @@ class AgentLoopEngine:
             and self.tool_policy.batch_proposal_with_decision
         )
         if not batch:
-            run = await self._commit_running(run, context, (proposal,))
+            run = await self.persistence.commit_running(run, context, (proposal,))
         policy = await self.tool_policy.decide(ToolPolicyContext(
             run_id=run.run_id, actor=context.actor, definition=definition, call=call,
             invocation_mode=invocation_mode,
@@ -3404,7 +3218,7 @@ class AgentLoopEngine:
         drafts = (proposal, decision) if batch else (decision,)
         if batch and immediate_dispatch and policy.action == ToolPolicyAction.ALLOW:
             return run, policy, drafts
-        run = await self._commit_running(run, context, drafts)
+        run = await self.persistence.commit_running(run, context, drafts)
         return run, policy, ()
 
     @staticmethod
@@ -3424,7 +3238,7 @@ class AgentLoopEngine:
         )
 
     async def _record_tool_proposal(self, run, call, context, turn_id, step_id) -> RunSnapshot:
-        return await self._commit_running(run, context, (self._tool_proposal(call, turn_id, step_id),))
+        return await self.persistence.commit_running(run, context, (self._tool_proposal(call, turn_id, step_id),))
 
     @staticmethod
     def _tool_policy_draft(policy, turn_id, step_id) -> EventDraft:
@@ -3444,7 +3258,7 @@ class AgentLoopEngine:
         )
 
     async def _record_policy(self, run, call, policy, context, turn_id, step_id) -> RunSnapshot:
-        return await self._commit_running(run, context, (self._tool_policy_draft(policy, turn_id, step_id),))
+        return await self.persistence.commit_running(run, context, (self._tool_policy_draft(policy, turn_id, step_id),))
 
     async def _consult_approval_memory(self, run, policy) -> ToolPolicyDecision:
         """用会话内已记住的审批收敛决定；未命中则补上 approve_and_remember 选项。
@@ -3522,7 +3336,7 @@ class AgentLoopEngine:
         await self.approval_memory.remember(
             session_id=run.session_id, approval=approval
         )
-        return await self._commit_running(
+        return await self.persistence.commit_running(
             run,
             context,
             (
@@ -3759,7 +3573,7 @@ class AgentLoopEngine:
         if fresh:
             # No sibling can start until the entire batch has crossed the
             # durable barrier, so one commit can publish every start in order.
-            run = await self._commit_running(
+            run = await self.persistence.commit_running(
                 run,
                 context,
                 tuple(
@@ -3819,7 +3633,7 @@ class AgentLoopEngine:
                         }
                     )
                 else:
-                    run = await self._commit_running(
+                    run = await self.persistence.commit_running(
                         run,
                         context,
                         (
@@ -3858,7 +3672,7 @@ class AgentLoopEngine:
     async def _start_tool_execution(
         self, run, call, context, turn_id, step_id, *, authorization_drafts=()
     ) -> RunSnapshot:
-        return await self._commit_running(
+        return await self.persistence.commit_running(
             run,
             context,
             (*authorization_drafts, *self._tool_execution_start_drafts(call, turn_id, step_id)),
@@ -3927,7 +3741,7 @@ class AgentLoopEngine:
         if not pending:
             return None
         if authorization_drafts:
-            run = await self._commit_running(run, context, authorization_drafts)
+            run = await self.persistence.commit_running(run, context, authorization_drafts)
         for proposal, unknown in pending:
             if (
                 proposal
@@ -4450,7 +4264,7 @@ class AgentLoopEngine:
         raw = pending.get("interaction") if isinstance(pending, dict) else None
         child = InteractionRequest.model_validate(raw)
         interaction_id = new_id("interaction")
-        checkpoint, suspension = await self._checkpoint_records(
+        checkpoint, suspension = await self.persistence.suspension_records(
             run,
             state,
             context,
@@ -4486,7 +4300,7 @@ class AgentLoopEngine:
         )
 
     async def _record_tool_unknown(self, run, call, error, context, turn_id, step_id) -> RunSnapshot:
-        return await self._commit_running(
+        return await self.persistence.commit_running(
             run,
             context,
             (
@@ -4527,7 +4341,7 @@ class AgentLoopEngine:
         command = await self.runtime.session_store.get_start_command(run.run_id)
         autonomous = command.config.autonomous_error_recovery
         if definition.supports_reconciliation:
-            run = await self._commit_running(
+            run = await self.persistence.commit_running(
                 run,
                 context,
                 (
@@ -4780,7 +4594,7 @@ class AgentLoopEngine:
         state = state.model_copy(update={
             "automatic_resume_at": due, "automatic_resume_reason": "delegation.wait",
         })
-        return await self._commit_running(
+        return await self.persistence.commit_running(
             run, context, (
                 EventDraft(
                     type="tool.call.received", turn_id=state.turn_id, step_id=step_id,
@@ -4997,7 +4811,7 @@ class AgentLoopEngine:
                 if result.error is not None
                 else "tool.call.succeeded"
             )
-            run = await self._commit_running(
+            run = await self.persistence.commit_running(
                 run,
                 context,
                 (
@@ -5056,7 +4870,7 @@ class AgentLoopEngine:
                 "pending_tool_error": error.model_dump(mode="json"),
             }
         )
-        checkpoint, suspension = await self._checkpoint_records(
+        checkpoint, suspension = await self.persistence.suspension_records(
             run,
             pending_state,
             context,
@@ -5110,7 +4924,7 @@ class AgentLoopEngine:
         """Checkpoint before dispatch so approval cannot race the side effect."""
 
         interaction_id = new_id("interaction")
-        checkpoint, suspension = await self._checkpoint_records(
+        checkpoint, suspension = await self.persistence.suspension_records(
             run,
             state,
             context,
@@ -5145,7 +4959,7 @@ class AgentLoopEngine:
             payload=payload,
             requested_at=self.clock(),
         )
-        run = await self._commit_running(
+        run = await self.persistence.commit_running(
             run,
             context,
             (
@@ -5193,7 +5007,7 @@ class AgentLoopEngine:
             if preserve_budget
             else state.step_number + 1
         )
-        checkpoint, suspension = await self._checkpoint_records(
+        checkpoint, suspension = await self.persistence.suspension_records(
             run,
             state.model_copy(update={"step_number": next_step}),
             context,
@@ -5229,7 +5043,7 @@ class AgentLoopEngine:
     async def commit_safe_point_suspension(self, run, state, context) -> RunSnapshot:
         """Commit a manual-pause checkpoint between externally visible actions."""
 
-        checkpoint, suspension = await self._checkpoint_records(
+        checkpoint, suspension = await self.persistence.suspension_records(
             run, state, context, reason=SuspensionReason.MANUAL_PAUSE
         )
         return await self.runtime.commit_suspension(
@@ -5240,48 +5054,6 @@ class AgentLoopEngine:
             context=context,
             idempotency_key=f"manual-suspend:{suspension.suspension_id}",
         )
-
-    async def _checkpoint_records(self, run, state, context, *, reason, interaction_id=None) -> tuple[Checkpoint, Suspension]:
-        """Build matching Checkpoint/Suspension records for one atomic commit."""
-
-        if self._checkpoint_skills and self.skill_loader is not None:
-            state = state.model_copy(
-                update={
-                    "skill_state": await self.skill_loader.snapshot_run(run.run_id),
-                }
-            )
-        checkpoint_id = new_id("checkpoint")
-        checkpoint_state = await self._checkpoint_history.encode(
-            run.session_id, state.model_copy(update={"execution_checkpoint": False}), context,
-            ledger_digest=self._ledger_digest(state.messages),
-        )
-        checkpoint = Checkpoint(
-            checkpoint_id=checkpoint_id,
-            checkpoint_codec_version=AgentLoopCheckpointCodec.version,
-            session_id=run.session_id,
-            run_id=run.run_id,
-            run_sequence=run.last_run_sequence,
-            session_revision=run.accepted_session_revision,
-            state=checkpoint_state,
-            resolved_spec_hash=run.resolved_spec_hash,
-            created_at=self.clock(),
-        )
-        suspension = Suspension(
-            suspension_id=new_id("suspension"),
-            run_id=run.run_id,
-            reason=reason,
-            blocking_scope="run",
-            checkpoint_id=checkpoint_id,
-            checkpoint_sequence=run.last_run_sequence,
-            interaction_id=interaction_id,
-            resume_policy=(
-                "after_interaction_resolution"
-                if interaction_id is not None
-                else "explicit_resume"
-            ),
-            requested_at=self.clock(),
-        )
-        return checkpoint, suspension
 
     @staticmethod
     def _continuation_drafts(decision, turn_id, step_id) -> tuple[EventDraft, ...]:
@@ -5330,11 +5102,6 @@ class AgentLoopEngine:
         # Match the legacy json.dumps(list) character count without building
         # a second copy of the entire provider request.
         return sum(len(json.dumps(message.model_dump(mode="json"))) + 2 for message in messages) or 2
-
-    @staticmethod
-    def _ledger_digest(messages) -> str:
-        """Hash the existing canonical JSON format one message at a time."""
-        return (_ACTIVE_LEDGER_DIGEST.get() or _LedgerDigest()).calculate(tuple(messages))
 
     @staticmethod
     def _interaction_input_items(
@@ -5436,7 +5203,7 @@ class AgentLoopEngine:
         return result.run
 
     async def _complete(self, run, state, step_id, context) -> RunSnapshot:
-        completed = await self.lifecycle.commit(
+        completed = await self.persistence.lifecycle.commit(
             run,
             new_state=RunState.COMPLETED,
             expected_states={RunState.RUNNING},
@@ -5503,7 +5270,7 @@ class AgentLoopEngine:
                 }
             }
         )
-        failed = await self.lifecycle.commit(
+        failed = await self.persistence.lifecycle.commit(
             current,
             new_state=RunState.FAILED,
             expected_states={
@@ -5559,7 +5326,7 @@ class AgentLoopEngine:
         """Best-effort cleanup after the durable Run reached a terminal state."""
 
         self._prepared_tool_selection_runs.discard(run_id)
-        self._last_skill_states.pop(run_id, None)
+        self.persistence.release_run(run_id)
         self._budget_usage_cache.pop(run_id, None)
         if type(self.context_assembler) is DefaultContextAssembler:
             self.context_assembler.release_run(run_id)
@@ -5587,71 +5354,6 @@ class AgentLoopEngine:
                 # Terminal state is already durable. Cleanup failure must not
                 # turn a completed/failed Run into a caller-visible failure.
                 continue
-
-    async def _commit_running(
-        self, run, context, drafts, *, expected_states=None, recovery_state=None,
-        ledger_digest: str | None = None,
-    ) -> RunSnapshot:
-        with observe_state_commit(run, drafts):
-            snapshot = None
-            if self._checkpoint_skills and self.skill_loader is not None:
-                from sagents.v2.contracts.events import SkillStateEventData
-
-                snapshot = await self.skill_loader.snapshot_run(run.run_id)
-                if snapshot != self._last_skill_states.get(run.run_id):
-                    drafts = (
-                        *drafts,
-                        EventDraft(
-                            type="skill.state", data=SkillStateEventData(state=snapshot)
-                        ),
-                    )
-            checkpoint = None
-            if recovery_state is not None:
-                if snapshot is not None:
-                    recovery_state = recovery_state.model_copy(
-                        update={"skill_state": snapshot}
-                    )
-                with measure_framework_phase("agent_checkpoint_encode"):
-                    encoded = await self._checkpoint_history.encode(
-                        run.session_id, recovery_state.model_copy(update={"execution_checkpoint": True}), context,
-                        ledger_digest=ledger_digest or self._ledger_digest(recovery_state.messages),
-                    )
-                checkpoint = Checkpoint(
-                    checkpoint_id=new_id("checkpoint"),
-                    checkpoint_codec_version=AgentLoopCheckpointCodec.version,
-                    session_id=run.session_id,
-                    run_id=run.run_id,
-                    run_sequence=run.last_run_sequence + len(drafts) + 1,
-                    session_revision=run.accepted_session_revision,
-                    state=encoded,
-                    resolved_spec_hash=run.resolved_spec_hash,
-                    created_at=self.clock(),
-                )
-                drafts = (
-                    *drafts,
-                    EventDraft(
-                        type="checkpoint.committed",
-                        turn_id=recovery_state.turn_id,
-                        data=CheckpointEventData(
-                            checkpoint_id=checkpoint.checkpoint_id,
-                            checkpoint_codec_version=checkpoint.checkpoint_codec_version,
-                            run_sequence=checkpoint.run_sequence,
-                            session_revision=checkpoint.session_revision,
-                        ),
-                    ),
-                )
-            committed = await self.lifecycle.commit(
-                run,
-                expected_states=expected_states or {RunState.RUNNING},
-                new_state=run.state,
-                drafts=drafts,
-                context=context,
-                idempotency_key=new_id("loop_commit"),
-                checkpoint=checkpoint,
-            )
-            if snapshot is not None:
-                self._last_skill_states[run.run_id] = snapshot
-            return committed
 
     def _item(
         self, item_id, run_id, turn_id, step_id, data, status=ItemStatus.COMPLETED
@@ -5729,7 +5431,7 @@ class AgentLoopEngine:
             if draft.item_id not in existing
         )
         if drafts:
-            run = await self._commit_running(
+            run = await self.persistence.commit_running(
                 run, context, drafts, expected_states={run.state}
             )
         return run, messages

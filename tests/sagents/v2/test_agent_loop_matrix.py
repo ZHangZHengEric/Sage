@@ -26,6 +26,7 @@ from datetime import datetime, timedelta, timezone
 import pytest
 
 from sagents.v2.agent.engine import AgentLoopEngine
+from sagents.v2.agent.persistence import digest_ledger
 from sagents.v2.agent.observed import ObservedRunDriver
 from sagents.v2.agent.stream_batcher import StreamEventBatcher
 from sagents.v2.agent.state import AgentLoopCheckpointCodec, AgentLoopCheckpointState
@@ -499,7 +500,7 @@ async def test_restart_between_step_checkpoints(
 def test_incremental_checkpoint_hash_and_request_size_match_legacy_serialization():
     import hashlib
     import json
-    from sagents.v2.agent.engine import _LedgerDigest
+    from sagents.v2.agent.persistence import LedgerDigest
 
     messages = (
         ModelMessage(role="user", content=(TextBlock(text="检查 🧪\n"),),
@@ -512,11 +513,11 @@ def test_incremental_checkpoint_hash_and_request_size_match_legacy_serialization
         for field in ("source_session_id", "source_run_id", "source_item_id"):
             message["metadata"].pop(field, None)
     encoded = json.dumps(payload, sort_keys=True, separators=(",", ":"), ensure_ascii=False).encode()
-    assert AgentLoopEngine._ledger_digest(messages) == f"sha256:{hashlib.sha256(encoded).hexdigest()}"
-    assert AgentLoopEngine._ledger_digest(()) == f"sha256:{hashlib.sha256(b'[]').hexdigest()}"
-    incremental = _LedgerDigest()
+    assert digest_ledger(messages) == f"sha256:{hashlib.sha256(encoded).hexdigest()}"
+    assert digest_ledger(()) == f"sha256:{hashlib.sha256(b'[]').hexdigest()}"
+    incremental = LedgerDigest()
     for ledger in (messages[:1], messages, messages[::-1], messages[:1], (), messages):
-        assert incremental.calculate(ledger) == AgentLoopEngine._ledger_digest(ledger)
+        assert incremental.calculate(ledger) == digest_ledger(ledger)
 
 
 @pytest.mark.asyncio
@@ -525,12 +526,12 @@ async def test_terminal_run_releases_ephemeral_agent_caches():
     runtime, handle, loop, _ = await setup_loop(model)
     rid = handle.run_id
     for key in (rid, "other"):
-        loop._last_skill_states[key] = {"snapshot": key}
+        loop.persistence._skill_states[key] = {"snapshot": key}
         loop._budget_usage_cache[key] = (0, 0)
         loop.context_assembler._projection_signatures[key] = ("digest", "none")
     assert (await loop.execute(rid, CONTEXT)).state == RunState.COMPLETED
     assert (await runtime.get_run(rid)).state == RunState.COMPLETED
-    for cache in (loop._last_skill_states, loop._budget_usage_cache, loop.context_assembler._projection_signatures):
+    for cache in (loop.persistence._skill_states, loop._budget_usage_cache, loop.context_assembler._projection_signatures):
         assert rid not in cache and "other" in cache
 
 
@@ -561,13 +562,13 @@ async def test_default_policy_and_continuation_commit_adjacent_events_atomically
     ))
     runtime, handle, loop, _ = await setup_loop(model)
     transactions = []
-    commit = loop.lifecycle.commit
+    commit = loop.persistence.lifecycle.commit
 
     async def record(run, **kwargs):
         transactions.append(tuple(draft.type for draft in kwargs["drafts"]))
         return await commit(run, **kwargs)
 
-    monkeypatch.setattr(loop.lifecycle, "commit", record)
+    monkeypatch.setattr(loop.persistence.lifecycle, "commit", record)
     assert (await loop.execute(handle.run_id, CONTEXT)).state == RunState.COMPLETED
     assert (
         "tool.call.proposed", "policy.decision.recorded", "tool.call.dispatching", "tool.call.started",
@@ -1550,7 +1551,7 @@ async def test_judge_continue_persists_model_only_guidance(monkeypatch):
     checkpoint = checkpoints[handle.run_id]
     through_checkpoint = tuple(event for event in events
                                if event.run_sequence <= checkpoint.run_sequence)
-    assert loop._ledger_digest(SessionEventModelProjector().project(through_checkpoint)) == checkpoint.state["ledger_digest"]
+    assert digest_ledger(SessionEventModelProjector().project(through_checkpoint)) == checkpoint.state["ledger_digest"]
     assert AgUiProtocolAdapter().translate(hidden[0]).frames == ()
 
 
@@ -4753,7 +4754,7 @@ async def test_repaired_step_discards_partial_stream_items_from_model_history(mo
     ledger = await loop.ledger_rebuilder.rebuild(
         command, run_id=handle.run_id, through_run_sequence=checkpoint.run_sequence
     )
-    assert loop._ledger_digest(ledger) == checkpoint.state["ledger_digest"]
+    assert digest_ledger(ledger) == checkpoint.state["ledger_digest"]
 
 
 async def _wait_for_tool_event(runtime, run_id, event_type, call_id):

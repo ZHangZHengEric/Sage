@@ -329,13 +329,19 @@ async def main():
     model = ScriptedModelProvider(steps)
     class CrashLoop(AgentLoopEngine):
         _PROVIDER_RETRY_BASE_SECONDS = 0.8
-        async def _commit_running(self, run, context, drafts, **kwargs):
-            result = await super()._commit_running(run, context, drafts, **kwargs)
-            state = kwargs.get("recovery_state")
-            if state and state.automatic_resume_at:
-                (root / "ready").write_text("checkpoint saved before scheduler release")
-                await asyncio.Event().wait()
-            return result
+        def __init__(self, **kwargs):
+            super().__init__(**kwargs)
+            commit = self.persistence.commit_running
+
+            async def pause_after_commit(run, context, drafts, **kwargs):
+                result = await commit(run, context, drafts, **kwargs)
+                state = kwargs.get("recovery_state")
+                if state and state.automatic_resume_at:
+                    (root / "ready").write_text("checkpoint saved before scheduler release")
+                    await asyncio.Event().wait()
+                return result
+
+            self.persistence.commit_running = pause_after_commit
     async def save(call, context):
         with (root / "effect").open("a") as output:
             output.write("saved\n")

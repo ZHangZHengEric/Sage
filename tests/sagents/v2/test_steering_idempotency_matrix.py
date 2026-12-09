@@ -2,6 +2,7 @@ from __future__ import annotations
 
 from typing import cast
 
+from sagents.v2.agent.persistence import digest_ledger
 from sagents.v2.model.provider import ModelProvider
 from sagents.v2.contracts.errors import RuntimeErrorInfo
 from sagents.v2.contracts.events import TurnEventData
@@ -271,4 +272,4 @@ async def test_agent_loop_applies_steer_at_next_safe_model_boundary(monkeypatch)
         await runtime.session_store.get_start_command(handle.run_id),
         run_id=handle.run_id, through_run_sequence=checkpoint.run_sequence,
     )
-    assert checkpoint_state.ledger_digest == loop._ledger_digest(prefix)
+    assert checkpoint_state.ledger_digest == digest_ledger(prefix)

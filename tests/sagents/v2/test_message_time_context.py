@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 import pytest
 
 from sagents.v2.agent.engine import AgentLoopEngine
+from sagents.v2.agent.persistence import digest_ledger
 from sagents.v2.context import DefaultContextAssembler, RunMetadataContextProvider
 from sagents.v2.context.contracts import ContextBudget, ContextReductionScope
 from sagents.v2.context.message_time import FROZEN_TIME_KEY, frozen_time_context
@@ -49,9 +50,9 @@ async def test_legacy_times_are_recovered_for_inference_without_changing_ledger(
         second = await runtime.start_run(current, CONTEXT)
         assembler = DefaultContextAssembler(history_reader=store, providers=(RunMetadataContextProvider(),))
         ledger = await assembler.initial_ledger(current, run_id=second.run_id)
-        digest = AgentLoopEngine._ledger_digest(ledger)
+        digest = digest_ledger(ledger)
         rebuilt = await assembler.history.rebuild(current, run_id=second.run_id)
-        assert digest == AgentLoopEngine._ledger_digest(rebuilt)
+        assert digest == digest_ledger(rebuilt)
         for _ in range(2):
             messages = await assembler.prepare_messages(current, ledger, run_id=second.run_id)
             users = [message for message in messages if message.role == "user"]
@@ -59,7 +60,7 @@ async def test_legacy_times_are_recovered_for_inference_without_changing_ledger(
             assert now not in str(users[0].content)
             assert not any(value in str(users[0].content) for value in ("old-todo", "old-directory", "old-value", "current-value"))
             assert now in str(users[-1].content) and "current-value" in str(users[-1].content)
-        assert AgentLoopEngine._ledger_digest(ledger) == digest
+        assert digest_ledger(ledger) == digest
         assert (await store.get_start_command(first.run_id)).input[0].metadata == {}
     finally:
         await store.close()

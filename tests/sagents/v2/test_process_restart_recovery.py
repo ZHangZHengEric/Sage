@@ -160,14 +160,17 @@ class CrashBoundaryLoop(AgentLoopEngine):
     def __init__(self, *args, root, boundary, **kwargs):
         super().__init__(*args, **kwargs)
         self.root, self.boundary = root, boundary
+        commit = self.persistence.commit_running
 
-    async def _commit_running(self, run, context, drafts, **kwargs):
-        result = await super()._commit_running(run, context, drafts, **kwargs)
-        state = kwargs.get("recovery_state")
-        if self.boundary == "response" and state and state.pending_response_step_id:
-            (self.root / "ready").write_text("response saved before dispatch")
-            await asyncio.Event().wait()
-        return result
+        async def pause_after_commit(run, context, drafts, **kwargs):
+            result = await commit(run, context, drafts, **kwargs)
+            state = kwargs.get("recovery_state")
+            if self.boundary == "response" and state and state.pending_response_step_id:
+                (self.root / "ready").write_text("response saved before dispatch")
+                await asyncio.Event().wait()
+            return result
+
+        self.persistence.commit_running = pause_after_commit
 
     async def _commit_tool_result(self, *args, **kwargs):
         result = await super()._commit_tool_result(*args, **kwargs)
