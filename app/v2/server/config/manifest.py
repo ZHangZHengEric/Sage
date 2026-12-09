@@ -282,8 +282,7 @@ def _observation_selection(settings, *, backend=None):
     if backend == "langfuse":
         config.update(base_url=settings.langfuse_base_url,
                       public_key_env=settings.langfuse_public_key_env,
-                      secret_key_env=settings.langfuse_secret_key_env,
-                      ingestion_version=settings.langfuse_ingestion_version)
+                      secret_key_env=settings.langfuse_secret_key_env)
     elif backend == "phoenix":
         config.update(endpoint=settings.phoenix_endpoint, project_name=settings.phoenix_project_name,
                       api_key_env=settings.phoenix_api_key_env, query_url=settings.trace_query_url or "",

@@ -144,10 +144,9 @@ LANGFUSE_SECRET_KEY=sk-lf-your-project
 SAGE_SERVER_TRACE_ENVIRONMENT=production
 SAGE_SERVER_TRACE_CONTENT_MODE=redacted
 SAGE_SERVER_TRACE_SAMPLE_RATE=1.0
-SAGE_SERVER_LANGFUSE_INGESTION_VERSION=4
 ```
 
-地址应为所选区域/自托管实例的根 URL。插件追加 `/api/public/otel/v1/traces`，使用 OTLP/HTTP protobuf 和 Basic Auth；v4 添加 ingestion header，兼容的 v3 实例选择 3。浏览器入口可通过 `SAGE_SERVER_LANGFUSE_PUBLIC_URL` 指向具体项目。项目密钥仅从环境读取，manifest 只保存环境变量名；可用 `SAGE_SERVER_LANGFUSE_PUBLIC_KEY_ENV` 和 `SAGE_SERVER_LANGFUSE_SECRET_KEY_ENV` 更改名字。
+地址应为所选区域/自托管实例的根 URL。插件追加 `/api/public/otel/v1/traces`，使用 OTLP/HTTP protobuf 和 Basic Auth，并发送 `x-langfuse-ingestion-version: 4` 以实时接收数据。浏览器入口可通过 `SAGE_SERVER_LANGFUSE_PUBLIC_URL` 指向具体项目。项目密钥仅从环境读取，manifest 只保存环境变量名；可用 `SAGE_SERVER_LANGFUSE_PUBLIC_KEY_ENV` 和 `SAGE_SERVER_LANGFUSE_SECRET_KEY_ENV` 更改名字。
 
 Phoenix（与 Langfuse 独立选择）：
 

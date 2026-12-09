@@ -55,14 +55,14 @@ class LangfuseTraceSink(OtlpTraceTransport):
         base_url: str,
         public_key: str,
         secret_key: str,
-        ingestion_version: int = 4,
         **options: Any,
     ) -> None:
-        self.validate_configuration(base_url, public_key, secret_key, ingestion_version)
+        self.validate_configuration(base_url, public_key, secret_key)
         authorization = base64.b64encode(f"{public_key}:{secret_key}".encode()).decode()
-        headers = {"Authorization": f"Basic {authorization}"}
-        if ingestion_version == 4:
-            headers["x-langfuse-ingestion-version"] = "4"
+        headers = {
+            "Authorization": f"Basic {authorization}",
+            "x-langfuse-ingestion-version": "4",
+        }
         super().__init__(
             endpoint=f"{base_url.rstrip('/')}/api/public/otel/v1/traces",
             protocol="http",
@@ -71,8 +71,7 @@ class LangfuseTraceSink(OtlpTraceTransport):
         )
 
     @staticmethod
-    def validate_configuration(base_url: str, public_key: str, secret_key: str,
-                               ingestion_version: int = 4) -> None:
+    def validate_configuration(base_url: str, public_key: str, secret_key: str) -> None:
         url = urlsplit(base_url)
         if (
             url.scheme not in {"http", "https"}
@@ -88,8 +87,6 @@ class LangfuseTraceSink(OtlpTraceTransport):
             raise ValueError(
                 "Langfuse public and secret key environment variables must be set"
             )
-        if ingestion_version not in {3, 4}:
-            raise ValueError("Langfuse ingestion_version must be 3 or 4")
 
     def _identity(self, span):
         values = super()._identity(span)

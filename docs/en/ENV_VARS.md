@@ -72,7 +72,6 @@ ref: v2-ENV_VARS
 | `SAGE_SERVER_LANGFUSE_PUBLIC_URL` | Empty; optional project console URL |
 | `SAGE_SERVER_LANGFUSE_PUBLIC_KEY_ENV` | `LANGFUSE_PUBLIC_KEY`; environment variable containing the public key |
 | `SAGE_SERVER_LANGFUSE_SECRET_KEY_ENV` | `LANGFUSE_SECRET_KEY`; environment variable containing the secret key |
-| `SAGE_SERVER_LANGFUSE_INGESTION_VERSION` | `4`; `3` or `4` |
 | `SAGE_SERVER_PHOENIX_ENDPOINT` | Empty; Phoenix endpoint for trace export and queries |
 | `SAGE_SERVER_PHOENIX_PUBLIC_URL` | Empty; optional public Phoenix console URL |
 | `SAGE_SERVER_PHOENIX_PROJECT_NAME` | `sage`; Phoenix project name |

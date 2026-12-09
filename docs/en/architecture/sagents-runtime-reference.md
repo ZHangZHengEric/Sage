@@ -884,7 +884,6 @@ Provides: `observability.provider:default` (API `2`); process scope; owned lifec
 | `environment` | `string` | No | `"production"` |
 | `public_key_env` | `string` | No | `"LANGFUSE_PUBLIC_KEY"` |
 | `secret_key_env` | `string` | No | `"LANGFUSE_SECRET_KEY"` |
-| `ingestion_version` | `integer` | No | `4` |
 | `content_mode` | `string` | No | `"redacted"` |
 | `max_content_chars` | `integer` | No | `16384` |
 | `sample_rate` | `number` | No | `1` |

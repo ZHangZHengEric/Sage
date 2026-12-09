@@ -65,7 +65,6 @@ class ServerSettings:
     langfuse_public_url: str = ""
     langfuse_public_key_env: str = "LANGFUSE_PUBLIC_KEY"
     langfuse_secret_key_env: str = "LANGFUSE_SECRET_KEY"
-    langfuse_ingestion_version: int = 4
     phoenix_endpoint: str = ""
     phoenix_public_url: str = ""
     phoenix_project_name: str = "sage"
@@ -174,8 +173,6 @@ class ServerSettings:
             raise ValueError("Langfuse tracing requires a base URL")
         if self.effective_trace_backend == "phoenix" and not self.phoenix_endpoint:
             raise ValueError("Phoenix tracing requires an endpoint")
-        if self.langfuse_ingestion_version not in {3, 4}:
-            raise ValueError("langfuse_ingestion_version must be 3 or 4")
         if self.execution_shell_mode not in {"ask", "sandboxed", "deny"}:
             raise ValueError("execution_shell_mode must be ask, sandboxed or deny")
         if not 60 <= self.approval_timeout_seconds <= 604800:
@@ -312,7 +309,6 @@ class ServerSettings:
             langfuse_public_url=_env("SAGE_SERVER_LANGFUSE_PUBLIC_URL"),
             langfuse_public_key_env=_env("SAGE_SERVER_LANGFUSE_PUBLIC_KEY_ENV", "LANGFUSE_PUBLIC_KEY"),
             langfuse_secret_key_env=_env("SAGE_SERVER_LANGFUSE_SECRET_KEY_ENV", "LANGFUSE_SECRET_KEY"),
-            langfuse_ingestion_version=int(_env("SAGE_SERVER_LANGFUSE_INGESTION_VERSION", "4")),
             phoenix_endpoint=_env("SAGE_SERVER_PHOENIX_ENDPOINT"),
             phoenix_public_url=_env("SAGE_SERVER_PHOENIX_PUBLIC_URL"),
             phoenix_project_name=_env("SAGE_SERVER_PHOENIX_PROJECT_NAME", "sage"),

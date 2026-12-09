@@ -53,7 +53,6 @@ class ObservabilityConfig(StrictModel):
     api_key_env: str = "PHOENIX_API_KEY"
     public_key_env: str = "LANGFUSE_PUBLIC_KEY"
     secret_key_env: str = "LANGFUSE_SECRET_KEY"
-    ingestion_version: Literal[3, 4] = 4
     content_mode: Literal["metadata", "redacted", "raw"] = "redacted"
     max_content_chars: int = Field(default=16384, ge=256, le=65536)
     sample_rate: float = Field(default=1, ge=0, le=1)
@@ -330,7 +329,6 @@ def _trace_backend(backend, options):
             public_key=os.getenv(options.public_key_env, ""),
             secret_key=os.getenv(options.secret_key_env, ""),
             service_name=options.service_name,
-            ingestion_version=options.ingestion_version,
             **common,
         )
     from .plugins.phoenix import PhoenixTraceSink

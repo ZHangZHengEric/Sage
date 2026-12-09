@@ -51,7 +51,7 @@ def register_observability_plugins(registry):
             "Langfuse 观测",
             common
             | trace
-            | {"base_url", "public_key_env", "secret_key_env", "ingestion_version"},
+            | {"base_url", "public_key_env", "secret_key_env"},
             langfuse_available(),
         ),
         (

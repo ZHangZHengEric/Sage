@@ -42,7 +42,6 @@ const parameterHints = {
   environment: '追踪平台中的环境标记，用于区分生产、测试等来源；此标记不会切换实际运行环境。',
   public_key_env: '从服务端哪个环境变量读取 Langfuse 公钥。填写环境变量名，服务端启动时必须能读取该变量。',
   secret_key_env: '从服务端哪个环境变量读取 Langfuse 密钥。填写环境变量名，不在这里填写密钥内容。',
-  ingestion_version: '选择 Langfuse 数据接收接口版本，需与部署的服务版本匹配；不会迁移已有追踪数据。',
   content_mode: 'metadata 只记录元信息；redacted 可记录经过脱敏处理的内容。选择会影响追踪平台中可查看的信息范围。',
   max_content_chars: '限制每段记录内容的字符数。较大能保留更多排查信息，也会增加导出数据量。',
   sample_rate: '追踪采样比例，0 表示不采样，1 表示全部采样。降低可减少导出数据量，但部分运行将没有完整追踪。',
@@ -53,7 +52,7 @@ const parameterLabels = {
   endpoint: '追踪接收地址', base_url: '服务地址', protocol: '传输协议', insecure: '允许未加密连接',
   project_name: '项目名称', api_key_env: 'API Key 环境变量',
   service_name: '服务名称', environment: '环境标记', public_key_env: '公钥环境变量', secret_key_env: '密钥环境变量',
-  ingestion_version: '接收接口版本', content_mode: '记录内容范围', max_content_chars: '记录内容字符上限',
+  content_mode: '记录内容范围', max_content_chars: '记录内容字符上限',
   sample_rate: '追踪采样比例', max_queue_size: '导出队列上限', max_active_spans: '活动追踪片段上限',
 }
 export function parameterLabel(key) { return parameterLabels[key] || labels[key] || key }

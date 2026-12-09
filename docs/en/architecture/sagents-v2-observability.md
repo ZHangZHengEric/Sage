@@ -124,10 +124,9 @@ LANGFUSE_SECRET_KEY=sk-lf-your-project
 SAGE_SERVER_TRACE_ENVIRONMENT=production
 SAGE_SERVER_TRACE_CONTENT_MODE=redacted
 SAGE_SERVER_TRACE_SAMPLE_RATE=1.0
-SAGE_SERVER_LANGFUSE_INGESTION_VERSION=4
 ```
 
-Use the root URL of the selected region or self-hosted instance. The plugin appends `/api/public/otel/v1/traces` and uses OTLP/HTTP protobuf with Basic Auth. Version 4 adds the ingestion header; select 3 for a compatible v3 instance. `SAGE_SERVER_LANGFUSE_PUBLIC_URL` can point the browser entry to a specific project. Project keys are read only from the environment; the manifest stores environment variable names. Override those names with `SAGE_SERVER_LANGFUSE_PUBLIC_KEY_ENV` and `SAGE_SERVER_LANGFUSE_SECRET_KEY_ENV`.
+Use the root URL of the selected region or self-hosted instance. The plugin appends `/api/public/otel/v1/traces` and uses OTLP/HTTP protobuf with Basic Auth. The exporter sends `x-langfuse-ingestion-version: 4` for real-time ingestion. `SAGE_SERVER_LANGFUSE_PUBLIC_URL` can point the browser entry to a specific project. Project keys are read only from the environment; the manifest stores environment variable names. Override those names with `SAGE_SERVER_LANGFUSE_PUBLIC_KEY_ENV` and `SAGE_SERVER_LANGFUSE_SECRET_KEY_ENV`.
 
 Phoenix (selected independently from Langfuse):
 

@@ -32,6 +32,8 @@ def test_langfuse_config_contains_only_credential_references(tmp_path, monkeypat
     assert "sk-never-in-manifest" not in manifest.model_dump_json()
     registration = builtin_extension_registry().get(cast(CapabilitySelection, selection).plugin)
     assert registration.descriptor.config_schema["required"] == ["base_url"]
+    assert "ingestion_version" not in cast(CapabilitySelection, selection).config
+    assert "ingestion_version" not in registration.descriptor.config_schema["properties"]
 
 
 def test_trace_env_settings_and_explicit_noop_override(tmp_path, monkeypatch):

@@ -40,7 +40,6 @@ def normalize_observation_config(
             normalized["base_url"],
             os.getenv(normalized["public_key_env"], ""),
             os.getenv(normalized["secret_key_env"], ""),
-            normalized["ingestion_version"],
         )
     return normalized
 
