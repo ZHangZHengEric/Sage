@@ -974,8 +974,8 @@ async def test_loop_emits_execution_scoped_run_model_and_tool_spans(monkeypatch)
     assert tool_span.attributes["tool_name"] == "read_value"
     ended_run = next(span for span in traces.ended if span.name == "agent.run")
     assert ended_run.attributes["run_state"] == "completed"
-    phases = ended_run.attributes["framework_phases"]
-    assert phases == next(
+    assert "framework_phases" not in ended_run.attributes
+    phases = next(
         record.attributes["framework_phases"] for record in logs.records
         if record.event == "agent.run.completed"
     )

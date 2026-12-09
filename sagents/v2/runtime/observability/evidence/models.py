@@ -16,11 +16,46 @@ def _attribute(attrs, key):
 
 
 def _trace_body(attrs, direction, *semantic_keys):
-    for key in (f"{direction}.value", *semantic_keys, direction):
+    return _first_attribute(attrs, f"{direction}.value", *semantic_keys, direction)
+
+
+def _first_attribute(attrs, *keys):
+    for key in keys:
         value = _attribute(attrs, key)
         if value is not None:
             return value
     return None
+
+
+def _model_parameters(attrs):
+    value = _first_attribute(attrs, "model_parameters", "llm.invocation_parameters")
+    if value is not None:
+        return _decode(value)[0]
+    prefix = "gen_ai.request."
+    params = {
+        key.removeprefix(prefix): (
+            _decode(value)[0] if isinstance(value, str) and value.startswith(("{", "[")) else value
+        )
+        for key, value in attrs.items()
+        if key.startswith(prefix) and key != prefix + "model"
+    }
+    return params or None
+
+
+def _model_usage(attrs):
+    usage = _decode(attrs.get("usage"))[0]
+    if usage is not None:
+        return usage
+    counters = {
+        key: _first_attribute(attrs, f"gen_ai.usage.{key}", "llm.token_count." + phoenix)
+        for key, phoenix in (
+            ("input_tokens", "prompt"),
+            ("output_tokens", "completion"),
+            ("cached_input_tokens", "prompt_details.cache_read"),
+            ("reasoning_tokens", "completion_details.reasoning"),
+        )
+    }
+    return {key: value for key, value in counters.items() if value is not None} or None
 
 
 def _decode(value):
@@ -95,19 +130,23 @@ def model_evidence(spans, captured=()):
             "purpose",
             "turn_id",
             "step_id",
-            "model",
-            "provider",
             "model_binding",
         ):
             if attrs.get(field) is not None:
                 row.setdefault(field, attrs[field])
+        model = _first_attribute(attrs, "model", "gen_ai.response.model", "llm.model_name")
+        provider = _first_attribute(attrs, "provider", "gen_ai.provider.name", "llm.provider")
+        if model is not None:
+            row.setdefault("model", model)
+        if provider is not None:
+            row.setdefault("provider", provider)
         if row.get("request") is None:
             value, invalid = _decode(
                 _trace_body(attrs, "input", "gen_ai.input.messages")
             )
             row["request"] = {
-                "model": attrs.get("model"),
-                "model_parameters": _decode(attrs.get("model_parameters"))[0],
+                "model": _first_attribute(attrs, "request_model", "gen_ai.request.model") or model,
+                "model_parameters": _model_parameters(attrs),
                 **(value if isinstance(value, dict) else {"input": value}),
             }
             row["request_format"] = "normalized_trace"
@@ -129,7 +168,7 @@ def model_evidence(spans, captured=()):
                 isinstance(value, dict) and "diagnostic_request_id" in value
             )
             row["response_truncated"] = invalid or _truncated(value)
-        row.setdefault("usage", _decode(attrs.get("usage"))[0])
+        row.setdefault("usage", _model_usage(attrs))
         row.setdefault("content_mode", attrs.get("sage.content.mode", "unknown"))
         row["truncated"] = bool(
             row.get("truncated")

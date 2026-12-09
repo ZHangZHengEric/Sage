@@ -14,6 +14,23 @@ from sagents.v2.runtime.observability.plugins._shared.otlp_transport import (
 )
 
 
+_METADATA = "langfuse.observation.metadata."
+_SCOPE_FIELDS = (
+    "session_id", "run_id", "turn_id", "step_id", "request_id",
+    "correlation_id", "tool_call_id",
+)
+_OBSERVATION_FIELDS = (
+    "agent_id", "tenant_id", "purpose", "run_state", "resumed",
+    "ttfb_ms", "first_text_ms",
+)
+
+
+def _move_metadata(values, keys):
+    for key in keys:
+        if key in values:
+            values[_METADATA + key] = values.pop(key)
+
+
 def langfuse_available() -> bool:
     try:
         return (
@@ -74,6 +91,11 @@ class LangfuseTraceSink(OtlpTraceTransport):
         if ingestion_version not in {3, 4}:
             raise ValueError("Langfuse ingestion_version must be 3 or 4")
 
+    def _identity(self, span):
+        values = super()._identity(span)
+        _move_metadata(values, _SCOPE_FIELDS)
+        return values
+
     def _project(self, span: TraceSpan, values: dict[str, Any], body: dict[str, Any]):
         values.update(
             {
@@ -82,8 +104,8 @@ class LangfuseTraceSink(OtlpTraceTransport):
                     "model.request": "generation",
                     "tool.call": "tool",
                 }.get(span.name, "span"),
-                "langfuse.session.id": values.get("root_session_id") or span.session_id,
-                "langfuse.user.id": values.get("user_id"),
+                "langfuse.session.id": values.pop("root_session_id", None) or span.session_id,
+                "langfuse.user.id": values.pop("user_id", None),
                 "langfuse.environment": self.environment,
                 "langfuse.observation.input": body["input"],
                 "langfuse.observation.output": body["output"],
@@ -92,27 +114,11 @@ class LangfuseTraceSink(OtlpTraceTransport):
                 else "WARNING"
                 if values.get("run_state") == "cancelled"
                 else "DEFAULT",
-                "langfuse.observation.status_message": values.get("status_message"),
+                "langfuse.observation.status_message": values.pop("status_message", None),
             }
         )
-        for key in (
-            "session_id",
-            "root_session_id",
-            "run_id",
-            "turn_id",
-            "step_id",
-            "request_id",
-            "correlation_id",
-            "tool_call_id",
-            "agent_id",
-            "tenant_id",
-            "purpose",
-            "run_state",
-            "resumed",
-            "ttfb_ms",
-            "first_text_ms",
-        ):
-            values[f"langfuse.observation.metadata.{key}"] = values.get(key)
+        _move_metadata(values, _SCOPE_FIELDS + _OBSERVATION_FIELDS)
+        _move_metadata(values, [key for key in values if key.startswith("sage.performance.")])
         if span.error:
             from sagents.v2.runtime.observability.content import safe_trace_value
 
@@ -122,16 +128,12 @@ class LangfuseTraceSink(OtlpTraceTransport):
         if span.name == "model.request":
             values.update(
                 {
-                    "langfuse.observation.model.name": values.get("model"),
-                    "langfuse.observation.model.parameters": values.get(
-                        "model_parameters"
-                    ),
-                    "langfuse.observation.completion_start_time": values.get(
-                        "completion_start_time"
-                    ),
+                    "langfuse.observation.model.name": values.pop("model", None),
+                    "langfuse.observation.model.parameters": values.pop("model_parameters", None),
+                    "langfuse.observation.completion_start_time": values.pop("completion_start_time", None),
                 }
             )
-            usage = values.get("usage")
+            usage = values.pop("usage", None)
             if usage is not None:
                 # Cache/reasoning are subsets in Sage. Export disjoint types so
                 # Langfuse totals and per-type prices do not double count them.
@@ -147,7 +149,8 @@ class LangfuseTraceSink(OtlpTraceTransport):
                         "output_reasoning_tokens": reasoning,
                     }
                 )
-            if values.get("cost") is not None:
+            cost = values.pop("cost", None)
+            if cost is not None:
                 values["langfuse.observation.cost_details"] = json.dumps(
-                    {"total": values["cost"]}
+                    {"total": cost}
                 )

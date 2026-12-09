@@ -382,27 +382,27 @@ class OtlpTraceTransport:
 
     def _project(self, span: TraceSpan, values: dict[str, Any], body: dict[str, Any]):
         if span.name == "model.request":
+            model = values.pop("model", None)
             values.update(
                 {
                     "gen_ai.operation.name": "chat",
-                    "gen_ai.request.model": values.get("request_model") or values.get("model"),
-                    "gen_ai.response.model": values.get("model"),
-                    "gen_ai.provider.name": values.get("provider"),
+                    "gen_ai.request.model": values.pop("request_model", None) or model,
+                    "gen_ai.response.model": model,
+                    "gen_ai.provider.name": values.pop("provider", None),
                     "gen_ai.input.messages": body["input"],
                     "gen_ai.output.messages": body["output"],
                 }
             )
-            for key, value in (values.get("usage") or {}).items():
+            for key, value in (values.pop("usage", None) or {}).items():
                 values[f"gen_ai.usage.{key}"] = value
-            for key, value in (values.get("model_parameters") or {}).items():
+            for key, value in (values.pop("model_parameters", None) or {}).items():
                 values[f"gen_ai.request.{key}"] = value
-            if values.get("cost") is not None:
-                values["gen_ai.usage.cost"] = values["cost"]
+            values["gen_ai.usage.cost"] = values.pop("cost", None)
         elif span.name == "tool.call":
             values.update(
                 {
                     "gen_ai.operation.name": "execute_tool",
-                    "gen_ai.tool.name": values.get("tool_name"),
+                    "gen_ai.tool.name": values.pop("tool_name", None),
                     "gen_ai.tool.call.id": span.tool_call_id,
                     "gen_ai.tool.call.arguments": body["input"],
                     "gen_ai.tool.call.result": body["output"],

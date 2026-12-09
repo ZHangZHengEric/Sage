@@ -84,8 +84,9 @@ async def test_diagnostics_import_and_async_capture_keep_large_evidence_and_run_
         delta = "x" * (4 * 1024 * 1024 + 1024)
         stream = {"wire_events": [{"delta": delta}], "normalized_events": [{"text": delta}]}
         await sink.record_model_stream(session_id=session, request=request, evidence=stream)
+        token = utc_now()
         await sink.complete_model_request(
-            session_id=session, request=request,
+            session_id=session, request=request, first_token_at=token,
             response=SimpleNamespace(model_dump=lambda **_: {"text": "complete"}),
         )
         sink.write(LogRecord(level=LogLevel.INFO, event="agent.run.started", message="new", component="test",
@@ -98,11 +99,7 @@ async def test_diagnostics_import_and_async_capture_keep_large_evidence_and_run_
         assert record["request"]["api_key"] == "secret"
         assert record["capture_mode"] == "raw"
         assert record["stream"] == stream
-        token = utc_now()
-        await sink.record_model_first_token(session_id=session, request=request, observed_at=token)
-        updated, = (await sink.export_evidence(session, {run}))["models"]
-        assert updated["first_token_at"] == token.isoformat()
-        assert updated["stream"] == stream
+        assert record["first_token_at"] == token.isoformat()
         assert (await sink.export_evidence("other-session", {run}))["models"] == []
         sink.max_logs_per_run = 2
         sink.write(LogRecord(level=LogLevel.INFO, event="third", message="latest", component="test",
@@ -161,15 +158,16 @@ async def test_pending_model_updates_share_one_evidence_slot(database, tmp_path)
     args = dict(session_id=session, request=request)
     try:
         await sink.begin_model_request(**args, provider={}, wire_request={"model": "test"})
-        await sink.record_model_first_token(**args, observed_at=utc_now())
+        token = utc_now()
         await sink.complete_model_request(
-            **args, response=SimpleNamespace(model_dump=lambda **_: {"text": "done"}),
+            **args, first_token_at=token,
+            response=SimpleNamespace(model_dump=lambda **_: {"text": "done"}),
         )
         await sink.record_model_stream(**args, evidence={"wire_events": [{"delta": "done"}]})
         record, = (await sink.export_evidence(session, {run}))["models"]
         assert sink.capture_failures == 0
         assert record["request"] == {"model": "test"}
-        assert record["first_token_at"]
+        assert record["first_token_at"] == token.isoformat()
         assert record["response"]["text"] == "done"
         assert record["stream"]["wire_events"] == [{"delta": "done"}]
     finally:
@@ -226,7 +224,10 @@ async def test_concurrent_model_patches_preserve_observed_times_and_terminal(dat
             monkeypatch.setattr(writer, "_merge_model_payloads", synchronize(writer._merge_model_payloads))
 
         await first.begin_model_request(**args, provider={}, wire_request={"model": "first"}, observed_at=start)
-        await second.record_model_first_token(**args, observed_at=token)
+        await second.complete_model_request(
+            **args, first_token_at=token, observed_at=end + timedelta(seconds=1),
+            response=SimpleNamespace(model_dump=lambda **_: {"text": "late"}),
+        )
         assert all(await asyncio.gather(first._flush(), second._flush()))
 
         await first.begin_model_request(**args, provider={}, wire_request={"model": "late"})
@@ -237,6 +238,7 @@ async def test_concurrent_model_patches_preserve_observed_times_and_terminal(dat
         assert record["started_at"] == start.isoformat()
         assert record["first_token_at"] == token.isoformat()
         assert record["completed_at"] == end.isoformat()
+        assert record["response"] == {"text": "ok"}
         assert first.capture_failures == second.capture_failures == 0
     finally:
         await asyncio.gather(first.close(), second.close())
@@ -294,15 +296,18 @@ async def test_compressed_evidence_keeps_sql_small_and_preserves_all_parts(datab
         await sink.begin_model_request(**args, provider={}, wire_request=wire)
         assert await sink._flush()
         original_files = {p: p.stat().st_mtime_ns for p in sink.storage.root.glob("*/*/*.gz")}
-        await sink.record_model_first_token(**args, observed_at=utc_now())
+        token = utc_now()
+        await sink.complete_model_request(
+            **args, first_token_at=token,
+            response=SimpleNamespace(model_dump=lambda **_: {"text": "done"}),
+        )
         assert await sink._flush()
         assert original_files == {p: p.stat().st_mtime_ns for p in original_files}
-        await sink.complete_model_request(**args, response=SimpleNamespace(model_dump=lambda **_: {"text": "done"}))
-        assert await sink._flush()
         await sink.record_model_stream(**args, evidence=stream)
         evidence = await sink.export_evidence(session, {run})
         record, = evidence["models"]
         assert record["request"] == wire
+        assert record["first_token_at"] == token.isoformat()
         assert record["stream"] == stream
         assert record["response"] == {"text": "done"}
         async with database.session() as db:
@@ -320,8 +325,10 @@ async def test_legacy_migration_is_verified_idempotent_and_keeps_export(database
     from app.v2.server.observability.orm import models
 
     session, run = uuid4().hex, uuid4().hex
+    started = utc_now()
     original = {"session_id": session, "run_id": run, "request_id": "old", "status": "completed",
-                "started_at": utc_now().isoformat(), "request": {"messages": ["original" * 10000]},
+                "started_at": started.isoformat(), "first_token_at": (started + timedelta(seconds=1)).isoformat(),
+                "request": {"messages": ["original" * 10000]},
                 "response": {"text": "done"}, "stream": {"wire_events": [{"delta": "hello"}]}}
     async with database.transaction() as db:
         await db.execute(models.insert().values(session_id=session, run_id=run, request_id="old", payload=json.dumps(original)))

@@ -25,6 +25,8 @@ from sagents.v2.model.contracts import (
     ModelEventKind,
 )
 from sagents.v2.runtime.observability import StructuredTracer, TraceSpan
+from sagents.v2.runtime.observability.evidence.models import model_evidence
+from sagents.v2.runtime.observability.evidence.tools import tool_evidence
 from sagents.v2.runtime.observability.plugins.diagnostic_noop import NoopDiagnosticSink
 from sagents.v2.runtime.observability.content import trace_content
 from sagents.v2.runtime.observability.plugins.otlp import OtlpTraceSink
@@ -136,7 +138,7 @@ async def test_complete_generation_contains_content_usage_and_first_token(kind):
         "agent.run",
         session_id="session",
         correlation_id="req-http",
-        attributes={"user_id": "user", "root_session_id": "session"},
+        attributes={"user_id": "user", "root_session_id": "parent-session"},
     )
     events = [event async for event in model.stream(request())]
     parent.end()
@@ -167,18 +169,50 @@ async def test_complete_generation_contains_content_usage_and_first_token(kind):
         assert attrs["llm.token_count.prompt"] == 100
     else:
         assert attrs["langfuse.observation.model.name"] == "actual-model"
-    assert attrs["completion_start_time"]
-    assert attrs["correlation_id"] == "req-http"
+    assert not {"usage", "model", "model_parameters", "cost"}.intersection(attrs)
     if kind == "langfuse":
+        assert not {"completion_start_time", "correlation_id", "session_id", "root_session_id"}.intersection(attrs)
+        assert attrs["langfuse.observation.completion_start_time"]
+        assert attrs["langfuse.observation.metadata.correlation_id"] == "req-http"
+        assert attrs["langfuse.observation.metadata.session_id"] == "session"
         assert attrs["langfuse.observation.type"] == "generation"
         assert attrs["langfuse.user.id"] == "user"
-        assert attrs["langfuse.session.id"] == "session"
+        assert attrs["langfuse.session.id"] == "parent-session"
         usage = json.loads(attrs["langfuse.observation.usage_details"])
         assert sum(usage.values()) == 130
         assert usage["input_cached_tokens"] == 40
         assert usage["output_reasoning_tokens"] == 10
         assert json.loads(attrs["langfuse.observation.cost_details"]) == {"total": 0.01}
+    else:
+        assert attrs["completion_start_time"]
+        assert attrs["correlation_id"] == "req-http"
+        row, = model_evidence([{"name": generation.name, "attributes": dict(attrs)}])
+        assert row["model"] == "actual-model" and row["provider"] == "provider"
+        assert row["request"]["model_parameters"]["temperature"] == 0.2
+        assert row["usage"] == {
+            "input_tokens": 100, "output_tokens": 30,
+            "cached_input_tokens": 40, "reasoning_tokens": 10,
+        }
     assert current_trace_context() is None
+    sink.close()
+
+
+@pytest.mark.parametrize("kind", ["otlp", "phoenix"])
+def test_external_tool_evidence_reads_native_projection(kind):
+    sink, exporter = make_sink(kind)
+    with_tool = StructuredTracer(sink, "test").start_span(
+        "tool.call", run_id="run", tool_call_id="call",
+        attributes={"tool_name": "lookup", "arguments": {"id": "x"}, "operation_id": "op"},
+    )
+    with_tool.end(attributes={"execution_result": {"tool_call_id": "call", "content": "value"}})
+    span, = exporter.get_finished_spans()
+    attrs = dict(span.attributes)
+    assert "tool_name" not in attrs
+    row, = tool_evidence([{"name": span.name, "attributes": attrs}], [])["tools"]
+    assert row["tool_name"] == "lookup"
+    assert row["arguments"] == {"id": "x"}
+    assert row["operation_id"] == "op"
+    assert row["result_available"]
     sink.close()
 
 
@@ -392,6 +426,7 @@ def test_real_http_export_uses_backend_endpoint_auth_and_protobuf(kind, api_key)
 async def test_execute_resume_and_cancel_have_distinct_traces_and_propagate_context():
     from tests.sagents.v2.test_agent_loop_matrix import CONTEXT, setup_loop
     from sagents.v2.contracts.run_state import RunState
+    from sagents.v2.runtime.framework_phases import record_framework_phase
 
     sink, exporter = make_sink("langfuse")
     runtime, handle, loop, _ = await setup_loop(
@@ -401,6 +436,7 @@ async def test_execute_resume_and_cancel_have_distinct_traces_and_propagate_cont
 
     async def body(run_id, context):
         contexts.append(context)
+        record_framework_phase("fixture_phase", 0.01)
         state = RunState.SUSPENDED if len(contexts) == 1 else RunState.CANCELLED
         return (await runtime.get_run(run_id)).model_copy(update={"state": state})
 
@@ -412,10 +448,11 @@ async def test_execute_resume_and_cancel_have_distinct_traces_and_propagate_cont
     assert len(spans) == 2
     assert spans[0].context.trace_id != spans[1].context.trace_id
     assert all(span.parent is None for span in spans)
-    assert spans[0].attributes["run_state"] == "suspended"
-    assert spans[1].attributes["run_state"] == "cancelled"
-    assert spans[1].attributes["resumed"] is True
+    assert spans[0].attributes["langfuse.observation.metadata.run_state"] == "suspended"
+    assert spans[1].attributes["langfuse.observation.metadata.run_state"] == "cancelled"
+    assert spans[1].attributes["langfuse.observation.metadata.resumed"] is True
     assert spans[1].attributes["langfuse.observation.level"] == "WARNING"
+    assert json.loads(spans[1].attributes["framework_phases"])["fixture_phase"]["count"] == 1
     for context, span in zip(contexts, spans):
         assert int(context.trace.trace_id, 16) == span.context.trace_id
         assert int(context.trace.span_id, 16) == span.context.span_id

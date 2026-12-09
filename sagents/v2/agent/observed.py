@@ -338,8 +338,10 @@ class ObservedRunDriver:
             return None
         status, event, message, log_method = _run_outcome_observation(snapshot.state)
         self._record_stage(run, event, segment, state=snapshot.state.value)
-        summary_attributes = {"run_state": snapshot.state.value, **framework_phase_attributes(phases)}
-        final_attributes = dict(summary_attributes)
+        final_attributes = {"run_state": snapshot.state.value}
+        phase_attributes = framework_phase_attributes(phases)
+        if logger is None:
+            final_attributes.update(phase_attributes)
         try:
             if output is not None and snapshot.state in {RunState.COMPLETED, RunState.FAILED, RunState.CANCELLED}:
                 if output.items:
@@ -361,7 +363,7 @@ class ObservedRunDriver:
                 session_id=run.session_id,
                 run_id=run.run_id,
                 **correlation,
-                attributes=summary_attributes,
+                attributes={"run_state": snapshot.state.value, **phase_attributes},
             )
         return snapshot
 

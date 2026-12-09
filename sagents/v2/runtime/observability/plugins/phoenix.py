@@ -73,11 +73,11 @@ class PhoenixTraceSink(OtlpTraceTransport):
                     "tool.call": "TOOL",
                 }.get(span.name, "CHAIN"),
                 "session.id": values.get("root_session_id") or span.session_id,
-                "user.id": values.get("user_id"),
+                "user.id": values.pop("user_id", None),
             }
         )
         if span.name == "tool.call":
-            values["tool.name"] = values.get("tool_name")
+            values["tool.name"] = values.pop("tool_name", None)
             values["tool.parameters"] = body.pop("input")
         for direction, content in body.items():
             if content is not None:
@@ -88,13 +88,13 @@ class PhoenixTraceSink(OtlpTraceTransport):
         if span.name == "model.request":
             values.update(
                 {
-                    "llm.model_name": values.get("model"),
-                    "llm.provider": values.get("provider"),
-                    "llm.invocation_parameters": values.get("model_parameters"),
-                    "llm.cost.total": values.get("cost"),
+                    "llm.model_name": values.pop("model", None),
+                    "llm.provider": values.pop("provider", None),
+                    "llm.invocation_parameters": values.pop("model_parameters", None),
+                    "llm.cost.total": values.pop("cost", None),
                 }
             )
-            usage = values.get("usage")
+            usage = values.pop("usage", None)
             if usage is not None:
                 values.update(
                     {

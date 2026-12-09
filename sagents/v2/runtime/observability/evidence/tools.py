@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import json
 
-from .models import _trace_body
+from .models import _first_attribute, _trace_body
 
 
 def _value(value):
@@ -68,7 +68,7 @@ def tool_evidence(spans, logs):
         tool = dict(
             run_id=key[0],
             tool_call_id=key[1],
-            tool_name=attrs.get("tool_name"),
+            tool_name=_first_attribute(attrs, "tool_name", "tool.name", "gen_ai.tool.name"),
             operation_id=attrs.get("operation_id"),
             arguments=_value(attrs.get("arguments", _trace_body(
                 attrs, "input", "tool.parameters", "gen_ai.tool.call.arguments",
