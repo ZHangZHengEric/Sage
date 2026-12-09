@@ -15,7 +15,9 @@ import os
 from datetime import timedelta, datetime, timezone
 from dataclasses import dataclass
 from collections.abc import Callable, AsyncGenerator, Awaitable
+from contextlib import nullcontext
 from contextvars import ContextVar
+from functools import partial
 from typing import cast
 
 from sagents.v2.runtime.execution.ownership import (
@@ -26,6 +28,8 @@ from sagents.v2.runtime.execution.ownership import (
 )
 from sagents.v2.runtime.framework_phases import measure_framework_phase
 from sagents.v2.contracts.conversation import order_tool_context
+from sagents.v2.agent.observed import current_agent_observation, observe_preparation, observe_state_commit
+from sagents.v2.runtime.framework_phases import measure_framework_phase
 from sagents.v2.agent.progress import inspection_progress, repeated_cycles, tool_cycle_fingerprint
 from sagents.v2.agent.checkpoint_history import CheckpointHistory
 from sagents.v2.agent.state import AgentLoopCheckpointCodec, AgentLoopCheckpointState
@@ -427,11 +431,12 @@ class AgentLoopEngine:
         return await self.execute_coordinated(run_id, context)
 
     async def execute_coordinated(
-        self, run_id: str, context: RequestContext
+        self, run_id: str, context: RequestContext, *,
+        run: RunSnapshot | None = None, start_command: StartRun | None = None,
     ) -> RunSnapshot:
         """Start the first Turn for a newly accepted Run."""
 
-        run = await self.runtime.get_run(run_id)
+        run = run if run is not None else await self.runtime.get_run(run_id)
         self._assert_resolved_spec_compatible(run.resolved_spec_hash)
         if run.state == RunState.QUEUED:
             run = await self.runtime.start_execution(
@@ -444,7 +449,7 @@ class AgentLoopEngine:
             raise self._conflict(
                 "loop.run_not_runnable", f"run is {run.state.value}, not running"
             )
-        command = await self.runtime.session_store.get_start_command(run_id)
+        command = start_command if start_command is not None else await self.runtime.session_store.get_start_command(run_id)
         command = with_session_context(command, run.session_id)
         context = self._context_for_command(context, command)
         await self._prepare_self_configuration(run_id, context)
@@ -550,37 +555,38 @@ class AgentLoopEngine:
             self._last_skill_states[run_id] = snapshot
 
     async def _initialize_skills(self, run, command, context) -> RunSnapshot:
-        if not self.preload_skills:
-            return run
-        if self.skill_loader is None:
-            raise ValueError("preload_skills requires a skill loading provider")
+        with observe_preparation(run.run_id, "skill_preloads", "技能预加载结束", session_id=run.session_id) if self.preload_skills else nullcontext():
+            if not self.preload_skills:
+                return run
+            if self.skill_loader is None:
+                raise ValueError("preload_skills requires a skill loading provider")
 
-        async def persist():
-            nonlocal run
-            current = await self.runtime.get_run(run.run_id)
-            try:
-                run = await self._commit_running(
-                    current, context, (),
-                    expected_states={RunState.RUNNING, RunState.SUSPEND_REQUESTED},
-                )
-            except SageV2Error as exc:
-                # A pause can win CAS while the activation snapshot is read.
-                # Retry only the state commit, never the completed skill load.
-                if exc.info.code != "run.revision_conflict":
-                    raise
+            async def persist():
+                nonlocal run
                 current = await self.runtime.get_run(run.run_id)
-                if current.state != RunState.SUSPEND_REQUESTED:
-                    raise
-                run = await self._commit_running(
-                    current, context, (), expected_states={RunState.SUSPEND_REQUESTED}
-                )
-            if run.state == RunState.SUSPEND_REQUESTED:
-                raise _SkillInitializationPaused()
+                try:
+                    run = await self._commit_running(
+                        current, context, (),
+                        expected_states={RunState.RUNNING, RunState.SUSPEND_REQUESTED},
+                    )
+                except SageV2Error as exc:
+                    # A pause can win CAS while the activation snapshot is read.
+                    # Retry only the state commit, never the completed skill load.
+                    if exc.info.code != "run.revision_conflict":
+                        raise
+                    current = await self.runtime.get_run(run.run_id)
+                    if current.state != RunState.SUSPEND_REQUESTED:
+                        raise
+                    run = await self._commit_running(
+                        current, context, (), expected_states={RunState.SUSPEND_REQUESTED}
+                    )
+                if run.state == RunState.SUSPEND_REQUESTED:
+                    raise _SkillInitializationPaused()
 
-        await self.skill_loader.initialize_preloads(
-            self.preload_skills, run_id=run.run_id, on_progress=persist
-        )
-        return run
+            await self.skill_loader.initialize_preloads(
+                self.preload_skills, run_id=run.run_id, on_progress=persist
+            )
+            return run
 
     async def _fail_skill_initialization(self, run, state, command, exc, context) -> RunSnapshot:
         cause = exc.info if isinstance(exc, SageV2Error) else None
@@ -618,7 +624,8 @@ class AgentLoopEngine:
 
     async def _prepare_self_configuration(self, run_id, context) -> None:
         if self.self_configuration is not None:
-            changed = await self.self_configuration.prepare(run_id, context)
+            with observe_preparation(run_id, "self_configuration", "Agent 自配置准备结束"):
+                changed = await self.self_configuration.prepare(run_id, context)
             if changed:
                 self._prepared_tool_selection_runs.discard(run_id)
 
@@ -630,24 +637,28 @@ class AgentLoopEngine:
         if run_id in self._prepared_tool_selection_runs:
             return
 
-        catalog_tools = await self.tool_catalog.list_tools(run_id=run_id)
-        catalog_tools = tools_for_invocation_mode(
-            catalog_tools, command.invocation_mode
-        )
-        catalog_tools = await tools_for_model_inputs(
-            catalog_tools,
-            self.model,
-            command.config.model_bindings.get("primary", "primary"),
-        )
-        await self.tool_selection_policy.prepare(
-            ToolSelectionPrepareContext(
-                run_id=run_id,
-                tools=catalog_tools,
-                messages=await self._windowed_ledger(command, run_id, messages),
-                language=normalize_language(language),
-                model=self.tool_selection_model,
+        with observe_preparation(
+            run_id, "tool_selection", "工具目录与选择策略准备结束",
+            aggregate_phase="tool_selection_prepare_wall",
+        ):
+            catalog_tools = await self.tool_catalog.list_tools(run_id=run_id)
+            catalog_tools = tools_for_invocation_mode(
+                catalog_tools, command.invocation_mode
             )
-        )
+            catalog_tools = await tools_for_model_inputs(
+                catalog_tools,
+                self.model,
+                command.config.model_bindings.get("primary", "primary"),
+            )
+            await self.tool_selection_policy.prepare(
+                ToolSelectionPrepareContext(
+                    run_id=run_id,
+                    tools=catalog_tools,
+                    messages=await self._windowed_ledger(command, run_id, messages),
+                    language=normalize_language(language),
+                    model=self.tool_selection_model,
+                )
+            )
         self._prepared_tool_selection_runs.add(run_id)
 
     async def _windowed_ledger(self, command, run_id, messages):
@@ -824,8 +835,19 @@ class AgentLoopEngine:
     async def resume(self, run_id: str, context: RequestContext) -> RunSnapshot:
         return await self.resume_coordinated(run_id, context)
 
+    async def _load_interrupted_run(self, run_id):
+        store = self.runtime.session_store
+        read_state = getattr(store, "read_interrupted_run_recovery_state", None)
+        recovered = await read_state(run_id) if callable(read_state) else None
+        run = recovered.run if recovered is not None else await self.runtime.get_run(run_id)
+        self._assert_resolved_spec_compatible(run.resolved_spec_hash)
+        if run.state not in {RunState.RUNNING, RunState.SUSPEND_REQUESTED}:
+            return run, None, recovered
+        command = recovered.command if recovered is not None else await store.get_start_command(run_id)
+        return run, command, recovered
+
     async def recover_interrupted(
-        self, run_id: str, context: RequestContext
+        self, run_id: str, context: RequestContext, *, loaded=None
     ) -> RunSnapshot | None:
         """Recover durable loop state without replaying completed side effects.
 
@@ -834,13 +856,9 @@ class AgentLoopEngine:
         """
 
         store = self.runtime.session_store
-        read_state = getattr(store, "read_interrupted_run_recovery_state", None)
-        recovered = await read_state(run_id) if callable(read_state) else None
-        run = recovered.run if recovered is not None else await self.runtime.get_run(run_id)
-        self._assert_resolved_spec_compatible(run.resolved_spec_hash)
+        run, command, recovered = loaded if loaded is not None else await self._load_interrupted_run(run_id)
         if run.state not in {RunState.RUNNING, RunState.SUSPEND_REQUESTED}:
             return run
-        command = recovered.command if recovered is not None else await store.get_start_command(run_id)
         if command is None:
             raise self._conflict("run.header_not_found", "interrupted Run has no Start command")
         start_command = command
@@ -1296,7 +1314,8 @@ class AgentLoopEngine:
         return False
 
     async def resume_coordinated(
-        self, run_id: str, context: RequestContext
+        self, run_id: str, context: RequestContext, *,
+        run: RunSnapshot | None = None, start_command: StartRun | None = None,
     ) -> RunSnapshot:
         """Restore a suspended Loop and finish its pending barrier before driving.
 
@@ -1305,7 +1324,7 @@ class AgentLoopEngine:
         reconciled or manually resolved and must never be blindly replayed.
         """
 
-        run = await self.runtime.get_run(run_id)
+        run = run if run is not None else await self.runtime.get_run(run_id)
         if run.state != RunState.RESUMING or run.suspension_id is None:
             raise self._conflict(
                 "loop.run_not_resuming", "run must be resuming with a suspension"
@@ -1347,7 +1366,7 @@ class AgentLoopEngine:
         self.tool_selection_policy.restore_expanded_tools(
             run_id, state.expanded_tool_names
         )
-        command = await self.runtime.session_store.get_start_command(run_id)
+        command = start_command if start_command is not None else await self.runtime.session_store.get_start_command(run_id)
         command = with_session_context(command, run.session_id)
         context = self._context_for_command(context, command)
         await self._prepare_self_configuration(run_id, context)
@@ -3647,10 +3666,6 @@ class AgentLoopEngine:
                 execution.cancel()
                 await asyncio.gather(execution, return_exceptions=True)
 
-    @staticmethod
-    def _log_tool_exception(exc, run, call, turn_id, step_id) -> None:
-        """Optional observer hook; execution never depends on logging."""
-
     def _apply_tool_expansion(self, call, result) -> None:
         if result.error is None and call.tool_name == "tool_expand_tools":
             requested_names = call.arguments.get("tool_names")
@@ -3992,6 +4007,21 @@ class AgentLoopEngine:
         self, run, call, context, turn_id, step_id=None, state=None, *,
         definition: ToolDefinition,
     ) -> tuple[RunSnapshot, ToolExecutionResult | None]:
+        observer = current_agent_observation(run.run_id)
+        if observer is None:
+            return await self._execute_tool_and_capture_result(
+                run, call, context, turn_id, step_id, state, definition=definition,
+            )
+        return await observer._observe_tool_call(
+            run, call, context, turn_id, step_id, state,
+            body=partial(self._execute_tool_and_capture_result, definition=definition),
+        )
+
+    async def _execute_tool_and_capture_result(
+        self, run, call, context, turn_id, step_id=None, state=None, *,
+        definition: ToolDefinition,
+    ) -> tuple[RunSnapshot, ToolExecutionResult | None]:
+        observer = current_agent_observation(run.run_id)
         try:
             run, result = await self._execute_tool_with_control(
                 run, call, context, definition=definition, state=state
@@ -4017,7 +4047,8 @@ class AgentLoopEngine:
             # The batch owner drains every sibling before releasing resources.
             raise
         except SageV2Error as exc:
-            self._log_tool_exception(exc, run, call, turn_id, step_id)
+            if observer is not None:
+                observer._log_tool_exception(exc, run, call, turn_id, step_id)
             localized = localize_error(exc.info, context.language)
             result = ToolExecutionResult(
                 tool_call_id=call.tool_call_id,
@@ -4026,7 +4057,8 @@ class AgentLoopEngine:
                 error=localized,
             )
         except Exception as exc:
-            self._log_tool_exception(exc, run, call, turn_id, step_id)
+            if observer is not None:
+                observer._log_tool_exception(exc, run, call, turn_id, step_id)
             localized = localize_error(
                 RuntimeErrorInfo(
                     code="tool.provider_error",
@@ -4859,141 +4891,142 @@ class AgentLoopEngine:
     ) -> tuple[RunSnapshot, ToolExecutionResult]:
         """Commit and return the same normalized result used by the model ledger."""
 
-        if result.error is not None:
-            localized = localize_error(result.error, context.language)
-            content = result.content
-            if not content:
-                content = (TextBlock(text=error_diagnostic_message(localized)),)
-            elif (
-                result.metadata.get("tool_result_received") is not True
-                and isinstance(content[0], TextBlock)
-                and content[0].text == result.error.message
-            ):
-                # Recover details from generated summaries (also on resume),
-                # preserving additional provider/user feedback blocks.
-                content = (
-                    content[0].model_copy(
-                        update={"text": error_diagnostic_message(localized)}
-                    ),
-                    *content[1:],
-                )
-            result = result.model_copy(
-                update={
-                    "error": localized,
-                    "content": content,
-                }
-            )
-
-        if self.tool_result_processor is not None:
-            try:
-                processed = await self.tool_result_processor.process(
-                    result,
-                    call=call,
-                    context=context,
-                    runtime=self.tool_result_runtime,
-                )
-                if (
-                    not isinstance(processed, ToolExecutionResult)
-                    or processed.tool_call_id != result.tool_call_id
-                    or processed.operation_id != result.operation_id
-                    or processed.error != result.error
+        with measure_framework_phase("tool_result_settlement_wall"):
+            if result.error is not None:
+                localized = localize_error(result.error, context.language)
+                content = result.content
+                if not content:
+                    content = (TextBlock(text=error_diagnostic_message(localized)),)
+                elif (
+                    result.metadata.get("tool_result_received") is not True
+                    and isinstance(content[0], TextBlock)
+                    and content[0].text == result.error.message
                 ):
-                    raise ValueError(
-                        "Tool result processor changed the execution identity or result contract"
+                    # Recover details from generated summaries (also on resume),
+                    # preserving additional provider/user feedback blocks.
+                    content = (
+                        content[0].model_copy(
+                            update={"text": error_diagnostic_message(localized)}
+                        ),
+                        *content[1:],
                     )
-                result = processed
-            except Exception as exc:
-                if isinstance(exc, SageV2Error) and self._unsafe_tool_runtime_error(
-                    exc.info
-                ):
-                    raise
                 result = result.model_copy(
                     update={
-                        "content": (
-                            *result.content,
-                            TextBlock(
-                                text=(
-                                    "The tool execution result is preserved, but result post-processing failed. "
-                                    "Use the original result or inspect its outputs; do not repeat the operation just to format its result."
-                                )
-                            ),
-                        ),
-                        "metadata": {
-                            **result.metadata,
-                            "result_processing_error": type(exc).__name__,
-                        },
+                        "error": localized,
+                        "content": content,
                     }
                 )
 
-        if result.error is not None:
-            command = await self.runtime.session_store.get_start_command(run.run_id)
-            if command.config.autonomous_error_recovery:
-                from sagents.v2.agent.autonomous_recovery import with_recovery_feedback
+            if self.tool_result_processor is not None:
+                try:
+                    processed = await self.tool_result_processor.process(
+                        result,
+                        call=call,
+                        context=context,
+                        runtime=self.tool_result_runtime,
+                    )
+                    if (
+                        not isinstance(processed, ToolExecutionResult)
+                        or processed.tool_call_id != result.tool_call_id
+                        or processed.operation_id != result.operation_id
+                        or processed.error != result.error
+                    ):
+                        raise ValueError(
+                            "Tool result processor changed the execution identity or result contract"
+                        )
+                    result = processed
+                except Exception as exc:
+                    if isinstance(exc, SageV2Error) and self._unsafe_tool_runtime_error(
+                        exc.info
+                    ):
+                        raise
+                    result = result.model_copy(
+                        update={
+                            "content": (
+                                *result.content,
+                                TextBlock(
+                                    text=(
+                                        "The tool execution result is preserved, but result post-processing failed. "
+                                        "Use the original result or inspect its outputs; do not repeat the operation just to format its result."
+                                    )
+                                ),
+                            ),
+                            "metadata": {
+                                **result.metadata,
+                                "result_processing_error": type(exc).__name__,
+                            },
+                        }
+                    )
 
-                result = with_recovery_feedback(result)
+            if result.error is not None:
+                command = await self.runtime.session_store.get_start_command(run.run_id)
+                if command.config.autonomous_error_recovery:
+                    from sagents.v2.agent.autonomous_recovery import with_recovery_feedback
 
-        item_id = new_id("item")
-        status = (
-            ItemStatus.DECLINED
-            if declined
-            else ItemStatus.FAILED
-            if result.error is not None
-            else ItemStatus.COMPLETED
-        )
-        item = self._item(
-            item_id,
-            run.run_id,
-            turn_id,
-            step_id,
-            ToolResultItemData(
-                tool_call_id=call.tool_call_id,
-                content=result.content,
-                error=result.error,
-                metadata={
-                    key: value
-                    for key, value in result.metadata.items()
-                    if key != "followup_user_message"
-                },
-            ),
-            status=status,
-        )
-        event_type = event_type_override or (
-            "tool.call.cancelled"
-            if declined
-            else "tool.call.failed"
-            if result.error is not None
-            else "tool.call.succeeded"
-        )
-        run = await self._commit_running(
-            run,
-            context,
-            (
-                EventDraft(
-                    type=event_type,
-                    turn_id=turn_id,
-                    step_id=step_id,
-                    data=ToolEventData(
-                        tool_call_id=call.tool_call_id,
-                        tool_name=call.tool_name,
-                        state=status.value,
-                        operation_id=call.operation_id,
-                        idempotency_key=call.idempotency_key,
-                        result_item_id=item_id,
-                        error=result.error,
+                    result = with_recovery_feedback(result)
+
+            item_id = new_id("item")
+            status = (
+                ItemStatus.DECLINED
+                if declined
+                else ItemStatus.FAILED
+                if result.error is not None
+                else ItemStatus.COMPLETED
+            )
+            item = self._item(
+                item_id,
+                run.run_id,
+                turn_id,
+                step_id,
+                ToolResultItemData(
+                    tool_call_id=call.tool_call_id,
+                    content=result.content,
+                    error=result.error,
+                    metadata={
+                        key: value
+                        for key, value in result.metadata.items()
+                        if key != "followup_user_message"
+                    },
+                ),
+                status=status,
+            )
+            event_type = event_type_override or (
+                "tool.call.cancelled"
+                if declined
+                else "tool.call.failed"
+                if result.error is not None
+                else "tool.call.succeeded"
+            )
+            run = await self._commit_running(
+                run,
+                context,
+                (
+                    EventDraft(
+                        type=event_type,
+                        turn_id=turn_id,
+                        step_id=step_id,
+                        data=ToolEventData(
+                            tool_call_id=call.tool_call_id,
+                            tool_name=call.tool_name,
+                            state=status.value,
+                            operation_id=call.operation_id,
+                            idempotency_key=call.idempotency_key,
+                            result_item_id=item_id,
+                            error=result.error,
+                        ),
                     ),
+                    EventDraft(
+                        type="item.completed",
+                        turn_id=turn_id,
+                        step_id=step_id,
+                        item_id=item_id,
+                        data=ItemEventData(operation="completed", item=item),
+                    ),
+                    *self._followup_user_message_drafts(run, (result,), turn_id, step_id),
                 ),
-                EventDraft(
-                    type="item.completed",
-                    turn_id=turn_id,
-                    step_id=step_id,
-                    item_id=item_id,
-                    data=ItemEventData(operation="completed", item=item),
-                ),
-                *self._followup_user_message_drafts(run, (result,), turn_id, step_id),
-            ),
-            expected_states=expected_states,
-        )
-        return run, result
+                expected_states=expected_states,
+            )
+            return run, result
 
     async def _suspend_for_tool_uncertainty(
         self,
@@ -5559,65 +5592,66 @@ class AgentLoopEngine:
         self, run, context, drafts, *, expected_states=None, recovery_state=None,
         ledger_digest: str | None = None,
     ) -> RunSnapshot:
-        snapshot = None
-        if self._checkpoint_skills and self.skill_loader is not None:
-            from sagents.v2.contracts.events import SkillStateEventData
+        with observe_state_commit(run, drafts):
+            snapshot = None
+            if self._checkpoint_skills and self.skill_loader is not None:
+                from sagents.v2.contracts.events import SkillStateEventData
 
-            snapshot = await self.skill_loader.snapshot_run(run.run_id)
-            if snapshot != self._last_skill_states.get(run.run_id):
+                snapshot = await self.skill_loader.snapshot_run(run.run_id)
+                if snapshot != self._last_skill_states.get(run.run_id):
+                    drafts = (
+                        *drafts,
+                        EventDraft(
+                            type="skill.state", data=SkillStateEventData(state=snapshot)
+                        ),
+                    )
+            checkpoint = None
+            if recovery_state is not None:
+                if snapshot is not None:
+                    recovery_state = recovery_state.model_copy(
+                        update={"skill_state": snapshot}
+                    )
+                with measure_framework_phase("agent_checkpoint_encode"):
+                    encoded = await self._checkpoint_history.encode(
+                        run.session_id, recovery_state.model_copy(update={"execution_checkpoint": True}), context,
+                        ledger_digest=ledger_digest or self._ledger_digest(recovery_state.messages),
+                    )
+                checkpoint = Checkpoint(
+                    checkpoint_id=new_id("checkpoint"),
+                    checkpoint_codec_version=AgentLoopCheckpointCodec.version,
+                    session_id=run.session_id,
+                    run_id=run.run_id,
+                    run_sequence=run.last_run_sequence + len(drafts) + 1,
+                    session_revision=run.accepted_session_revision,
+                    state=encoded,
+                    resolved_spec_hash=run.resolved_spec_hash,
+                    created_at=self.clock(),
+                )
                 drafts = (
                     *drafts,
                     EventDraft(
-                        type="skill.state", data=SkillStateEventData(state=snapshot)
+                        type="checkpoint.committed",
+                        turn_id=recovery_state.turn_id,
+                        data=CheckpointEventData(
+                            checkpoint_id=checkpoint.checkpoint_id,
+                            checkpoint_codec_version=checkpoint.checkpoint_codec_version,
+                            run_sequence=checkpoint.run_sequence,
+                            session_revision=checkpoint.session_revision,
+                        ),
                     ),
                 )
-        checkpoint = None
-        if recovery_state is not None:
+            committed = await self.lifecycle.commit(
+                run,
+                expected_states=expected_states or {RunState.RUNNING},
+                new_state=run.state,
+                drafts=drafts,
+                context=context,
+                idempotency_key=new_id("loop_commit"),
+                checkpoint=checkpoint,
+            )
             if snapshot is not None:
-                recovery_state = recovery_state.model_copy(
-                    update={"skill_state": snapshot}
-                )
-            with measure_framework_phase("agent_checkpoint_encode"):
-                encoded = await self._checkpoint_history.encode(
-                    run.session_id, recovery_state.model_copy(update={"execution_checkpoint": True}), context,
-                    ledger_digest=ledger_digest or self._ledger_digest(recovery_state.messages),
-                )
-            checkpoint = Checkpoint(
-                checkpoint_id=new_id("checkpoint"),
-                checkpoint_codec_version=AgentLoopCheckpointCodec.version,
-                session_id=run.session_id,
-                run_id=run.run_id,
-                run_sequence=run.last_run_sequence + len(drafts) + 1,
-                session_revision=run.accepted_session_revision,
-                state=encoded,
-                resolved_spec_hash=run.resolved_spec_hash,
-                created_at=self.clock(),
-            )
-            drafts = (
-                *drafts,
-                EventDraft(
-                    type="checkpoint.committed",
-                    turn_id=recovery_state.turn_id,
-                    data=CheckpointEventData(
-                        checkpoint_id=checkpoint.checkpoint_id,
-                        checkpoint_codec_version=checkpoint.checkpoint_codec_version,
-                        run_sequence=checkpoint.run_sequence,
-                        session_revision=checkpoint.session_revision,
-                    ),
-                ),
-            )
-        committed = await self.lifecycle.commit(
-            run,
-            expected_states=expected_states or {RunState.RUNNING},
-            new_state=run.state,
-            drafts=drafts,
-            context=context,
-            idempotency_key=new_id("loop_commit"),
-            checkpoint=checkpoint,
-        )
-        if snapshot is not None:
-            self._last_skill_states[run.run_id] = snapshot
-        return committed
+                self._last_skill_states[run.run_id] = snapshot
+            return committed
 
     def _item(
         self, item_id, run_id, turn_id, step_id, data, status=ItemStatus.COMPLETED

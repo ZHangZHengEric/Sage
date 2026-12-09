@@ -219,7 +219,7 @@ class AgentCompositionFactory:
         trace_sink=None,
         log_sink=None,
         performance=None,
-    ) -> AgentLoopEngine:
+    ) -> AgentLoopEngine | ObservedRunDriver:
         """Build the pure Loop, adding the host observability adapter when selected."""
 
         from sagents.v2.tool.selection import ToolSearchPolicy
@@ -374,7 +374,7 @@ class AgentCompositionFactory:
         trace_sink=None,
         log_sink=None,
         performance=None,
-    ) -> AgentLoopEngine:
+    ) -> AgentLoopEngine | ObservedRunDriver:
         """Compose a loop through the same policy/context boundary for every host.
 
         Explicit context providers replace the default provider order. Completion

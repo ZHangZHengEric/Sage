@@ -801,6 +801,38 @@ async def test_otlp_trace_sink_maps_spans_when_sdk_is_installed():
 
 
 @pytest.mark.asyncio
+async def test_interrupted_driver_observes_the_recovered_segment(monkeypatch):
+    from sagents.v2.agent.observed import ObservedRunDriver
+    from sagents.v2.tool.plugins.ephemeral import InMemoryToolCatalog, InMemoryToolExecutor
+    from tests.sagents.v2.test_agent_loop_matrix import CONTEXT, completed, setup_loop
+
+    runtime, handle, initial, _ = await setup_loop(ScriptedModelProvider(()))
+
+    async def stop_before_inference(run, *args, **kwargs):
+        return run
+
+    monkeypatch.setattr(initial, "_drive", stop_before_inference)
+    assert (await initial.execute(handle.run_id, CONTEXT)).state == RunState.RUNNING
+
+    traces, logs = _CapturingTraceSink(), _CapturingLogSink()
+    recovered = ObservedRunDriver(
+        runtime=runtime,
+        model=ScriptedModelProvider((ScriptedModelStep(events=(completed("recovered"),)),)),
+        tool_catalog=InMemoryToolCatalog(()),
+        tool_executor=InMemoryToolExecutor({}, {}),
+        log_sink=logs,
+        trace_sink=traces,
+    )
+    result = await recovered.recover_interrupted(handle.run_id, CONTEXT)
+    assert result is not None and result.state == RunState.COMPLETED
+    segments = [span for span in traces.ended if span.name == "agent.run"]
+    assert len(segments) == 1 and segments[0].attributes["resumed"] is True
+    assert [record.event for record in logs.records if record.event.startswith("agent.run.")] == [
+        "agent.run.started", "agent.run.completed",
+    ]
+
+
+@pytest.mark.asyncio
 async def test_loop_emits_execution_scoped_run_model_and_tool_spans(monkeypatch):
 
     from tests.sagents.v2.test_agent_loop_matrix import (
@@ -830,14 +862,14 @@ async def test_loop_emits_execution_scoped_run_model_and_tool_spans(monkeypatch)
     )
     _, handle, loop, executor = await setup_loop(model, trace_sink=traces, log_sink=logs)
     response_state_calls = 0
-    state_after_response = loop._state_after_model_response
+    state_after_response = loop.engine._state_after_model_response
 
     def count_response_state(*args, **kwargs):
         nonlocal response_state_calls
         response_state_calls += 1
         return state_after_response(*args, **kwargs)
 
-    monkeypatch.setattr(loop, "_state_after_model_response", count_response_state)
+    monkeypatch.setattr(loop.engine, "_state_after_model_response", count_response_state)
     result = await loop.execute(handle.run_id, CONTEXT)
 
     assert result.state.value == "completed"
@@ -1148,7 +1180,9 @@ async def test_forked_child_run_joins_parent_execution_trace():
         return run
 
     snapshot = await parent_loop._observe_run(
-        parent.run_id, context, resumed=False, body=parent_body
+        await runtime.get_run(parent.run_id),
+        await runtime.session_store.get_start_command(parent.run_id),
+        context, resumed=False, body=parent_body
     )
     child_runs = [span for span in traces.started if span.name == "agent.run"]
     assert snapshot.session_id == parent.session_id

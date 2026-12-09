@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from contextlib import nullcontext
+from contextvars import ContextVar
 from functools import partial
 from typing import Any, cast
 from sagents.v2.contracts.common import utc_now
 
-from sagents.v2.agent.engine import AgentLoopEngine
 from sagents.v2.agent.step_request import DefaultAgentStepRequestBuilder
 from sagents.v2.model.middleware.recording import bind_model_trace_session
 from sagents.v2.runtime.observability.performance.recording import PerformanceRecorder, RunTimingStage
@@ -38,7 +39,38 @@ from sagents.v2.runtime.observability.traces import (
     new_trace_id,
     current_trace_context,
 )
-from sagents.v2.tool.contracts import ToolDefinition
+
+
+_active_observation: ContextVar[tuple[str, ObservedRunDriver] | None] = ContextVar(
+    "agent_run_observation", default=None,
+)
+
+
+def current_agent_observation(run_id):
+    active = _active_observation.get()
+    return active[1] if active is not None and active[0] == run_id else None
+
+
+def observe_preparation(run_id, phase, message, *, aggregate_phase=None, **scope):
+    observation = current_agent_observation(run_id)
+    return log_duration(
+        observation._structured_logger() if observation is not None else None,
+        "agent.preparation.completed", message, run_id=run_id,
+        attributes={"phase": phase}, aggregate_phase=aggregate_phase, **scope,
+    ) if observation is not None else nullcontext()
+
+
+def observe_state_commit(run, drafts):
+    observation = current_agent_observation(run.run_id)
+    if observation is None:
+        return nullcontext()
+    logger = observation._structured_logger()
+    return log_duration(
+        logger, "agent.state.commit", "Agent 状态提交结束",
+        run_id=run.run_id, session_id=run.session_id,
+        aggregate_phase="agent_state_commit",
+        attributes={"event_types": [draft.type for draft in drafts], "revision": run.revision},
+    )
 
 
 def _run_outcome_observation(
@@ -100,7 +132,7 @@ class _ObservedStepRequestBuilder:
             return await self.builder.prepare(**kwargs)
 
 
-class ObservedRunDriver(AgentLoopEngine):
+class ObservedRunDriver:
     """Project Agent Run and logical Tool-call lifecycles to host-owned sinks."""
 
     def __init__(
@@ -111,18 +143,21 @@ class ObservedRunDriver(AgentLoopEngine):
         performance: PerformanceRecorder | None = None,
         **engine_dependencies: Any,
     ) -> None:
-        super().__init__(**engine_dependencies)
+        from sagents.v2.agent.engine import AgentLoopEngine
+
+        self.engine = AgentLoopEngine(**engine_dependencies)
+        self.runtime = self.engine.runtime
         self._observed_trace_sink = trace_sink
         self._observed_log_sink = log_sink
         self._performance = performance
         if log_sink is not None:
-            self.context_assembler = _ObservedContextAssembler(
-                self.context_assembler, self._structured_logger()
+            self.engine.context_assembler = _ObservedContextAssembler(
+                self.engine.context_assembler, self._structured_logger()
             )
-            builder = self.step_request_builder
+            builder = self.engine.step_request_builder
             if isinstance(builder, DefaultAgentStepRequestBuilder):
-                cast(DefaultAgentStepRequestBuilder, builder).context_assembler = self.context_assembler
-            self.step_request_builder = _ObservedStepRequestBuilder(
+                cast(DefaultAgentStepRequestBuilder, builder).context_assembler = self.engine.context_assembler
+            self.engine.step_request_builder = _ObservedStepRequestBuilder(
                 builder, self._structured_logger()
             )
 
@@ -137,45 +172,9 @@ class ObservedRunDriver(AgentLoopEngine):
                 run.session_id, run.run_id, event, segment, utc_now(), **fields,
             ))
 
-    async def _prepare_self_configuration(self, run_id, context):
-        if self.self_configuration is None:
-            return await super()._prepare_self_configuration(run_id, context)
-        with log_duration(self._structured_logger(), "agent.preparation.completed", "Agent 自配置准备结束",
-                          run_id=run_id, attributes={"phase": "self_configuration"}):
-            return await super()._prepare_self_configuration(run_id, context)
-
-    async def _initialize_skills(self, run, command, context):
-        if not self.preload_skills:
-            return await super()._initialize_skills(run, command, context)
-        with log_duration(self._structured_logger(), "agent.preparation.completed", "技能预加载结束",
-                          run_id=run.run_id, session_id=run.session_id, attributes={"phase": "skill_preloads"}):
-            return await super()._initialize_skills(run, command, context)
-
-    async def _prepare_tool_selection(self, *, command, run_id, messages, language):
-        if run_id in self._prepared_tool_selection_runs:
-            return
-        with log_duration(self._structured_logger(), "agent.preparation.completed", "工具目录与选择策略准备结束",
-                          aggregate_phase="tool_selection_prepare_wall",
-                          run_id=run_id, attributes={"phase": "tool_selection"}):
-            return await super()._prepare_tool_selection(
-                command=command, run_id=run_id, messages=messages, language=language
-            )
-
-    async def _commit_running(self, run, context, drafts, **kwargs):
-        with log_duration(self._structured_logger(), "agent.state.commit", "Agent 状态提交结束",
-                          run_id=run.run_id, session_id=run.session_id,
-                          aggregate_phase="agent_state_commit",
-                          attributes={"event_types": [draft.type for draft in drafts], "revision": run.revision}):
-            return await super()._commit_running(run, context, drafts, **kwargs)
-
-    async def _commit_tool_result(self, *args, **kwargs):
-        with measure_framework_phase("tool_result_settlement_wall"):
-            return await super()._commit_tool_result(*args, **kwargs)
-
-    async def _root_session_id(self, session_id: str) -> str:
-        return await resolve_root_session_id(
-            self.runtime.session_store.get_session, session_id
-        )
+    @property
+    def delegated_run_controller(self):
+        return self.engine.delegated_run_controller
 
     @staticmethod
     def _user_input_preview(command: StartRun) -> str:
@@ -194,26 +193,48 @@ class ObservedRunDriver(AgentLoopEngine):
         ).strip()
 
     async def execute(self, run_id: str, context: RequestContext) -> RunSnapshot:
-        return await self._observe_run(
-            run_id, context, resumed=False, body=super().execute
+        return await self._drive(
+            run_id, context, resumed=False, body=self.engine.execute_coordinated,
         )
 
     async def resume(self, run_id: str, context: RequestContext) -> RunSnapshot:
-        return await self._observe_run(
-            run_id, context, resumed=True, body=super().resume
+        return await self._drive(
+            run_id, context, resumed=True, body=self.engine.resume_coordinated,
         )
 
-    async def _observe_run(self, run_id, context, *, resumed, body):
+    async def recover_interrupted(self, run_id: str, context: RequestContext) -> RunSnapshot | None:
+        loaded = await self.engine._load_interrupted_run(run_id)
+        run, command, _ = loaded
+        recover = partial(self.engine.recover_interrupted, loaded=loaded)
+        if command is None:
+            return await recover(run_id, context)
+        return await self._observe_run(run, command, context, resumed=True, body=recover)
+
+    async def _drive(self, run_id, context, *, resumed, body):
         try:
-            run = await self.runtime.get_run(run_id)
-            command = await self.runtime.session_store.get_start_command(run_id)
+            with measure_framework_phase("observation_run"):
+                run = await self.runtime.get_run(run_id)
+                command = await self.runtime.session_store.get_start_command(run_id)
         except Exception:
             return await body(run_id, context)
+        return await self._observe_run(
+            run, command, context, resumed=resumed, body=partial(body, run=run, start_command=command),
+        )
+
+    async def _observe_run(self, run, command, context, *, resumed, body):
+        run_id = run.run_id
+        get_session = self.runtime.session_store.get_session
         try:
-            session = await self.runtime.session_store.get_session(run.session_id)
+            session = await get_session(run.session_id)
         except Exception:
             session = None
-        root_session_id = await self._root_session_id(run.session_id)
+
+        async def read_session(session_id):
+            if session_id == run.session_id and session is not None:
+                return session
+            return await get_session(session_id)
+
+        root_session_id = await resolve_root_session_id(read_session, run.session_id)
         tracer = StructuredTracer(
             self._observed_trace_sink,
             "agent",
@@ -271,6 +292,7 @@ class ObservedRunDriver(AgentLoopEngine):
             self._observed_trace_sink is not None
             and getattr(self._observed_trace_sink, "content_mode", "redacted") != "metadata"
         )
+        observation_token = _active_observation.set((run_id, self))
         try:
             with (
                 structured_log_context(**correlation, run_id=run.run_id, session_id=run.session_id),
@@ -280,19 +302,12 @@ class ObservedRunDriver(AgentLoopEngine):
                 ) as phases,
                 bind_model_trace_session(run.run_id, run.session_id),
             ):
-                snapshot = await body(
-                    run_id,
-                    context.model_copy(
-                        update={
-                            "trace": context.trace.model_copy(
-                                update={
-                                    "trace_id": handle.span.trace_id,
-                                    "span_id": handle.span.span_id,
-                                }
-                            ),
-                        }
-                    ),
-                )
+                trace_context = context.model_copy(update={
+                    "trace": context.trace.model_copy(update={
+                        "trace_id": handle.span.trace_id, "span_id": handle.span.span_id,
+                    }),
+                })
+                snapshot = await body(run_id, trace_context)
         except BaseException as exc:
             self._record_stage(run, "agent.run.failed", segment)
             handle.end(TraceStatus.ERROR, error=exc)
@@ -306,6 +321,12 @@ class ObservedRunDriver(AgentLoopEngine):
                     **correlation,
                 )
             raise
+        finally:
+            _active_observation.reset(observation_token)
+        if snapshot is None:
+            handle.end(TraceStatus.UNSET, attributes={"outcome": "recovery_unavailable"})
+            self._record_stage(run, "agent.run.stopped", segment)
+            return None
         status, event, message, log_method = _run_outcome_observation(snapshot.state)
         self._record_stage(run, event, segment, state=snapshot.state.value)
         summary_attributes = {"run_state": snapshot.state.value, **framework_phase_attributes(phases)}
@@ -356,20 +377,6 @@ class ObservedRunDriver(AgentLoopEngine):
             },
         )
 
-
-    async def _capture_tool_execution(
-        self, run, call, context, turn_id, step_id=None, state=None, *,
-        definition: ToolDefinition,
-    ):
-        return await self._observe_tool_call(
-            run,
-            call,
-            context,
-            turn_id,
-            step_id=step_id,
-            state=state,
-            body=partial(super()._capture_tool_execution, definition=definition),
-        )
 
     async def _observe_tool_call(
         self, run, call, context, turn_id, step_id=None, state=None, *, body

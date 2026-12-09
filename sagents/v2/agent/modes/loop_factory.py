@@ -94,9 +94,10 @@ class ModeAwareAgentLoopFactory:
                 loop = value[0] if isinstance(value, tuple) else value
                 # Keep the admitted composition identity. An explicitly composed
                 # Team owns its controller for its own direct roster and recovery.
-                loop.expected_resolved_spec_hash = self.resolved_spec_hash
+                engine = loop.engine if isinstance(loop, ObservedRunDriver) else loop
+                engine.expected_resolved_spec_hash = self.resolved_spec_hash
                 if not descriptor.is_declared_team:
-                    loop.delegated_run_controller = self.child_executor
+                    engine.delegated_run_controller = self.child_executor
                 return value
             return self.create_loop(descriptor, run_id)
 
@@ -109,7 +110,7 @@ class ModeAwareAgentLoopFactory:
             run_config_resolver=child_run_config_resolver,
         )
 
-    def create_loop(self, descriptor: AgentDescriptor, run_id: str) -> AgentLoopEngine:
+    def create_loop(self, descriptor: AgentDescriptor, run_id: str) -> AgentLoopEngine | ObservedRunDriver:
         """Add delegation tools only for multi-agent modes, then build one Loop."""
 
         catalogs: list[ToolCatalog] = [
@@ -158,8 +159,9 @@ class ModeAwareAgentLoopFactory:
                 if close is not None:
                     close()
                 raise RuntimeError("async loop composers require create_loop_async()")
-            loop.delegated_run_controller = self.child_executor
-            loop.expected_resolved_spec_hash = self.resolved_spec_hash
+            engine = loop.engine if isinstance(loop, ObservedRunDriver) else loop
+            engine.delegated_run_controller = self.child_executor
+            engine.expected_resolved_spec_hash = self.resolved_spec_hash
             return loop
         engine_type = (
             ObservedRunDriver
@@ -192,7 +194,7 @@ class ModeAwareAgentLoopFactory:
 
     async def create_loop_async(
         self, descriptor: AgentDescriptor, run_id: str
-    ) -> AgentLoopEngine:
+    ) -> AgentLoopEngine | ObservedRunDriver:
         """Compose a loop while allowing an async host composition callback."""
 
         catalogs: list[ToolCatalog] = [
@@ -230,7 +232,8 @@ class ModeAwareAgentLoopFactory:
             loop = self.loop_composer(descriptor, run_id, catalog, executor)
             if inspect.isawaitable(loop):
                 loop = await loop
-            loop.delegated_run_controller = self.child_executor
-            loop.expected_resolved_spec_hash = self.resolved_spec_hash
+            engine = loop.engine if isinstance(loop, ObservedRunDriver) else loop
+            engine.delegated_run_controller = self.child_executor
+            engine.expected_resolved_spec_hash = self.resolved_spec_hash
             return loop
         return self.create_loop(descriptor, run_id)
