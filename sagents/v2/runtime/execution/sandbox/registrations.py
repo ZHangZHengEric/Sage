@@ -6,6 +6,7 @@ import importlib.util
 
 from sagents.v2.runtime.execution.sandbox import (
     CubeVolumeSandboxProvider,
+    FlooSandboxProvider,
     InMemorySandboxProvider,
     LocalWorkspaceSandboxProvider,
 )
@@ -135,6 +136,46 @@ def register_sandbox_plugins(registry: ExtensionRegistry) -> None:
                 "volume_driver": {"type": "string"},
             },
             "required": ["verification_key", "api_url", "template_id", "proxy_node_ip"],
+            "additionalProperties": False,
+        },
+        capabilities={
+            "supports_snapshot": False,
+            "supports_reconnect": False,
+            "supports_secret_injection": False,
+            "supports_terminal_purge": True,
+        },
+    )
+
+    register_plugin(
+        registry,
+        FlooSandboxProvider,
+        "execution.sandbox",
+        lambda context, dependencies: FlooSandboxProvider(
+            _bytes(context.config["verification_key"]),
+            # Hosts supply the Floo API key as FLOO_KEY; the floo-sandbox
+            # SDK reads it as FLOO_API_KEY and the provider bridges the two.
+            api_key=context.config.get("api_key"),
+            app_name=context.config.get("app_name", "sage-sandbox"),
+        ),
+        scopes={ExtensionScope.PROCESS},
+        api_version="3",
+        version="3.0.0",
+        availability=ExtensionAvailability(
+            available=importlib.util.find_spec("floo_sandbox") is not None,
+            reason=(
+                None
+                if importlib.util.find_spec("floo_sandbox") is not None
+                else "optional floo-sandbox>=0.2.0 package is not installed"
+            ),
+        ),
+        config_schema={
+            "type": "object",
+            "properties": {
+                "verification_key": {},
+                "api_key": {"type": "string", "writeOnly": True},
+                "app_name": {"type": "string", "minLength": 1},
+            },
+            "required": ["verification_key"],
             "additionalProperties": False,
         },
         capabilities={
