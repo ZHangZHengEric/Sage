@@ -6,6 +6,7 @@ if TYPE_CHECKING:
     from sagents.v2.runtime.execution.sandbox.plugins.ephemeral import InMemorySandboxProvider as InMemorySandboxProvider
     from sagents.v2.runtime.execution.sandbox.plugins.local import LocalWorkspaceSandboxProvider as LocalWorkspaceSandboxProvider
     from sagents.v2.runtime.execution.sandbox.plugins.cube import CubeVolumeSandboxProvider as CubeVolumeSandboxProvider
+    from sagents.v2.runtime.execution.sandbox.plugins.floo import FlooSandboxProvider as FlooSandboxProvider
     from sagents.v2.runtime.execution.sandbox.grants import SandboxGrantIssuer as SandboxGrantIssuer
 
 
@@ -60,6 +61,10 @@ _LAZY_EXPORTS = {
         "sagents.v2.runtime.execution.sandbox.plugins.cube",
         "CubeVolumeSandboxProvider",
     ),
+    "FlooSandboxProvider": (
+        "sagents.v2.runtime.execution.sandbox.plugins.floo",
+        "FlooSandboxProvider",
+    ),
     "SandboxGrantIssuer": (
         "sagents.v2.runtime.execution.sandbox.grants",
         "SandboxGrantIssuer",
@@ -75,6 +80,7 @@ __all__ = [
     "LifecyclePolicy",
     "LocalWorkspaceSandboxProvider",
     "CubeVolumeSandboxProvider",
+    "FlooSandboxProvider",
     "NetworkMode",
     "NetworkPolicy",
     "NetworkRequest",
