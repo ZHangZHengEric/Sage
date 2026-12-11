@@ -683,15 +683,8 @@ class CodeSearchTools:
         session_id: str | None = None,
     ) -> dict[str, Any]:
         del session_id
-        root = self.runtime.virtual_path(path)
-        values: list[str] = []
-        for candidate in await self.runtime.list_paths(root, invocation):
-            relative = posixpath.relpath(candidate.path, root)
-            if candidate.is_file and fnmatch.fnmatch(relative, pattern):
-                values.append(candidate.path)
-                if len(values) >= head_limit:
-                    break
-        return {"files": values, "truncated": len(values) >= head_limit}
+        files, truncated = await self.runtime.glob_paths(path, pattern, max(0, head_limit), invocation)
+        return {"files": files, "truncated": truncated}
 
     @tool(
         description="List a workspace directory tree.",

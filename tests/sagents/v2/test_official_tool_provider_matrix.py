@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+from contextlib import contextmanager
+from threading import get_ident
 from typing import Any, cast
 
 from sagents.v2.contracts.items import ImageBlock
@@ -659,6 +661,123 @@ async def test_file_tools_execute_real_workspace_operations(tmp_path: Path):
         call("grep", {"pattern": "gamma", "path": "notes"}, index=4), CONTEXT
     )
     assert cast(JsonBlock, searched.content[0]).value["matches"][0]["line"] == 2
+
+
+@pytest.mark.asyncio
+async def test_glob_matches_nested_paths_in_order_without_reading_file_content(tmp_path: Path):
+    plugin = await plugin_for(
+        tmp_path,
+        filesystem=FileSystemPolicy(allowed_operations=frozenset(FileOperation), max_file_bytes=4),
+    )
+    for relative in ("task/a/deep.sql", "task/a-.sql", "task/.hidden.sql", "other/ignored.sql"):
+        path = tmp_path / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text("bigger than the sandbox read limit")
+    (tmp_path / "task" / "outside").symlink_to(tmp_path / "other", target_is_directory=True)
+
+    expected = [
+        plugin.runtime.virtual_path(f"task/{name}")
+        for name in (".hidden.sql", "a/deep.sql", "a-.sql")
+    ]
+    full = await plugin.executor.execute(
+        call("glob", {"pattern": "task/*", "head_limit": 3}), CONTEXT
+    )
+    limited = await plugin.executor.execute(
+        call("glob", {"path": "task", "pattern": "*", "head_limit": 2}, index=2), CONTEXT
+    )
+    assert cast(JsonBlock, full.content[0]).value == {"files": expected, "truncated": False}
+    assert cast(JsonBlock, limited.content[0]).value == {"files": expected[:2], "truncated": True}
+
+
+@pytest.mark.asyncio
+async def test_glob_prunes_directories_outside_the_literal_prefix(tmp_path: Path, monkeypatch):
+    from sagents.v2.runtime.execution.sandbox.plugins.local.support import files
+
+    plugin = await plugin_for(tmp_path)
+    (tmp_path / "task").mkdir()
+    (tmp_path / "task" / "result.sql").touch()
+    (tmp_path / "unrelated").mkdir()
+    for index in range(20):
+        (tmp_path / "unrelated" / f"{index}.sql").touch()
+    monkeypatch.setattr(files, "_GLOB_MAX_ENTRIES", 12)
+
+    result = await plugin.executor.execute(call("glob", {"pattern": "task/*"}), CONTEXT)
+    assert cast(JsonBlock, result.content[0]).value == {
+        "files": [plugin.runtime.virtual_path("task/result.sql")],
+        "truncated": False,
+    }
+
+
+@pytest.mark.asyncio
+async def test_glob_reports_an_incomplete_scan_even_without_matches(tmp_path: Path, monkeypatch):
+    from sagents.v2.runtime.execution.sandbox.plugins.local.support import files
+
+    plugin = await plugin_for(tmp_path)
+    (tmp_path / "small.txt").touch()
+    monkeypatch.setattr(files, "_GLOB_MAX_ENTRIES", 1)
+
+    result = await plugin.executor.execute(
+        call("glob", {"pattern": "*.absent"}), CONTEXT
+    )
+    assert cast(JsonBlock, result.content[0]).value == {"files": [], "truncated": True}
+
+
+@pytest.mark.asyncio
+async def test_glob_opens_directories_off_the_event_loop(tmp_path: Path, monkeypatch):
+    from sagents.v2.runtime.execution.sandbox.plugins.local.support import files
+
+    plugin = await plugin_for(tmp_path)
+    (tmp_path / "result.sql").touch()
+    event_loop_thread = get_ident()
+    parent_fd = files.parent_fd
+
+    @contextmanager
+    def open_in_worker(*args, **kwargs):
+        assert get_ident() != event_loop_thread
+        with parent_fd(*args, **kwargs) as opened:
+            yield opened
+
+    monkeypatch.setattr(files, "parent_fd", open_in_worker)
+    result = await plugin.executor.execute(call("glob", {"pattern": "result.sql"}), CONTEXT)
+    assert cast(JsonBlock, result.content[0]).value["files"] == [
+        plugin.runtime.virtual_path("result.sql")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_glob_does_not_use_a_pattern_prefix_to_bypass_root_authorization(tmp_path: Path):
+    plugin = await plugin_for(
+        tmp_path,
+        filesystem=FileSystemPolicy(
+            allowed_operations=frozenset({FileOperation.LIST}),
+            allowed_roots=("/workspace/task",),
+        ),
+    )
+    (tmp_path / "task").mkdir()
+    (tmp_path / "task" / "result.sql").touch()
+
+    with pytest.raises(SageV2Error, match="outside the allowed filesystem roots"):
+        await plugin.executor.execute(call("glob", {"pattern": "task/*"}), CONTEXT)
+
+    result = await plugin.executor.execute(
+        call("glob", {"path": "task", "pattern": "*"}, index=2), CONTEXT
+    )
+    assert cast(JsonBlock, result.content[0]).value["files"] == [
+        plugin.runtime.virtual_path("task/result.sql")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_glob_includes_workspace_owned_scratch_in_a_root_search(tmp_path: Path):
+    plugin = await plugin_for(tmp_path)
+    relative = ".sage-sandbox-tmp/glob-test.txt"
+    (tmp_path / relative).touch()
+
+    result = await plugin.executor.execute(call("glob", {"pattern": "*.txt"}), CONTEXT)
+    assert cast(JsonBlock, result.content[0]).value == {
+        "files": [plugin.runtime.virtual_path(relative)],
+        "truncated": False,
+    }
 
 
 @pytest.mark.asyncio

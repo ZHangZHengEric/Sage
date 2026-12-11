@@ -20,12 +20,15 @@ from collections.abc import Callable
 from contextlib import asynccontextmanager
 from dataclasses import dataclass, field
 from datetime import datetime, timedelta
+from functools import partial
 from pathlib import Path
+from threading import Event
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from .support.resources import LocalResourceBoundary
 
+from sagents.v2.concurrency import bounded_to_thread
 from sagents.v2.contracts.common import new_id, utc_now
 from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
 from sagents.v2.runtime.execution.sandbox.plugins._shared.read_only_shell import (
@@ -243,6 +246,25 @@ class _LocalFileSystem:
                 continue
             values.append(self.provider._stat(self.row, child))
         return tuple(values)
+
+    async def glob_paths(self, path, pattern, *, limit, intent, grant):
+        from .support import files
+        from .support.paths import LocalSandboxPaths
+
+        candidate = self.provider._authorize(self.row, FileOperation.LIST, path, intent, grant)
+        root = self.row.root
+        paths = LocalSandboxPaths(root, self.row.spec.workspace_root, sys.platform)
+        cancelled = Event()
+        try:
+            return await bounded_to_thread(
+                "workspace-glob",
+                partial(
+                    files.glob_paths, root, candidate.relative_to(root), pattern,
+                    limit=limit, wire_path=paths.wire_path, cancelled=cancelled,
+                ),
+            )
+        finally:
+            cancelled.set()
 
     async def scan_paths(self, path, *, intent, grant, max_entries, excluded_dirs):
         from sagents.v2.runtime.execution.sandbox.contracts import FileScanEntry

@@ -10,8 +10,10 @@ one execution layer.
 from __future__ import annotations
 
 import asyncio
+import fnmatch
 import inspect
 import json
+import posixpath
 import re
 from contextlib import contextmanager
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterator, Protocol
@@ -309,6 +311,27 @@ class OfficialToolRuntime:
             return await self.sandbox.filesystem.list_paths(
                 path, intent=intent, grant=self._grant(intent)
             )
+
+    async def glob_paths(
+        self, path: str | None, pattern: str, limit: int, invocation: ToolInvocation,
+    ) -> tuple[list[str], bool]:
+        root = self.virtual_path(path)
+        intent = self._intent(invocation, FileOperation.LIST.value, path=root)
+        filesystem = self.sandbox.filesystem
+        with sandbox_denials_not_applied():
+            grant = self._grant(intent)
+            glob_paths = getattr(filesystem, "glob_paths", None)
+            if glob_paths is not None:
+                return await glob_paths(root, pattern, limit=limit, intent=intent, grant=grant)
+            entries = await filesystem.list_paths(root, intent=intent, grant=grant)
+
+        matches: list[str] = []
+        for entry in entries:
+            if entry.is_file and fnmatch.fnmatch(posixpath.relpath(entry.path, root), pattern):
+                if len(matches) == limit:
+                    return matches, True
+                matches.append(entry.path)
+        return matches, False
 
     async def shell(
         self,

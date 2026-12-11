@@ -1,8 +1,16 @@
 """Descriptor-relative local I/O; never follow a mutable workspace symlink."""
 
+import fnmatch
 import os
+import posixpath
+import re
 import stat
 from contextlib import contextmanager
+from time import monotonic
+
+
+_GLOB_MAX_ENTRIES = 50_000
+_GLOB_TIMEOUT_SECONDS = 5
 
 
 @contextmanager
@@ -76,6 +84,57 @@ def delete(root, relative):
                 "only regular files without hard links can be deleted"
             )
         os.unlink(name, dir_fd=parent)
+
+
+def glob_paths(root, relative, pattern, *, limit, wire_path, cancelled):
+    """Match workspace paths in lexical order without opening regular files."""
+    search_path = wire_path(root / relative)
+    literal_prefix = re.split(r"[*?\[]", pattern, maxsplit=1)[0].rpartition("/")[0]
+    if literal_prefix:
+        literal_prefix += "/"
+    matches_pattern = re.compile(fnmatch.translate(pattern)).match
+    deadline = monotonic() + _GLOB_TIMEOUT_SECONDS
+    paths = []
+    visited = 0
+    pending = [(search_path, relative)]
+    while pending:
+        if cancelled.is_set() or monotonic() >= deadline:
+            return paths, True
+        name, directory = pending.pop()
+        if directory is None:
+            if len(paths) == limit:
+                return paths, True
+            paths.append(name)
+            continue
+
+        children = []
+        try:
+            with parent_fd(root, directory / ".entry") as (fd, _), os.scandir(fd) as entries:
+                for entry in entries:
+                    if visited >= _GLOB_MAX_ENTRIES or cancelled.is_set() or monotonic() >= deadline:
+                        return paths, True
+                    visited += 1
+                    child = directory / entry.name
+                    wire = wire_path(root / child)
+                    name = posixpath.relpath(wire, search_path)
+                    if entry.is_dir(follow_symlinks=False):
+                        prefix = name + "/"
+                        if prefix.startswith(literal_prefix) or literal_prefix.startswith(prefix):
+                            children.append((entry.name, wire, child))
+                    elif matches_pattern(name) and entry.is_file(follow_symlinks=False):
+                        try:
+                            info = entry.stat(follow_symlinks=False)
+                        except FileNotFoundError:
+                            continue
+                        if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                            children.append((entry.name, wire, None))
+        except (FileNotFoundError, NotADirectoryError):
+            if directory == relative:
+                raise
+        # Sage's local listing sorts Path objects, which compare by path component.
+        children.sort(key=lambda entry: entry[0], reverse=True)
+        pending.extend((wire, child) for _, wire, child in children)
+    return paths, False
 
 
 def scan(root, relative, *, max_entries, excluded_dirs):
