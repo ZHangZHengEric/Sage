@@ -9,6 +9,7 @@ from sagents.v2.package.manifest.runtime import CapabilitySelection
 
 import asyncio
 import json
+import os
 from types import SimpleNamespace
 
 import pytest
@@ -104,6 +105,36 @@ async def targets(tmp_path):
         await item.close()
     for handle in handles:
         await handle.destroy()
+
+
+@pytest.mark.asyncio
+async def test_skill_workspace_checks_total_metadata_before_reading(targets, tmp_path, monkeypatch):
+    target = await targets(disk=True)
+    target.max_total_bytes = 4
+    root = tmp_path / "skill"
+    root.mkdir()
+    (root / "SKILL.md").write_bytes(b"abc")
+    (root / "notes.md").write_bytes(b"def")
+
+    async def must_not_read(path, run_id):
+        pytest.fail(f"read {path} before checking the whole Skill size")
+
+    monkeypatch.setattr(target, "_read", must_not_read)
+    with pytest.raises(SageV2Error) as rejected:
+        await target._tree("/workspace/skill", "run1")
+    assert rejected.value.info.code == "skill.bundle_too_large"
+
+
+@pytest.mark.asyncio
+async def test_skill_workspace_rejects_hardlink_in_metadata_scan(targets, tmp_path):
+    target = await targets(disk=True)
+    root = tmp_path / "skill"
+    root.mkdir()
+    (root / "SKILL.md").write_bytes(b"content")
+    os.link(root / "SKILL.md", root / "linked.md")
+
+    with pytest.raises(PermissionError, match="hard links"):
+        await target._tree("/workspace/skill", "run1")
 
 
 @pytest.mark.asyncio

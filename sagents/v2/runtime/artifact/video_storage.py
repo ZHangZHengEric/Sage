@@ -13,10 +13,9 @@ from functools import partial
 from urllib.parse import urlsplit
 from uuid import uuid4
 
-from anyio import CancelScope
 from pydantic import AnyHttpUrl, Field, field_validator
 
-from sagents.v2.concurrency import auxiliary_capacity
+from sagents.v2.concurrency import auxiliary_capacity, settle_operation
 from sagents.v2.contracts.common import StrictModel
 from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
 from sagents.v2.runtime.artifact.contracts import ArtifactRef
@@ -198,7 +197,7 @@ async def _publish_video_copy(config, run_id, client, copy, store, dispatch):
     finally:
         if attempt.outcome is not None:
             outcome = video_copy_outcome(receipt_id, attempt.outcome)
-            await _settle(store.put(
+            await settle_operation(store.put(
                 artifact_id=outcome.artifact_id,
                 media_type=outcome.media_type,
                 content=_empty(),
@@ -209,25 +208,7 @@ async def _publish_video_copy(config, run_id, client, copy, store, dispatch):
 async def _settle_object_operation(operation):
     # Cancellation must keep the owning Session lock until the worker returns.
     async with auxiliary_capacity("model-media"):
-        return await _settle(asyncio.to_thread(operation))
-
-
-async def _settle(operation):
-    task = asyncio.create_task(operation)
-    try:
-        return await asyncio.shield(task)
-    except asyncio.CancelledError:
-        with CancelScope(shield=True):
-            while not task.done():
-                try:
-                    await asyncio.shield(task)
-                except asyncio.CancelledError:
-                    continue
-                except Exception:
-                    break
-        if not task.cancelled():
-            task.exception()
-        raise
+        return await settle_operation(asyncio.to_thread(operation))
 
 
 def _client(config: S3VideoStorageConfig):

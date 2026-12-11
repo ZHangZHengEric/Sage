@@ -61,7 +61,9 @@ class SandboxFileSystem(Protocol):
 
     async def list_paths(
         self, path: str, *, intent: OperationIntent, grant: SandboxGrant
-    ) -> tuple[FileStat, ...]: ...
+    ) -> tuple[FileStat, ...]:
+        """List directory metadata. Content hashes are optional."""
+        ...
 
 
 class SandboxFileScanner(Protocol):

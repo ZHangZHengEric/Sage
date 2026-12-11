@@ -664,6 +664,61 @@ async def test_file_tools_execute_real_workspace_operations(tmp_path: Path):
 
 
 @pytest.mark.asyncio
+async def test_list_dir_and_grep_skip_contents_outside_their_scope(tmp_path: Path):
+    plugin = await plugin_for(
+        tmp_path,
+        filesystem=FileSystemPolicy(allowed_operations=frozenset(FileOperation), max_file_bytes=8),
+    )
+    (tmp_path / "task").mkdir()
+    (tmp_path / "task" / "answer.sql").write_text("answer")
+    oversized = "exceeds the permitted file read size"
+    (tmp_path / "task" / "unrelated.bin").write_text(oversized)
+
+    listing = await plugin.executor.execute(
+        call("list_dir", {"path": "task", "depth": 1}), CONTEXT
+    )
+    assert [item["size"] for item in cast(JsonBlock, listing.content[0]).value["entries"]] == [6, len(oversized)]
+    grep = await plugin.executor.execute(
+        call("grep", {"pattern": "answer", "glob": "task/*.sql"}, index=2), CONTEXT
+    )
+    assert cast(JsonBlock, grep.content[0]).value["matches"] == [
+        {"path": plugin.runtime.virtual_path("task/answer.sql"), "line": 1, "text": "answer"}
+    ]
+
+
+@pytest.mark.asyncio
+async def test_list_dir_preserves_path_component_order(tmp_path: Path):
+    plugin = await plugin_for(tmp_path)
+    (tmp_path / "task" / "a").mkdir(parents=True)
+    (tmp_path / "task" / "a" / "deep.txt").touch()
+    (tmp_path / "task" / "a-.txt").touch()
+
+    result = await plugin.executor.execute(call("list_dir", {"path": "task"}), CONTEXT)
+    assert [entry["path"] for entry in cast(JsonBlock, result.content[0]).value["entries"]] == [
+        plugin.runtime.virtual_path(f"task/{name}") for name in ("a", "a/deep.txt", "a-.txt")
+    ]
+
+
+@pytest.mark.asyncio
+async def test_list_dir_applies_depth_before_descending(tmp_path: Path, monkeypatch):
+    from sagents.v2.runtime.execution.sandbox.plugins.local.support import files
+
+    plugin = await plugin_for(tmp_path)
+    deep = tmp_path / "task" / "deep"
+    deep.mkdir(parents=True)
+    for index in range(20):
+        (deep / f"{index}.txt").touch()
+    monkeypatch.setattr(files, "_SCAN_MAX_ENTRIES", 1)
+
+    result = await plugin.executor.execute(call("list_dir", {"path": "task", "depth": 1}), CONTEXT)
+    assert cast(JsonBlock, result.content[0]).value == {
+        "entries": [
+            {"path": plugin.runtime.virtual_path("task/deep"), "type": "directory", "size": None}
+        ]
+    }
+
+
+@pytest.mark.asyncio
 async def test_glob_matches_nested_paths_in_order_without_reading_file_content(tmp_path: Path):
     plugin = await plugin_for(
         tmp_path,
@@ -699,7 +754,7 @@ async def test_glob_prunes_directories_outside_the_literal_prefix(tmp_path: Path
     (tmp_path / "unrelated").mkdir()
     for index in range(20):
         (tmp_path / "unrelated" / f"{index}.sql").touch()
-    monkeypatch.setattr(files, "_GLOB_MAX_ENTRIES", 12)
+    monkeypatch.setattr(files, "_SCAN_MAX_ENTRIES", 12)
 
     result = await plugin.executor.execute(call("glob", {"pattern": "task/*"}), CONTEXT)
     assert cast(JsonBlock, result.content[0]).value == {
@@ -714,7 +769,7 @@ async def test_glob_reports_an_incomplete_scan_even_without_matches(tmp_path: Pa
 
     plugin = await plugin_for(tmp_path)
     (tmp_path / "small.txt").touch()
-    monkeypatch.setattr(files, "_GLOB_MAX_ENTRIES", 1)
+    monkeypatch.setattr(files, "_SCAN_MAX_ENTRIES", 1)
 
     result = await plugin.executor.execute(
         call("glob", {"pattern": "*.absent"}), CONTEXT

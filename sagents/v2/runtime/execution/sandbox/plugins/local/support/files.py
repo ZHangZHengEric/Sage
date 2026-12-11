@@ -1,16 +1,18 @@
 """Descriptor-relative local I/O; never follow a mutable workspace symlink."""
 
 import fnmatch
+import hashlib
 import os
 import posixpath
 import re
 import stat
 from contextlib import contextmanager
+from pathlib import PurePosixPath
 from time import monotonic
 
 
-_GLOB_MAX_ENTRIES = 50_000
-_GLOB_TIMEOUT_SECONDS = 5
+_SCAN_MAX_ENTRIES = 50_000
+_SCAN_TIMEOUT_SECONDS = 5
 
 
 @contextmanager
@@ -69,6 +71,7 @@ def write(root, relative, content, *, create, uid=None, gid=None):
             stream.write(content)
             if uid is not None and os.geteuid() == 0:
                 os.fchown(stream.fileno(), uid, gid if gid is not None else -1)
+    return f"sha256:{hashlib.sha256(content).hexdigest()}"
 
 
 def delete(root, relative):
@@ -86,55 +89,97 @@ def delete(root, relative):
         os.unlink(name, dir_fd=parent)
 
 
-def glob_paths(root, relative, pattern, *, limit, wire_path, cancelled):
-    """Match workspace paths in lexical order without opening regular files."""
+def workspace_entries(
+    root, relative, *, wire_path, cancelled,
+    pattern=None, depth=None, include_hidden=True, limit=None, max_items_per_dir=None,
+    reject_hardlinks=False,
+):
+    """Enumerate paths and sizes in path-component order without opening regular files."""
     search_path = wire_path(root / relative)
-    literal_prefix = re.split(r"[*?\[]", pattern, maxsplit=1)[0].rpartition("/")[0]
-    if literal_prefix:
-        literal_prefix += "/"
-    matches_pattern = re.compile(fnmatch.translate(pattern)).match
-    deadline = monotonic() + _GLOB_TIMEOUT_SECONDS
-    paths = []
+    literal_prefix = ""
+    matches_pattern = None
+    if pattern is not None:
+        literal_prefix = re.split(r"[*?\[]", pattern, maxsplit=1)[0].rpartition("/")[0]
+        if literal_prefix:
+            literal_prefix += "/"
+        matches_pattern = re.compile(fnmatch.translate(pattern)).match
+    deadline = monotonic() + _SCAN_TIMEOUT_SECONDS
+    results = []
+    per_parent = {}
     visited = 0
-    pending = [(search_path, relative)]
+    pending = [(search_path, relative, None)]
     while pending:
         if cancelled.is_set() or monotonic() >= deadline:
-            return paths, True
-        name, directory = pending.pop()
+            return results, True
+        name, directory, size = pending.pop()
         if directory is None:
-            if len(paths) == limit:
-                return paths, True
-            paths.append(name)
+            if max_items_per_dir is not None:
+                parent = posixpath.dirname(name)
+                count = per_parent.get(parent, 0)
+                if count >= max_items_per_dir:
+                    continue
+                per_parent[parent] = count + 1
+            if len(results) == limit:
+                return results, True
+            results.append((name, size))
             continue
 
         children = []
         try:
-            with parent_fd(root, directory / ".entry") as (fd, _), os.scandir(fd) as entries:
-                for entry in entries:
-                    if visited >= _GLOB_MAX_ENTRIES or cancelled.is_set() or monotonic() >= deadline:
-                        return paths, True
-                    visited += 1
-                    child = directory / entry.name
-                    wire = wire_path(root / child)
-                    name = posixpath.relpath(wire, search_path)
-                    if entry.is_dir(follow_symlinks=False):
-                        prefix = name + "/"
-                        if prefix.startswith(literal_prefix) or literal_prefix.startswith(prefix):
-                            children.append((entry.name, wire, child))
-                    elif matches_pattern(name) and entry.is_file(follow_symlinks=False):
-                        try:
-                            info = entry.stat(follow_symlinks=False)
-                        except FileNotFoundError:
+            with parent_fd(root, directory / ".entry") as (fd, _):
+                if depth == 0 or max_items_per_dir == 0:
+                    return results, False
+                with os.scandir(fd) as entries:
+                    for entry in entries:
+                        if visited >= _SCAN_MAX_ENTRIES or cancelled.is_set() or monotonic() >= deadline:
+                            return results, True
+                        visited += 1
+                        child = directory / entry.name
+                        wire = wire_path(root / child)
+                        name = posixpath.relpath(wire, search_path)
+                        parts = PurePosixPath(name).parts if depth is not None or not include_hidden else ()
+                        if depth is not None and len(parts) > depth:
                             continue
-                        if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-                            children.append((entry.name, wire, None))
+                        if not include_hidden and any(part.startswith(".") for part in parts):
+                            continue
+                        if entry.is_dir(follow_symlinks=False):
+                            if matches_pattern is None:
+                                children.append(((entry.name, 0), wire, None, None))
+                            if depth is None or len(parts) < depth:
+                                prefix = name + "/"
+                                if prefix.startswith(literal_prefix) or literal_prefix.startswith(prefix):
+                                    children.append(((entry.name, 1), wire, child, None))
+                        elif (matches_pattern is None or matches_pattern(name)) and entry.is_file(follow_symlinks=False):
+                            try:
+                                info = entry.stat(follow_symlinks=False)
+                            except FileNotFoundError:
+                                continue
+                            if stat.S_ISREG(info.st_mode):
+                                if info.st_nlink == 1:
+                                    children.append(((entry.name, 0), wire, None, info.st_size))
+                                elif reject_hardlinks:
+                                    raise PermissionError("only regular files without hard links are allowed")
         except (FileNotFoundError, NotADirectoryError):
             if directory == relative:
                 raise
-        # Sage's local listing sorts Path objects, which compare by path component.
+        # Emit each directory before its descendants, then move to its next sibling.
         children.sort(key=lambda entry: entry[0], reverse=True)
-        pending.extend((wire, child) for _, wire, child in children)
-    return paths, False
+        pending.extend((wire, child, size) for _, wire, child, size in children)
+    return results, False
+
+
+def workspace_usage(root):
+    """Return regular file count and logical bytes without following file links."""
+    count = size = 0
+    for path in root.rglob("*"):
+        try:
+            info = path.stat(follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        if stat.S_ISREG(info.st_mode):
+            count += 1
+            size += info.st_size
+    return count, size
 
 
 def scan(root, relative, *, max_entries, excluded_dirs):

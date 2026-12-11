@@ -18,9 +18,11 @@ import sys
 import time
 from pathlib import Path
 
+from sagents.v2.concurrency import bounded_to_thread, settle_operation
 from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
 
 from sagents.v2.runtime.execution.sandbox.contracts import FileOperation, NetworkMode
+from sagents.v2.runtime.execution.sandbox.plugins.local.support.files import workspace_usage
 from sagents.v2.runtime.execution.sandbox.plugins.local.support.network import (
     LINUX_PROXY_LAUNCH,
     ShellNetworkBroker,
@@ -560,7 +562,7 @@ class LocalResourceBoundary:
                     os.fchown(fd, self.execution_uid, self.execution_gid)
                 finally:
                     os.close(fd)
-        used_bytes = self._disk_bytes()
+        used_bytes = await self.measure_disk_bytes()
         limit_mb = self.row.spec.resources.disk_mb
         if used_bytes > limit_mb * 1024**2:
             raise SageV2Error(RuntimeErrorInfo(
@@ -907,7 +909,7 @@ class LocalResourceBoundary:
                     except psutil.NoSuchProcess:
                         self._tracked.pop(key, None)
                 limits = self.row.spec.resources
-                used = await asyncio.to_thread(self._disk_bytes)
+                used = await self.measure_disk_bytes()
                 if (
                     rss > limits.memory_mb * 1024**2
                     or used > limits.disk_mb * 1024**2
@@ -990,17 +992,16 @@ class LocalResourceBoundary:
             probe.children(recursive=True)
             probe.memory_info()
             probe.cpu_times()
-        used = self._disk_bytes()
+        used = self.disk_bytes()
         limit = self.row.spec.resources.disk_mb * 1024**2
         if used > limit:
             raise RuntimeError(f"workspace disk usage {used} exceeds limit {limit} bytes")
 
-    def _disk_bytes(self):
-        return sum(
-            path.stat().st_size
-            for path in self.row.root.rglob("*")
-            if path.is_file() and not path.is_symlink()
-        )
+    def disk_bytes(self):
+        return workspace_usage(self.row.root)[1]
+
+    async def measure_disk_bytes(self):
+        return await bounded_to_thread("workspace-usage", self.disk_bytes)
 
     def _check_hardlinks(self):
         for path in self.row.root.rglob("*"):
@@ -1008,6 +1009,15 @@ class LocalResourceBoundary:
                 raise PermissionError(
                     "workspace contains a hard link; its other names may be outside the sandbox"
                 )
+
+    async def _record_finished_disk_usage(self):
+        used = await self.measure_disk_bytes()
+        if used > self.row.spec.resources.disk_mb * 1024**2:
+            self._mark_lost(
+                "sandbox exceeded resources.disk_mb", reason="disk_limit_exceeded",
+                disk_bytes=used,
+                disk_limit_bytes=self.row.spec.resources.disk_mb * 1024**2,
+            )
 
     async def finish(self, process):
         job = self.jobs.pop(process.pid, None)
@@ -1039,13 +1049,7 @@ class LocalResourceBoundary:
                     pass
             self._tracked.clear()
             self._descendants_by_root.clear()
-        used = self._disk_bytes()
-        if used > self.row.spec.resources.disk_mb * 1024**2:
-            self._mark_lost(
-                "sandbox exceeded resources.disk_mb", reason="disk_limit_exceeded",
-                disk_bytes=used,
-                disk_limit_bytes=self.row.spec.resources.disk_mb * 1024**2,
-            )
+        await settle_operation(self._record_finished_disk_usage())
         if getattr(self.row, "failure", None) is not None:
             # Processes may already have written files: do not claim not_applied.
             available = self.row.root.is_dir()

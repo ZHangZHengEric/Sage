@@ -10,6 +10,7 @@ import asyncio
 import hashlib
 import hmac
 import os
+import stat
 import signal
 import shutil
 import shlex
@@ -194,14 +195,12 @@ class _LocalFileSystem:
                 self.row.spec.resources.disk_mb * 1024**2,
             )
             if total_limit is not None:
-                total = await asyncio.to_thread(
-                    self.provider._total_file_bytes, self.row
-                )
+                total = await self.row.boundary.measure_disk_bytes()
                 if total - previous_size + len(content) > total_limit:
                     raise ValueError("workspace exceeds max_total_bytes")
             from sagents.v2.runtime.execution.sandbox.plugins.local.support import files as local_files
 
-            await asyncio.to_thread(
+            content_hash = await asyncio.to_thread(
                 local_files.write,
                 self.row.root,
                 candidate.relative_to(self.row.root),
@@ -212,7 +211,10 @@ class _LocalFileSystem:
             )
             self.row.revision += 1
             self.row.updated_at = utc_now()
-        return self.provider._stat(self.row, candidate)
+            return FileStat(
+                path=self.row.boundary.paths.wire_path(candidate), size=len(content),
+                is_file=True, is_directory=False, content_hash=content_hash,
+            )
 
     async def delete(self, path, *, intent, grant):
         candidate = self.provider._authorize(
@@ -232,35 +234,55 @@ class _LocalFileSystem:
         candidate = self.provider._authorize(
             self.row, FileOperation.READ, path, intent, grant
         )
-        return self.provider._stat(self.row, candidate)
+        return await bounded_to_thread("workspace-scan", partial(self.provider._stat, self.row, candidate))
+
+    async def stat_metadata(self, path, *, intent, grant):
+        candidate = self.provider._authorize(
+            self.row, FileOperation.READ, path, intent, grant
+        )
+        return self.provider._stat(self.row, candidate, hash_content=False)
 
     async def list_paths(self, path, *, intent, grant):
-        candidate = self.provider._authorize(
-            self.row, FileOperation.LIST, path, intent, grant
+        entries, truncated = await self.list_directory(
+            path, depth=None, include_hidden=True, intent=intent, grant=grant, reject_hardlinks=True,
         )
-        if not candidate.is_dir():
-            raise NotADirectoryError(path)
-        values = []
-        for child in sorted(candidate.rglob("*")):
-            if child.is_symlink() or not (child.is_file() or child.is_dir()):
-                continue
-            values.append(self.provider._stat(self.row, child))
-        return tuple(values)
+        if truncated:
+            raise OverflowError("workspace directory scan exceeded its budget")
+        return entries
+
+    async def list_directory(
+        self, path, *, depth, include_hidden, intent, grant,
+        max_items_per_dir=None, reject_hardlinks=False,
+    ):
+        values, truncated = await self._workspace_entries(
+            path, intent=intent, grant=grant, depth=depth, include_hidden=include_hidden,
+            max_items_per_dir=max_items_per_dir, reject_hardlinks=reject_hardlinks,
+        )
+        return tuple(
+            FileStat(path=name, size=size or 0, is_file=size is not None, is_directory=size is None)
+            for name, size in values
+        ), truncated
 
     async def glob_paths(self, path, pattern, *, limit, intent, grant):
+        values, truncated = await self._workspace_entries(
+            path, intent=intent, grant=grant, pattern=pattern, limit=limit,
+        )
+        return [name for name, _ in values], truncated
+
+    async def _workspace_entries(self, path, *, intent, grant, **options):
         from .support import files
-        from .support.paths import LocalSandboxPaths
 
         candidate = self.provider._authorize(self.row, FileOperation.LIST, path, intent, grant)
         root = self.row.root
-        paths = LocalSandboxPaths(root, self.row.spec.workspace_root, sys.platform)
+        paths = self.row.boundary.paths
         cancelled = Event()
         try:
             return await bounded_to_thread(
-                "workspace-glob",
+                "workspace-scan",
                 partial(
-                    files.glob_paths, root, candidate.relative_to(root), pattern,
-                    limit=limit, wire_path=paths.wire_path, cancelled=cancelled,
+                    files.workspace_entries, root, candidate.relative_to(root), wire_path=paths.wire_path,
+                    cancelled=cancelled,
+                    **options,
                 ),
             )
         finally:
@@ -1018,22 +1040,25 @@ class LocalWorkspaceSandboxProvider:
         return await self.provision(spec, context, run_id=run_id)
 
     async def inspect(self, ref):
+        from .support.files import workspace_usage
+
         row = self._row(ref)
-        files = [
-            value
-            for value in row.root.rglob("*")
-            if value.is_file() and not value.is_symlink()
-        ]
-        return SandboxSnapshot(
+        state, revision = await self.inspect_state(ref)
+        snapshot = SandboxSnapshot(
             ref=row.ref,
-            state=SandboxState.TERMINATED if row.lease_terminated else row.resource.state,
-            revision=row.revision,
+            state=state,
+            revision=revision,
             created_at=row.created_at,
             updated_at=row.updated_at,
             attached_clients=row.attached_clients,
-            file_count=len(files),
-            total_file_bytes=sum(value.stat().st_size for value in files),
         )
+        count, size = await bounded_to_thread("workspace-usage", partial(workspace_usage, row.root))
+        return snapshot.model_copy(update={"file_count": count, "total_file_bytes": size})
+
+    async def inspect_state(self, ref) -> tuple[SandboxState, int]:
+        row = self._row(ref)
+        state = SandboxState.TERMINATED if row.lease_terminated else row.resource.state
+        return state, row.revision
 
     async def snapshot(self, ref) -> SandboxCheckpointRef:
         raise RuntimeError("local-workspace does not support snapshots")
@@ -1269,11 +1294,11 @@ class LocalWorkspaceSandboxProvider:
             # Do not consume the one recovery attempt while still over quota.
             failure = row.failure
             try:
-                used = await asyncio.to_thread(row.boundary._disk_bytes)
+                used = await row.boundary.measure_disk_bytes()
                 if used > row.spec.resources.disk_mb * 1024**2:
                     return
                 row.recovery_attempts += 1
-                await asyncio.to_thread(row.boundary.check_recovery)
+                await bounded_to_thread("workspace-usage", row.boundary.check_recovery)
             except Exception as exc:
                 row.failure = row.failure.model_copy(update={
                     "message": f"{row.failure.message}; recovery probe failed: {type(exc).__name__}: {exc}",
@@ -1359,27 +1384,24 @@ class LocalWorkspaceSandboxProvider:
             self._used_nonces[grant.nonce] = row.ref.sandbox_id
 
     @staticmethod
-    def _total_file_bytes(row: _LocalRow) -> int:
-        return sum(
-            value.stat().st_size
-            for value in row.root.rglob("*")
-            if value.is_file() and not value.is_symlink()
-        )
-
-    @staticmethod
-    def _stat(row: _LocalRow, candidate: Path) -> FileStat:
-        from sagents.v2.runtime.execution.sandbox.plugins.local.support import files as local_files
-
-        from sagents.v2.runtime.execution.sandbox.plugins.local.support.paths import LocalSandboxPaths
+    def _stat(row: _LocalRow, candidate: Path, *, hash_content: bool = True) -> FileStat:
+        from .support import files
+        from .support.paths import LocalSandboxPaths
 
         wire_path = LocalSandboxPaths(row.root, row.spec.workspace_root, sys.platform).wire_path(candidate)
+        info = candidate.stat(follow_symlinks=False)
+        is_file = stat.S_ISREG(info.st_mode)
         content_hash = None
-        if candidate.is_file():
-            content_hash = f"sha256:{hashlib.sha256(local_files.read(row.root, candidate.relative_to(row.root), row.spec.filesystem.max_file_bytes or row.spec.resources.memory_mb * 1024**2)).hexdigest()}"
+        if is_file and hash_content:
+            content = files.read(
+                row.root, candidate.relative_to(row.root),
+                row.spec.filesystem.max_file_bytes or row.spec.resources.memory_mb * 1024**2,
+            )
+            content_hash = f"sha256:{hashlib.sha256(content).hexdigest()}"
         return FileStat(
             path=wire_path,
-            size=candidate.stat().st_size if candidate.is_file() else 0,
-            is_file=candidate.is_file(),
-            is_directory=candidate.is_dir(),
+            size=info.st_size if is_file else 0,
+            is_file=is_file,
+            is_directory=stat.S_ISDIR(info.st_mode),
             content_hash=content_hash,
         )

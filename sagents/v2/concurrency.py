@@ -1,7 +1,8 @@
 """Public admission helpers for auxiliary work, scoped to each asyncio event loop.
 
 Groups: context-cpu (2), skill-io (8), context-summary (4), memory-io (8),
-workspace-glob (4), model-init (4), model-media (4), diagnostic-export (1).
+workspace-scan (4), workspace-usage (4), model-init (4), model-media (4),
+diagnostic-export (1).
 These helpers do not schedule or drive Agent Runs. Cancellation
 of a bounded thread observer retains its slot until the worker actually exits.
 """
@@ -13,7 +14,9 @@ from contextlib import asynccontextmanager
 import threading
 from weakref import WeakKeyDictionary, ref
 
-__all__ = ["auxiliary_capacity", "bounded_to_thread"]
+from anyio import CancelScope
+
+__all__ = ["auxiliary_capacity", "bounded_to_thread", "settle_operation"]
 
 _SLOTS = WeakKeyDictionary()
 _GUARD = threading.Lock()
@@ -22,7 +25,8 @@ _LIMITS = {
     "skill-io": 8,
     "context-summary": 4,
     "memory-io": 8,
-    "workspace-glob": 4,
+    "workspace-scan": 4,
+    "workspace-usage": 4,
     "model-init": 4,
     "model-media": 4,
     "diagnostic-export": 1,
@@ -78,3 +82,22 @@ async def bounded_to_thread(kind, operation, *, prepare=None, lock=None):
 
     task.add_done_callback(finished)
     return await asyncio.shield(task)
+
+
+async def settle_operation(operation):
+    """Keep ownership until an operation settles, then propagate cancellation."""
+    task = asyncio.create_task(operation)
+    try:
+        return await asyncio.shield(task)
+    except asyncio.CancelledError:
+        with CancelScope(shield=True):
+            while not task.done():
+                try:
+                    await asyncio.shield(task)
+                except asyncio.CancelledError:
+                    continue
+                except Exception:
+                    break
+        if not task.cancelled():
+            task.exception()
+        raise

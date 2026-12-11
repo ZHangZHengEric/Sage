@@ -604,7 +604,6 @@ class CodeSearchTools:
         session_id: str | None = None,
     ) -> dict[str, Any]:
         del session_id, type
-        root = self.runtime.virtual_path(path)
         flags = re.IGNORECASE if case_insensitive else 0
         flags |= re.DOTALL if multiline else 0
         regex = re.compile(pattern, flags)
@@ -612,36 +611,25 @@ class CodeSearchTools:
         after = context_lines if context_lines is not None else after_lines or 0
         matches: list[dict[str, Any]] = []
         counts: dict[str, int] = {}
-        if await self.runtime.exists(root, invocation):
-            root_stat = await self.runtime.stat(root, invocation)
-            if root_stat.is_directory:
-                files = [
-                    value
-                    for value in await self.runtime.list_paths(root, invocation)
-                    if value.is_file
-                ]
-            else:
-                files = [root_stat]
+        root_stat = await self.runtime.stat(path or ".", invocation, hash_content=False)
+        scan_truncated = False
+        if root_stat.is_directory:
+            files, scan_truncated = await self.runtime.glob_paths(path, glob or "*", None, invocation)
         else:
-            raise FileNotFoundError(root)
-        for candidate in files:
-            if not candidate.is_file:
-                continue
-            relative = posixpath.relpath(candidate.path, root)
-            if glob and not fnmatch.fnmatch(relative, glob):
-                continue
+            files = [root_stat.path] if root_stat.is_file and (not glob or fnmatch.fnmatch(".", glob)) else []
+        for file_path in files:
             try:
-                text = await self.runtime.read_text(candidate.path, invocation)
+                text = await self.runtime.read_text(file_path, invocation)
             except (UnicodeDecodeError, OSError):
                 continue
             if multiline:
                 found = list(regex.finditer(text))
                 if found:
-                    counts[candidate.path] = len(found)
+                    counts[file_path] = len(found)
                     for match in found[: max(0, head_limit - len(matches))]:
                         matches.append(
                             {
-                                "path": candidate.path,
+                                "path": file_path,
                                 "text": match.group(0),
                             }
                         )
@@ -651,24 +639,27 @@ class CodeSearchTools:
                     index for index, line in enumerate(lines) if regex.search(line)
                 ]
                 if indexes:
-                    counts[candidate.path] = len(indexes)
+                    counts[file_path] = len(indexes)
                 for index in indexes[: max(0, head_limit - len(matches))]:
                     start = max(0, index - before)
                     end = min(len(lines), index + after + 1)
                     matches.append(
                         {
-                            "path": candidate.path,
+                            "path": file_path,
                             "line": index + 1,
                             "text": "\n".join(lines[start:end]),
                         }
                     )
             if len(matches) >= head_limit:
                 break
+        result: dict[str, Any]
         if output_mode == "files_with_matches":
-            return {"files": sorted(counts)[:head_limit]}
-        if output_mode == "count":
-            return {"counts": dict(list(sorted(counts.items()))[:head_limit])}
-        return {"matches": matches, "truncated": len(matches) >= head_limit}
+            result = {"files": sorted(counts)[:head_limit]}
+        elif output_mode == "count":
+            result = {"counts": dict(list(sorted(counts.items()))[:head_limit])}
+        else:
+            return {"matches": matches, "truncated": scan_truncated or len(matches) >= head_limit}
+        return {**result, "truncated": True} if scan_truncated else result
 
     @tool(
         description="Find files matching a glob.",
@@ -700,29 +691,19 @@ class CodeSearchTools:
         session_id: str | None = None,
     ) -> dict[str, Any]:
         del session_id
-        root = self.runtime.virtual_path(path)
-        entries: list[dict[str, Any]] = []
-        per_parent: dict[str, int] = {}
-        for candidate in await self.runtime.list_paths(root, invocation):
-            relative = posixpath.relpath(candidate.path, root)
-            parts = PurePosixPath(relative).parts
-            if len(parts) > max(0, depth):
-                continue
-            if not include_hidden and any(part.startswith(".") for part in parts):
-                continue
-            parent = posixpath.dirname(candidate.path)
-            count = per_parent.get(parent, 0)
-            if count >= max_items_per_dir:
-                continue
-            per_parent[parent] = count + 1
-            entries.append(
-                {
-                    "path": candidate.path,
-                    "type": "directory" if candidate.is_directory else "file",
-                    "size": candidate.size if candidate.is_file else None,
-                }
-            )
-        return {"entries": entries}
+        candidates, truncated = await self.runtime.list_directory(
+            path, invocation, depth=max(0, depth), include_hidden=include_hidden,
+            max_items_per_dir=max(0, max_items_per_dir),
+        )
+        entries = [
+            {
+                "path": candidate.path,
+                "type": "directory" if candidate.is_directory else "file",
+                "size": candidate.size if candidate.is_file else None,
+            }
+            for candidate in candidates
+        ]
+        return {"entries": entries, "truncated": True} if truncated else {"entries": entries}
 
 
 def _parse_patch(patch: str) -> list[dict[str, Any]]:

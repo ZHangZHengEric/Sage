@@ -31,6 +31,7 @@ from sagents.v2.runtime.execution.sandbox import (
     ResolvedSandboxSpec,
     SandboxHandle,
     SandboxProvider,
+    SandboxRef,
     SandboxReleaseDisposition,
     SandboxReleaseRequest,
     SandboxState,
@@ -138,8 +139,8 @@ class ExecutionBindingLifecycleCoordinator:
         }:
             record = await self._release_record(record, context)
         if record.state == ExecutionResourceState.RELEASE_BLOCKED:
-            snapshot = await self.sandbox_provider.inspect(record.sandbox_ref)
-            if snapshot.state not in {SandboxState.TERMINATED, SandboxState.LOST}:
+            state, _ = await self._inspect_state(record.sandbox_ref)
+            if state not in {SandboxState.TERMINATED, SandboxState.LOST}:
                 handle = await self.sandbox_provider.attach(record.sandbox_ref, context)
                 await self._commit_active(record, handle, context, event_type="sandbox.resumed")
                 return handle
@@ -275,13 +276,13 @@ class ExecutionBindingLifecycleCoordinator:
                 }
             )
             if disposition == SandboxReleaseDisposition.DETACH:
-                snapshot = await self.sandbox_provider.inspect(record.sandbox_ref)
+                _, revision = await self._inspect_state(record.sandbox_ref)
                 await self.sandbox_provider.release(
                     SandboxReleaseRequest(
                         ref=record.sandbox_ref,
                         disposition=disposition,
                         reason=suspension.reason.value,
-                        expected_revision=snapshot.revision,
+                        expected_revision=revision,
                         idempotency_key=release_key,
                     ),
                     context,
@@ -373,13 +374,13 @@ class ExecutionBindingLifecycleCoordinator:
                 "pending release is missing disposition or idempotency key",
             )
         try:
-            snapshot = await self.sandbox_provider.inspect(record.sandbox_ref)
+            _, revision = await self._inspect_state(record.sandbox_ref)
             receipt = await self.sandbox_provider.release(
                 SandboxReleaseRequest(
                     ref=record.sandbox_ref,
                     disposition=disposition,
                     reason=record.suspension_reason or "suspended",
-                    expected_revision=snapshot.revision,
+                    expected_revision=revision,
                     idempotency_key=release_key,
                 ),
                 context,
@@ -492,15 +493,22 @@ class ExecutionBindingLifecycleCoordinator:
             idempotency_key=idempotency_key,
         )
 
+    async def _inspect_state(self, ref: SandboxRef) -> tuple[SandboxState, int]:
+        inspect_state = getattr(self.sandbox_provider, "inspect_state", None)
+        if inspect_state is not None:
+            return await inspect_state(ref)
+        snapshot = await self.sandbox_provider.inspect(ref)
+        return snapshot.state, snapshot.revision
+
     async def _best_effort_fence_unbound(self, ref, context: RequestContext) -> None:
         try:
-            snapshot = await self.sandbox_provider.inspect(ref)
+            _, revision = await self._inspect_state(ref)
             await self.sandbox_provider.release(
                 SandboxReleaseRequest(
                     ref=ref,
                     disposition=SandboxReleaseDisposition.TERMINATE,
                     reason="binding_commit_failed",
-                    expected_revision=snapshot.revision,
+                    expected_revision=revision,
                     idempotency_key=f"sandbox-fence-unbound:{ref.sandbox_id}",
                 ),
                 context,

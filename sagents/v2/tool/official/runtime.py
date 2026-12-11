@@ -16,6 +16,7 @@ import json
 import posixpath
 import re
 from contextlib import contextmanager
+from pathlib import PurePosixPath
 from typing import TYPE_CHECKING, Any, Awaitable, Callable, Iterator, Protocol
 from urllib.parse import quote, urlsplit
 
@@ -239,24 +240,19 @@ class OfficialToolRuntime:
         return (await self.read_bytes(path, invocation)).decode("utf-8")
 
     async def exists(self, path: str, invocation: ToolInvocation) -> bool:
-        path = self.virtual_path(path)
-        intent = self._intent(invocation, FileOperation.READ.value, path=path)
         try:
-            with sandbox_denials_not_applied():
-                await self.sandbox.filesystem.stat(
-                    path, intent=intent, grant=self._grant(intent)
-                )
+            await self.stat(path, invocation, hash_content=False)
         except FileNotFoundError:
             return False
         return True
 
-    async def stat(self, path: str, invocation: ToolInvocation):
+    async def stat(self, path: str, invocation: ToolInvocation, *, hash_content: bool = True):
         path = self.virtual_path(path)
         intent = self._intent(invocation, FileOperation.READ.value, path=path)
+        filesystem = self.sandbox.filesystem
+        stat = filesystem.stat if hash_content else getattr(filesystem, "stat_metadata", filesystem.stat)
         with sandbox_denials_not_applied():
-            return await self.sandbox.filesystem.stat(
-                path, intent=intent, grant=self._grant(intent)
-            )
+            return await stat(path, intent=intent, grant=self._grant(intent))
 
     async def write_bytes(
         self,
@@ -313,7 +309,7 @@ class OfficialToolRuntime:
             )
 
     async def glob_paths(
-        self, path: str | None, pattern: str, limit: int, invocation: ToolInvocation,
+        self, path: str | None, pattern: str, limit: int | None, invocation: ToolInvocation,
     ) -> tuple[list[str], bool]:
         root = self.virtual_path(path)
         intent = self._intent(invocation, FileOperation.LIST.value, path=root)
@@ -332,6 +328,32 @@ class OfficialToolRuntime:
                     return matches, True
                 matches.append(entry.path)
         return matches, False
+
+    async def list_directory(
+        self, path: str | None, invocation: ToolInvocation, *, depth: int, include_hidden: bool,
+        max_items_per_dir: int,
+    ):
+        root = self.virtual_path(path)
+        list_directory = getattr(self.sandbox.filesystem, "list_directory", None)
+        if list_directory is not None:
+            intent = self._intent(invocation, FileOperation.LIST.value, path=root)
+            with sandbox_denials_not_applied():
+                return await list_directory(
+                    root, depth=depth, include_hidden=include_hidden, max_items_per_dir=max_items_per_dir,
+                    intent=intent, grant=self._grant(intent),
+                )
+        entries = []
+        per_parent: dict[str, int] = {}
+        for candidate in await self.list_paths(root, invocation):
+            parts = PurePosixPath(posixpath.relpath(candidate.path, root)).parts
+            if len(parts) > depth or (not include_hidden and any(part.startswith(".") for part in parts)):
+                continue
+            parent = posixpath.dirname(candidate.path)
+            count = per_parent.get(parent, 0)
+            if count < max_items_per_dir:
+                per_parent[parent] = count + 1
+                entries.append(candidate)
+        return entries, False
 
     async def shell(
         self,

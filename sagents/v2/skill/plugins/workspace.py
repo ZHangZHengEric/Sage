@@ -170,7 +170,9 @@ class _StableSkillWorkspace(SandboxSkillWorkspaceBase, ABC):
             )
         except (FileNotFoundError, NotADirectoryError):
             return {}, ()
-        files, directories, total = {}, [], 0
+        except OverflowError as exc:
+            raise skill_error("skill.bundle_too_large", "Skill directory exceeds workspace scan limits") from exc
+        file_paths, directories, expected_size = [], [], 0
         for entry in entries:
             path = self.sandbox.filesystem.normalize_path(entry.path)
             relative = posixpath.relpath(path, root)
@@ -181,22 +183,24 @@ class _StableSkillWorkspace(SandboxSkillWorkspaceBase, ABC):
             if entry.is_directory:
                 directories.append(path)
             elif entry.is_file:
-                if (
-                    len(files) >= self.max_files
-                    or total + entry.size > self.max_total_bytes
-                ):
+                expected_size += entry.size
+                if len(file_paths) >= self.max_files or expected_size > self.max_total_bytes:
                     raise skill_error(
                         "skill.bundle_too_large",
                         "Skill directory exceeds workspace limits",
                     )
-                content = await self._read(path, run_id)
-                total += len(content)
-                if total > self.max_total_bytes:
-                    raise skill_error(
-                        "skill.bundle_too_large",
-                        "Skill directory exceeds workspace limits",
-                    )
-                files[relative] = content
+                file_paths.append((relative, path))
+
+        files, total = {}, 0
+        for relative, path in file_paths:
+            content = await self._read(path, run_id)
+            total += len(content)
+            if total > self.max_total_bytes:
+                raise skill_error(
+                    "skill.bundle_too_large",
+                    "Skill directory exceeds workspace limits",
+                )
+            files[relative] = content
         return files, tuple(directories)
 
     async def _state(self, destination, run_id):

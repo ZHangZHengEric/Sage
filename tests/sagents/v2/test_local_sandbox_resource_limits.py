@@ -784,6 +784,80 @@ async def test_configured_command_path_resolves_short_names_inside_shell(tmp_pat
 
 
 @pytest.mark.asyncio
+async def test_quota_checks_at_provision_and_finish_use_a_worker(tmp_path, monkeypatch):
+    from threading import get_ident
+
+    caller = get_ident()
+    original = LocalResourceBoundary.disk_bytes
+    calls = []
+
+    def disk_bytes(boundary):
+        assert get_ident() != caller
+        calls.append(True)
+        return original(boundary)
+
+    monkeypatch.setattr(LocalResourceBoundary, "disk_bytes", disk_bytes)
+    _, _, handle = await local(tmp_path)
+    try:
+        (tmp_path / "artifact.txt").write_text("result")
+        await handle.filesystem.row.boundary.finish(SimpleNamespace(pid=-1))
+        assert len(calls) == 2
+    finally:
+        await handle.destroy()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_shell_finish_still_records_a_quota_violation(tmp_path, monkeypatch):
+    _, _, handle = await local(tmp_path, disk_mb=1)
+    boundary = handle.filesystem.row.boundary
+    started, resume = asyncio.Event(), asyncio.Event()
+
+    async def measure():
+        started.set()
+        await resume.wait()
+        return 2 * 1024**2
+
+    monkeypatch.setattr(boundary, "measure_disk_bytes", measure)
+    finish = asyncio.create_task(boundary.finish(SimpleNamespace(pid=-1)))
+    try:
+        await started.wait()
+        finish.cancel()
+        await asyncio.sleep(0)
+        assert not finish.done()
+        resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await finish
+        assert (await handle.status()).state == SandboxState.LOST
+    finally:
+        resume.set()
+        await asyncio.gather(finish, return_exceptions=True)
+        await handle.destroy()
+
+
+@pytest.mark.asyncio
+async def test_lifecycle_inspection_reads_revision_without_listing_files(tmp_path, monkeypatch):
+    from sagents.v2.runtime.execution.lifecycle import ExecutionBindingLifecycleCoordinator
+    from sagents.v2.runtime.execution.sandbox.plugins.local.support import files
+
+    provider, _, handle = await local(tmp_path)
+    try:
+        (tmp_path / "artifact.txt").write_text("result")
+        snapshot = await handle.status()
+        assert snapshot.file_count == 1 and snapshot.total_file_bytes == 6
+
+        def must_not_scan(root):
+            pytest.fail(f"scanned {root} for sandbox state and revision")
+
+        monkeypatch.setattr(files, "workspace_usage", must_not_scan)
+        lifecycle = ExecutionBindingLifecycleCoordinator(
+            sandbox_provider=provider, session_store=None, job_runtime=None,
+        )
+        assert await lifecycle._inspect_state(handle.ref) == (snapshot.state, snapshot.revision)
+    finally:
+        await handle.destroy()
+
+
+@pytest.mark.asyncio
 async def test_existing_workspace_quota_failure_is_typed_and_preserves_artifacts(tmp_path):
     from sagents.v2.contracts.errors import ErrorCategory
     from sagents.v2.i18n import localize_error
