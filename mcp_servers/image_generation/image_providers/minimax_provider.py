@@ -17,6 +17,12 @@ class MinimaxProvider(BaseImageProvider):
     default_model = "image-01"
     supports_reference_image = True  # 支持参考图
 
+    H3_MODELS = ("MiniMax-H3-Image", "MiniMax-H3-Image-Highspeed")
+    H3_ENDPOINTS = {
+        "global": "https://api.minimax.io/v1/images/generations",
+        "cn": "https://api.minimax.cn/v1/images/generations",
+    }
+
     # 支持的宽高比映射
     ASPECT_RATIO_MAP = {
         "1:1": "1:1",
@@ -39,8 +45,13 @@ class MinimaxProvider(BaseImageProvider):
                 "required": True,
                 "url": "https://platform.minimaxi.com",
             },
+            "MINIMAX_IMAGE_REGION": {
+                "description": "MiniMax H3 account region (cn or global)",
+                "required": False,
+                "default": "cn",
+            },
             cls.model_env_key: {
-                "description": "模型名称（如 image-01）",
+                "description": "Image model ID, including MiniMax-H3-Image or MiniMax-H3-Image-Highspeed",
                 "required": True,
                 "url": "https://platform.minimaxi.com/docs",
             },
@@ -57,6 +68,9 @@ export MINIMAX_MODEL=image-01"""
         super().__init__(api_key)
         # 模型名称在 generate_image 时动态获取
         self._model = None
+        if self.model in self.H3_MODELS:
+            self.supports_reference_image = False
+            self.allow_generation_fallback = False
 
     @property
     def model(self) -> str:
@@ -83,6 +97,11 @@ export MINIMAX_MODEL=image-01"""
         Returns:
             GeneratedImage: 生成的图片结果
         """
+        if self.model in self.H3_MODELS:
+            if reference_image:
+                raise ValueError("MiniMax H3 generation accepts text prompts only.")
+            return await self._generate_h3(prompt, aspect_ratio)
+
         # 构建请求头
         headers = {
             "Authorization": f"Bearer {self.api_key}",
@@ -137,3 +156,37 @@ export MINIMAX_MODEL=image-01"""
                 model=self.model,
                 provider=self.name,
             )
+
+    async def _generate_h3(self, prompt: str, aspect_ratio: str) -> GeneratedImage:
+        region = os.environ.get("MINIMAX_IMAGE_REGION", "cn").strip().lower()
+        if region not in self.H3_ENDPOINTS:
+            raise ValueError("MINIMAX_IMAGE_REGION must be cn or global.")
+
+        async with httpx.AsyncClient() as client:
+            response = await client.post(
+                self.H3_ENDPOINTS[region],
+                headers={"Authorization": f"Bearer {self.api_key}"},
+                json={
+                    "model": self.model,
+                    "prompt": prompt,
+                    "aspect_ratio": self.ASPECT_RATIO_MAP.get(aspect_ratio, "1:1"),
+                    "response_format": "b64_json",
+                    "output_format": "jpeg",
+                },
+                timeout=600.0,
+            )
+        response.raise_for_status()
+        images = response.json().get("data")
+        if not isinstance(images, list) or not images or not isinstance(images[0], dict):
+            raise ValueError("MiniMax H3 returned no image.")
+        image_data = images[0].get("b64_json")
+        if images[0].get("error") or not isinstance(image_data, str) or not image_data:
+            raise ValueError("MiniMax H3 returned no image data.")
+        return GeneratedImage(
+            image_data=image_data,
+            image_format="jpeg",
+            is_base64=True,
+            prompt=prompt,
+            model=self.model,
+            provider=self.name,
+        )
