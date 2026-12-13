@@ -70,6 +70,7 @@ class _SandboxRow:
     created_at: datetime
     updated_at: datetime
     files: dict[str, bytes] = field(default_factory=dict)
+    file_versions: dict[str, int] = field(default_factory=dict)
     attached_clients: int = 1
 
 
@@ -139,7 +140,10 @@ class _MemoryFileSystem:
             )
         row.files[normalized] = bytes(content)
         row.revision += 1
+        row.file_versions[normalized] = row.revision
         row.updated_at = self._provider._clock()
+        if callback := getattr(self, "on_workspace_change", None):
+            callback(self.normalize_path(path))
         return self._provider._file_stat(normalized, row.files[normalized])
 
     async def delete(self, path, *, intent, grant) -> None:
@@ -148,10 +152,13 @@ class _MemoryFileSystem:
         )
         try:
             del row.files[normalized]
+            row.file_versions.pop(normalized, None)
         except KeyError as exc:
             raise FileNotFoundError(normalized) from exc
         row.revision += 1
         row.updated_at = self._provider._clock()
+        if callback := getattr(self, "on_workspace_change", None):
+            callback(self.normalize_path(path))
 
     async def stat(self, path, *, intent, grant) -> FileStat:
         row, normalized = self._provider._authorize(
@@ -175,6 +182,19 @@ class _MemoryFileSystem:
             if candidate.startswith(prefix)
         )
 
+    def authorize_index(self, path, operation, *, intent, grant, size=0, version=None):
+        row, path = self._provider._authorize(self._sandbox_id, operation, path, intent, grant)
+        if row.spec.filesystem.max_file_bytes and size > row.spec.filesystem.max_file_bytes:
+            return False
+        return version is None or (path in row.files and str(row.file_versions.get(path, 0)) == version)
+
+    async def index_entry(self, path, *, intent, grant):
+        from sagents.v2.runtime.execution.sandbox.contracts import FileScanEntry
+        row, path = self._provider._authorize(self._sandbox_id, FileOperation.READ, path, intent, grant)
+        if path not in row.files:
+            raise FileNotFoundError(path)
+        return FileScanEntry(path=path, size=len(row.files[path]), version=str(row.file_versions.get(path, 0)))
+
     async def scan_paths(self, path, *, intent, grant, max_entries, excluded_dirs):
         from sagents.v2.runtime.execution.sandbox.contracts import FileScanEntry
         row, normalized = self._provider._authorize(
@@ -194,7 +214,7 @@ class _MemoryFileSystem:
                 continue
             if len(parts) > 65:
                 raise OverflowError("workspace scan exceeds maximum depth")
-            values.append(FileScanEntry(path=candidate, size=len(content), version=str(row.revision)))
+            values.append(FileScanEntry(path=candidate, size=len(content), version=str(row.file_versions.get(candidate, 0))))
         return tuple(sorted(values, key=lambda entry: entry.path))
 
 
@@ -573,6 +593,7 @@ class InMemorySandboxProvider:
                 "checkpoint policy/spec no longer matches",
             )
         row.files = dict(record[1])
+        row.file_versions = dict.fromkeys(row.files, row.revision + 1)
         row.state = SandboxState.READY
         row.revision += 1
         row.updated_at = self._clock()

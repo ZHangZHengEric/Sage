@@ -121,7 +121,10 @@ class ServerCubeBindingProvider:
                 "Cube binding differs from the admitted Run configuration"
             )
         user = command.config.execution_snapshot.tool_environment["workspace_user_id"]
-        return await self._provider(user).acquire(request)
+        binding = await self._provider(user).acquire(request)
+        binding.sandbox.workspace_indexes = self.host.workspace_indexes
+        binding.sandbox.index_root = self.host.paths.workspace_path(user, self.config.agent_id)
+        return binding
 
     async def close(self):
         results = await asyncio.gather(

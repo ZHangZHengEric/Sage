@@ -5,7 +5,7 @@ from __future__ import annotations
 import asyncio
 from functools import partial
 
-from sagents.v2.agent.observed import current_agent_observation
+from sagents.v2.agent.observation_scope import current_agent_observation
 from sagents.v2.contracts.errors import (
     ErrorCategory, RuntimeErrorInfo, SageV2Error, error_diagnostic_message, exception_diagnostic_message,
 )

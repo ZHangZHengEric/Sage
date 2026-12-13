@@ -88,7 +88,9 @@ class ServerWorkspaceBindingProvider:
             key = str(workspace)
             self._pending[key] = self._pending.get(key, 0) + 1
         try:
-            return await provider.acquire(request)
+            binding = await provider.acquire(request)
+            binding.sandbox.workspace_indexes = getattr(self.host, "workspace_indexes", None)
+            return binding
         finally:
             async with self._idle:
                 count = self._pending[key] - 1

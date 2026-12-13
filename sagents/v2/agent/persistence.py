@@ -9,7 +9,7 @@ from contextvars import ContextVar
 from dataclasses import dataclass
 
 from sagents.v2.agent.checkpoint_history import CheckpointHistory
-from sagents.v2.agent.observed import observe_state_commit
+from sagents.v2.agent.observation_scope import observe_state_commit
 from sagents.v2.agent.state import AgentLoopCheckpointCodec, AgentLoopCheckpointState
 from sagents.v2.contracts.checkpoint import Checkpoint, Suspension, SuspensionReason
 from sagents.v2.contracts.common import new_id

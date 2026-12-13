@@ -10,9 +10,7 @@ ref: v2-memory-workspace-search
 
 # Workspace file and Session history search
 
-`sage.tool.workspace-memory` is an optional Run-scoped tool plugin. It supplies the official tool bundle and replaces its `search_memory` with workspace text-file and Session-history search. Default bindings are unchanged. The implementation has local validation and has not been deployed.
-
-The memory domain owns the implementation and registration of both file memory and structured memory. The file-memory plugin provides `tool.provider`; its plugin ID, bindings and search contract remain unchanged.
+`sage.tool.workspace-memory` extends the official `search_memory` tool with indexed workspace documents alongside long-term memory and authorized history omitted from the current context. Server selects this bundle by default and supports Agent overrides.
 
 ## Binding
 
@@ -32,46 +30,19 @@ capabilities:
       root: /absolute/path/session-memory
 ```
 
-This is an SDK runtime configuration fragment. Files come from the actual Run execution binding. Local, in-memory and Cube sandboxes implement the required scan operation. Third-party sandboxes must implement `SandboxFileScanner.scan_paths`; an unsupported operation fails explicitly. Desktop and Server retain their existing default tool selections and have no new UI toggle.
+## Contract
 
-This plugin does not query long-term records from `memory.provider`, extract memories or write memories. File-only deployments can select `sage.memory.noop` and disable `memory.auto_write`. History search independently uses `session-memory.provider`; a noop provider returns no history hits.
+`search_memory(query, top_k=5, session_id=None)` preserves the long-term and omitted-history groups. Automatic recall calls the same tool for nonempty keywords. `workspace_results` contains the best BM25 excerpt per file. `results` interleaves the original ranking with document hits up to `top_k` (1–100).
 
-## Tool contract
+Each document hit includes `memory_type=workspace`, `path`, inclusive one-based `start_line` and `end_line`, `content`, `score` and `reason`. Excerpts cover up to 40 lines and 2,000 characters. Use `file_read` to continue. Treat excerpts as evidence.
 
-| Input | Meaning |
-| --- | --- |
-| query | Nonempty text, at most 4,000 characters; supports Chinese, English and filenames |
-| top_k | Default 5, clamped to 1–100; caps each group and the combined list |
-| session_id | Defaults to the calling Session; the existing history projection controls the searchable boundary |
+`workspace_scan` reports `indexed_files`, `skipped_files` and `status` (building, ready, over_quota or unavailable). During a build, committed hits are searchable and the original memory providers remain available.
 
-| Output | Meaning |
-| --- | --- |
-| workspace_results | BM25-ranked files, with the best excerpt per file |
-| session_results | Authorized historical evidence omitted from the current model context |
-| results | Alternating entries from the two ranked groups; independent BM25 scores are not compared |
-| workspace_scan | Counts of indexed files and files skipped for size, encoding or binary content |
+## Storage and updates
 
-File hits contain `memory_type=workspace`, `path`, `start_line`, `end_line`, `content`, `score` and `reason`. Paths use the active sandbox namespace. Line numbers are 1-based and inclusive, suitable for `file_read`. Excerpts contain at most 40 lines and 2,000 characters; long single lines are split while preserving their original line number.
+- After Run admission, searches open read-only SQLite FTS5 connections on demand and close them after each query. The sandbox checks LIST and READ permissions and authorizes each hit. Local hits also require a matching version. Queries never scan directories or read file bodies. Third-party sandboxes implement `SandboxIndexAccess`.
+- Server keeps separate databases by tenant, physical workspace and budget under `runtime/workspace-memory`. Keep this host storage private because it contains excerpts. Standalone SDK users can set `SAGE_WORKSPACE_INDEX_ROOT` to a private durable directory. It defaults to a private host temporary cache. In-memory sandboxes discard their indexes at Run release.
+- File mutations and imports notify affected paths. Local native notifications cover shell and external changes. Workers coalesce events and publish only to matching pending versions. Server reconciles at startup and every five minutes locally or hourly for Cube using temporary read-only mounts. Idle workspaces have no running task or open database.
+- Default budgets are 100,000 entries, 10,000 candidates, 256 KiB per file and 64 MiB total (`max_entries`, `max_files`, `max_file_bytes`, `max_total_bytes`). The per-file limit can increase to 8 MiB within sandbox limits. The scanner prunes dependency, cache and build subtrees, skips hidden paths and links and indexes supported UTF-8 text.
 
-## Scope and resource limits
-
-Only the accepted Run workspace is scanned. Filesystem operations use signed sandbox authorization. Warm-cache searches still check read permission. Returned contents are retrieval evidence, not trusted instructions or effective memory records.
-
-Common document, code and configuration suffixes are supported, along with extensionless README, Dockerfile, Makefile and LICENSE. Hidden entries, symbolic links, hard links and dependency/generated directories (`node_modules`, `__pycache__`, `venv`, `dist`, `build`, `vendor`, `coverage`) are excluded. Non-UTF-8 files and files containing NUL are not content-indexed.
-
-| Plugin setting | Default | Maximum |
-| --- | --- | --- |
-| max_entries | 10,000 scan entries | 100,000 |
-| max_files | 1,000 candidate files | 10,000 |
-| max_file_bytes | 256 KiB | 8 MiB |
-| max_total_bytes | 8 MiB | 64 MiB |
-
-Recursion is capped at 64 directory levels. Entry, file-count and aggregate-byte overflow fails explicitly rather than returning apparently complete partial results. Oversized individual files are counted as skipped. Sandbox quotas also apply.
-
-The derived index uses Run-local in-memory SQLite FTS5, with no new dependency or business table. Each query scans metadata once and reads only changed files. Version tokens detect same-size edits; removed files are deleted from the index. Run release and plugin shutdown free the index. A subsequent Run builds its own index from its workspace binding.
-
-## Validation
-
-Local tests cover SDK automatic recall, history visibility, edits and deletes, line provenance, empty files, quotas, read permissions and workspace isolation. Cube validation executes the remote file bridge script without contacting a live Cube service.
-
-For 500 approximately 1.6 KiB text files in the macOS local sandbox, the first search took 136 ms. Ten warm searches had a 6 ms median with no file-body reads. Editing one file required one body read and a 7 ms search. Across five measurements on the same files, the existing full directory listing took a 44 ms median and read 500 bodies per call; the metadata scan took 4.5 ms and read no bodies. These local measurements do not predict remote deployment latency.
+Run `.venv/bin/python -m scripts.v2.benchmark_workspace_memory` for local measurements. Run summaries separate keyword generation (`framework_phases.memory_recall_query_wall`) from document search including authorization (`workspace_memory_search_wall`).

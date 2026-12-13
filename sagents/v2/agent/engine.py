@@ -16,7 +16,6 @@ from dataclasses import dataclass
 from collections.abc import Callable, AsyncGenerator, Awaitable
 from contextlib import nullcontext
 from contextvars import ContextVar
-from functools import partial
 from typing import cast
 
 from sagents.v2.runtime.execution.ownership import (
@@ -25,9 +24,8 @@ from sagents.v2.runtime.execution.ownership import (
     model_retry_wait_scope,
     require_execution_ownership,
 )
-from sagents.v2.runtime.framework_phases import measure_framework_phase
 from sagents.v2.contracts.conversation import order_tool_context
-from sagents.v2.agent.observed import observe_preparation
+from sagents.v2.agent.observation_scope import observe_preparation
 from sagents.v2.agent.tool_execution import capture_tool_execution
 from sagents.v2.runtime.framework_phases import measure_framework_phase
 from sagents.v2.agent.progress import inspection_progress, repeated_cycles, tool_cycle_fingerprint
@@ -611,7 +609,11 @@ class AgentLoopEngine:
             query_options = {"run_id": run.run_id}
             if "language" in inspect.signature(generate).parameters:
                 query_options["language"] = run_prompt_language(command.config.metadata)
-            query = await generate(user_input, **query_options)
+            with observe_preparation(
+                run.run_id, "memory_recall_query", "记忆搜索词生成结束",
+                aggregate_phase="memory_recall_query_wall", session_id=run.session_id,
+            ):
+                query = await generate(user_input, **query_options)
         # Both preparations may write model recovery events. Finish them before
         # taking the revision used to commit the memory tool call.
         await tool_selection_task
@@ -779,7 +781,6 @@ class AgentLoopEngine:
         Legacy Runs without one retain the conservative tool-barrier recovery.
         """
 
-        store = self.runtime.session_store
         run, command, recovered = loaded if loaded is not None else await self._load_interrupted_run(run_id)
         if run.state not in {RunState.RUNNING, RunState.SUSPEND_REQUESTED}:
             return run
