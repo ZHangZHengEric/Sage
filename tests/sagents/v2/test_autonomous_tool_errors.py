@@ -2,6 +2,8 @@
 
 import pytest
 
+from sagents.v2.context.session_history import SessionEventModelProjector
+from sagents.v2.context.tool_feedback import RECOVERY_GUIDANCE
 from sagents.v2.contracts.commands import RunConfig
 from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
 from sagents.v2.contracts.items import TextBlock, JsonBlock
@@ -75,6 +77,7 @@ async def test_partial_tool_output_keeps_error_visible_and_agent_repairs(receive
     def check_feedback(request):
         tool = [msg for msg in request.messages if msg.role == "tool"][-1]
         assert tool.content[0] == JsonBlock(value={"partial": "kept"})
+        assert tool.content.count(TextBlock(text=RECOVERY_GUIDANCE)) == 1
         assert any(
             isinstance(block, TextBlock) and "tool.invalid_path" in block.text
             for block in tool.content
@@ -96,7 +99,12 @@ async def test_partial_tool_output_keeps_error_visible_and_agent_repairs(receive
     result = await engine.execute(handle.run_id, native.CONTEXT)
     assert result.state == native.RunState.COMPLETED
     assert len(calls) == 2
-    await assert_no_manual(runtime, handle.run_id)
+    events = await assert_no_manual(runtime, handle.run_id)
+    items = [event.data.item.data for event in events if event.type == "item.completed"]
+    assert all(RECOVERY_GUIDANCE not in str(item) for item in items)
+    replay = SessionEventModelProjector().project(events)
+    failed = next(msg for msg in replay if msg.role == "tool" and msg.tool_call_id == "bad")
+    assert failed.content.count(TextBlock(text=RECOVERY_GUIDANCE)) == 1
 
 
 async def test_read_only_unknown_result_needs_no_human_or_mutation_barrier():

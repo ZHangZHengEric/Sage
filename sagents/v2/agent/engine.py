@@ -60,6 +60,7 @@ from sagents.v2.agent.step_request import (
     tools_for_model_inputs,
 )
 from sagents.v2.context import ContextAssembler, DefaultContextAssembler
+from sagents.v2.context.tool_feedback import with_recovery_feedback
 from sagents.v2.context.system_context import with_session_context
 from sagents.v2.context.summary import reuse_summary_validation
 from sagents.v2.context.session_history import (
@@ -4669,9 +4670,9 @@ class AgentLoopEngine:
             if result.error is not None:
                 command = await self.runtime.session_store.get_start_command(run.run_id)
                 if command.config.autonomous_error_recovery:
-                    from sagents.v2.agent.autonomous_recovery import with_recovery_feedback
-
-                    result = with_recovery_feedback(result)
+                    result = result.model_copy(update={
+                        "metadata": {**result.metadata, "autonomous_error_recovery": True},
+                    })
 
             item_id = new_id("item")
             status = (
@@ -5323,7 +5324,9 @@ class AgentLoopEngine:
     @staticmethod
     def _tool_result_message(result) -> ModelMessage:
         content = result.content
-        if not content and result.error is not None:
+        if result.error is not None and result.metadata.get("autonomous_error_recovery"):
+            content = with_recovery_feedback(content, result.error)
+        elif not content and result.error is not None:
             content = (TextBlock(text=error_diagnostic_message(result.error)),)
         metadata = dict(result.metadata)
         metadata.pop("followup_user_message", None)

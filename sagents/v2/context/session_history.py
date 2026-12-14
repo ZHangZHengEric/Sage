@@ -11,6 +11,7 @@ from datetime import datetime
 from dataclasses import dataclass
 from typing import Protocol
 
+from sagents.v2.context.tool_feedback import with_recovery_feedback
 from sagents.v2.context.contracts import ContextBudget, RunHistoryWindow
 from sagents.v2.context.plugins.run_history_window import RecentRunHistoryWindow
 from sagents.v2.context.message_time import FROZEN_TIME_KEY, frozen_time_context, historical_time_context
@@ -255,6 +256,8 @@ class SessionEventModelProjector:
                         TextBlock(text=error_diagnostic_message(source.error)),
                         *content[1:],
                     )
+                if source.error is not None and source.metadata.get("autonomous_error_recovery"):
+                    content = with_recovery_feedback(content, source.error)
                 projected.append(
                     _ProjectedMessage(
                         message=ModelMessage(

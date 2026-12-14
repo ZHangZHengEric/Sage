@@ -7,18 +7,8 @@ from sagents.v2.agent.policy.continuation import (
     ContinuationDecision,
 )
 from sagents.v2.contracts.errors import ErrorCategory
-from sagents.v2.contracts.items import TextBlock
-from sagents.v2.contracts.errors import error_diagnostic_message
-from sagents.v2.tool.contracts import ToolExecutionResult
+from sagents.v2.context.tool_feedback import RECOVERY_GUIDANCE
 from sagents.v2.contracts.events import RuntimeEvent, ToolEventData
-
-RECOVERY_GUIDANCE = (
-    "Handle this failure autonomously using the recorded error and available tools. "
-    "Correct invalid inputs, inspect status or outputs, or choose a safe alternative. "
-    "Reuse successful sibling results; do not repeat completed operations. "
-    "Do not ask the user to diagnose a tool failure. Approval and genuinely missing "
-    "credentials, resources or task information still require the appropriate user action."
-)
 
 
 def autonomous_continuation(decision: ContinuationDecision) -> ContinuationDecision:
@@ -80,21 +70,3 @@ def unresolved_effects(
     return [
         (proposals.get(operation_id), data) for operation_id, data in unresolved.items()
     ]
-
-
-def with_recovery_feedback(result: ToolExecutionResult) -> ToolExecutionResult:
-    """Keep structured/partial output and append missing model-visible diagnostics."""
-    if result.error is None:
-        return result
-    diagnostic = error_diagnostic_message(result.error)
-    content = result.content
-    if not any(
-        isinstance(block, TextBlock) and diagnostic in block.text for block in content
-    ):
-        content = (*content, TextBlock(text=diagnostic))
-    if not any(
-        isinstance(block, TextBlock) and block.text == RECOVERY_GUIDANCE
-        for block in content
-    ):
-        content = (*content, TextBlock(text=RECOVERY_GUIDANCE))
-    return result.model_copy(update={"content": content})
