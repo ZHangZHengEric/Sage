@@ -163,6 +163,18 @@ class _LocalFileSystem:
     def normalize_path(self, path: str) -> str:
         return self.provider._wire_path(self.row, path)
 
+    def open_media(self, path, *, intent, grant):
+        """Authorize a read without loading or hashing the entire workspace file."""
+        from .support import files
+
+        candidate = self.provider._authorize(
+            self.row, FileOperation.READ, path, intent, grant
+        )
+        return files.open_media(
+            self.row.root, candidate.relative_to(self.row.root),
+            self.row.spec.filesystem.max_file_bytes,
+        )
+
     async def read_bytes(self, path, *, intent, grant):
         candidate = self.provider._authorize(
             self.row, FileOperation.READ, path, intent, grant

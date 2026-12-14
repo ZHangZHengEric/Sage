@@ -47,6 +47,18 @@ def _regular(fd):
     return info
 
 
+@contextmanager
+def open_media(root, relative, limit):
+    """Expose a seekable read handle only for the duration of a media operation."""
+    with parent_fd(root, relative) as (parent, name):
+        fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
+        with os.fdopen(fd, "rb") as stream:
+            info = _regular(stream.fileno())
+            if info.st_size <= 0 or (limit is not None and info.st_size > limit):
+                raise ValueError("invalid media size or file exceeds max_file_bytes")
+            yield stream
+
+
 def read(root, relative, limit):
     with parent_fd(root, relative) as (parent, name):
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)

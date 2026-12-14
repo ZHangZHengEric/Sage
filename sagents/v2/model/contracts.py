@@ -33,6 +33,7 @@ class ModelCapabilities(StrictModel):
     media_request_bytes: int | None = Field(default=None, gt=0)
     max_video_parts: int | None = Field(default=None, gt=0)
     hosts_inline_video: bool = False
+    supports_workspace_video: bool = False
     supports_structured_output: bool
     supports_continuation: bool = False
     max_input_tokens: int | None = Field(default=None, gt=0)

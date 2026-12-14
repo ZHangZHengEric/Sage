@@ -21,6 +21,7 @@ class ModelTermination(str, Enum):
 
 class ModelFailureKind(str, Enum):
     TRANSPORT = "transport"
+    SERVER_ERROR = "server_error"
     OVERLOADED = "overloaded"
     RATE_LIMIT = "rate_limit"
     QUOTA = "quota"

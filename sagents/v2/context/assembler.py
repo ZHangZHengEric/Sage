@@ -380,21 +380,24 @@ class DefaultContextAssembler:
             )
             if not selected:
                 continue
+            parts = [segment.content.rstrip() for segment in selected]
+            # Preserve the exact boundary without duplicating the snapshot or
+            # searching arbitrary prompts (including Skill examples) for tags.
+            spans = {}
+            for index, segment in enumerate(selected):
+                if segment.segment_id == "managed_sessions":
+                    start_offset = sum(len(part) + 1 for part in parts[:index])
+                    spans["managed_sessions_span"] = (start_offset, start_offset + len(parts[index]))
+                    break
             system_messages.append(
                 ModelMessage(
                     role="system",
-                    content=(
-                        TextBlock(
-                            text="\n".join(
-                                segment.content.rstrip() for segment in selected
-                            )
-                            + "\n"
-                        ),
-                    ),
+                    content=(TextBlock(text="\n".join(parts) + "\n"),),
                     metadata={
                         "context_segment_ids": tuple(
                             segment.segment_id for segment in selected
                         ),
+                        **spans,
                         "cache_segment": stability.value,
                         "sensitive": any(segment.sensitive for segment in selected),
                     },

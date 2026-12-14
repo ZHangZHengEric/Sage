@@ -45,10 +45,11 @@ from sagents.v2.model.contracts import (
     ModelResponse,
     ModelToolCall,
 )
+from sagents.v2.model.media_evidence import media_evidence
 from sagents.v2.model.delivery_text import clean_delivery_text
 from sagents.v2.contracts.model_recovery import ModelRecoveryAction, ModelRecoveryState, ModelFailure, ModelFailureKind
 from sagents.v2.model.recovery_policy import (
-    ModelRecoveryPolicy, checked_response, reserve_recovery, failure_from_error,
+    ModelRecoveryPolicy, checked_response, reserve_recovery, failure_from_error, project_retry_request,
 )
 from sagents.v2.agent.step_request import (
     AgentStepRequestBuilder,
@@ -1828,7 +1829,7 @@ class AgentLoopEngine:
                 return _DriveIteration(await self._fail(run, state, step_id, exc.info, context), state, empty_response_retries, context_overflow_retries, stop=True)
             except Exception as exc:
                 return _DriveIteration(await self._fail(run, state, step_id, RuntimeErrorInfo(code='loop.request_preparation_failed', category=ErrorCategory.PROVIDER_PERMANENT, message=exception_diagnostic_message(exc), safe_to_resume=True), context), state, empty_response_retries, context_overflow_retries, stop=True)
-            request = prepared_step.request
+            request = project_retry_request(prepared_step.request, state.model_recovery)
             with measure_framework_phase("model_budget_check"):
                 budget = await evaluate_run_budget(
                     self.runtime.session_store, run, self.clock(),
@@ -2493,6 +2494,7 @@ class AgentLoopEngine:
                     role="assistant",
                     content=(TextBlock(text=response.text),) if response.text else (),
                     tool_calls=response.tool_calls,
+                    metadata=media_evidence(response.provider_metadata),
                     provider_state=response.provider_state,
                 ),
             )
@@ -2562,6 +2564,7 @@ class AgentLoopEngine:
             ),
             tool_calls=() if message is None else message.tool_calls,
             finish_reason=state.pending_response_finish_reason,
+            provider_metadata={} if message is None else media_evidence(message.metadata),
             provider_state={} if message is None else message.provider_state,
         )
 
@@ -3105,7 +3108,7 @@ class AgentLoopEngine:
                     data=ItemEventData(operation="completed", item=item),
                 )
             )
-        if response.text or text_started or response.provider_state:
+        if response.text or text_started or response.provider_state or media_evidence(response.provider_metadata):
             text_value = response.text or text
             item = self._item(
                 text_item_id,
@@ -3115,6 +3118,7 @@ class AgentLoopEngine:
                 MessageItemData(
                     role="assistant",
                     content=((TextBlock(text=text_value),) if text_value else ()),
+                    metadata=media_evidence(response.provider_metadata),
                     provider_state=response.provider_state,
                 ),
             )
@@ -3370,19 +3374,26 @@ class AgentLoopEngine:
                 await restore_history_search(
                     with_session_context(command, run.session_id), state.messages, run_id=run.run_id
                 )
-        if call.tool_name == "analyze_audio":
-            from sagents.v2.tool.contracts import remote_audio_input
+        if call.tool_name in {"analyze_audio", "analyze_video"}:
+            from sagents.v2.tool.contracts import (
+                remote_audio_input,
+                workspace_video_input,
+            )
 
             capabilities = await media_capabilities(
                 self.model, command.config.model_bindings.get("primary", "primary")
             )
-            token = remote_audio_input.set(
-                capabilities is not None and capabilities.supports_remote_audio_input
-            )
+            if call.tool_name == "analyze_video":
+                flag = workspace_video_input
+                enabled = capabilities is not None and capabilities.supports_workspace_video
+            else:
+                flag = remote_audio_input
+                enabled = capabilities is not None and capabilities.supports_remote_audio_input
+            token = flag.set(enabled)
             try:
                 execution = asyncio.create_task(self.tool_executor.execute(call, context))
             finally:
-                remote_audio_input.reset(token)
+                flag.reset(token)
         else:
             execution = asyncio.create_task(self.tool_executor.execute(call, context))
         cancellable = definition.cancel_semantics in {

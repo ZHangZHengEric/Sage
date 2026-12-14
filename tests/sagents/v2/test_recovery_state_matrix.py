@@ -23,7 +23,7 @@ from sagents.v2.model.recovery_scope import (
 )
 
 NOW = datetime(2026, 11, 10, tzinfo=timezone.utc)
-TRANSIENT = {K.TRANSPORT, K.STREAM, K.OVERLOADED, K.RATE_LIMIT, K.CAPACITY}
+TRANSIENT = {K.TRANSPORT, K.STREAM, K.OVERLOADED, K.SERVER_ERROR, K.RATE_LIMIT, K.CAPACITY}
 GUIDED = {K.EMPTY, K.REASONING_ONLY, K.ARGUMENTS, K.STRUCTURED_OUTPUT}
 
 
@@ -36,6 +36,34 @@ def failure(kind, **facts):
         ),
         ModelFailure(kind=kind, **facts),
     )
+
+
+@pytest.mark.parametrize("phase,level", [("video_read", 1), ("transport", 0)])
+def test_media_retry_is_one_reservation_scoped_to_one_logical_call(phase, level):
+    from sagents.v2.model.contracts import ModelRequest
+    from sagents.v2.model.recovery_policy import project_retry_request, reserve_recovery
+
+    request = ModelRequest(
+        request_id="request", run_id="run", model_binding="primary",
+        messages=(), metadata={"marker": "original"},
+    )
+    error = failure(K.SERVER_ERROR, phase=phase)
+    state = ModelRecoveryState()
+    config = ModelRecoveryConfig()
+    decision = ModelRecoveryPolicy().decide(
+        error, state, config, now=NOW, purpose="agent", can_compress=True
+    )
+    reserved = reserve_recovery(
+        state, decision, config, now=NOW, logical_call_id="call", error=error
+    )
+    restored = ModelRecoveryState.model_validate_json(reserved.model_dump_json())
+    assert restored.run_requests == restored.episode_requests == 1
+    assert restored.counts["transient"] == 1
+    retry = project_retry_request(request, restored)
+    assert retry.metadata.get("video_read_retry", 0) == level
+    assert retry.metadata["marker"] == "original"
+    assert request.metadata == {"marker": "original"}
+    assert project_retry_request(request, restored.next_call()) is request
 
 
 @pytest.mark.parametrize("kind", list(K))

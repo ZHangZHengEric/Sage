@@ -17,6 +17,9 @@ from sagents.v2.contracts.items import ContentBlock
 remote_audio_input: ContextVar[bool] = ContextVar("tool_remote_audio_input", default=False)
 
 
+workspace_video_input: ContextVar[bool] = ContextVar("tool_workspace_video_input", default=False)
+
+
 class SideEffectLevel(str, Enum):
     NONE = "none"
     READ = "read"
