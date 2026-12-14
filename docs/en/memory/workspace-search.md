@@ -45,4 +45,19 @@ Each document hit includes `memory_type=workspace`, `path`, inclusive one-based 
 - File mutations and imports notify affected paths. Local native notifications cover shell and external changes. Workers coalesce events and publish only to matching pending versions. Server reconciles at startup and every five minutes locally or hourly for Cube using temporary read-only mounts. Idle workspaces have no running task or open database.
 - Default budgets are 100,000 entries, 10,000 candidates, 256 KiB per file and 64 MiB total (`max_entries`, `max_files`, `max_file_bytes`, `max_total_bytes`). The per-file limit can increase to 8 MiB within sandbox limits. The scanner prunes dependency, cache and build subtrees, skips hidden paths and links and indexes supported UTF-8 text.
 
+## Verification
+
 Run `.venv/bin/python -m scripts.v2.benchmark_workspace_memory` for local measurements. Run summaries separate keyword generation (`framework_phases.memory_recall_query_wall`) from document search including authorization (`workspace_memory_search_wall`).
+
+### Local verification on 2026-12-13
+
+On macOS, each synthetic workspace was tested with 200 top-five queries and 20 individual writes. The baseline approximated the average WithYI workspace in the migration inventory. The larger dataset used `--scale 5`.
+
+| Metric | Baseline | 5× |
+| --- | ---: | ---: |
+| Files / documents | 2,145 / 1,000 | 10,725 / 5,000 |
+| Initial background build | 1.04 s | 5.36 s |
+| Warm search including authorization, P95 | 8.43 ms | 31.51 ms |
+| Write completion to visibility, P95 | 93.19 ms | 93.33 ms |
+
+Repeated queries triggered no directory scans or document reads. The local server test used scripted model responses. Keyword generation took 19.16 ms and 41.48 ms across two runs, while authorized index queries took 2.72 ms and 4.57 ms. See the Chinese version of this page for the run IDs and measurement details.
