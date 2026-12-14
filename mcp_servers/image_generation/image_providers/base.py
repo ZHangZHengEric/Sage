@@ -18,6 +18,10 @@ class GeneratedImage:
     provider: str  # 提供商名称
 
 
+class ImageConfigurationError(ValueError):
+    """Local configuration rejected before dispatch. Trying another provider is safe."""
+
+
 class BaseImageProvider:
     """图片生成 Provider 基类"""
 

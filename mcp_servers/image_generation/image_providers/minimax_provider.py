@@ -5,7 +5,7 @@ Minimax (海螺AI) 图片生成 Provider
 import os
 import httpx
 from typing import Optional
-from .base import BaseImageProvider, GeneratedImage
+from .base import BaseImageProvider, GeneratedImage, ImageConfigurationError
 
 
 class MinimaxProvider(BaseImageProvider):
@@ -66,7 +66,6 @@ export MINIMAX_MODEL=image-01"""
 
     def __init__(self, api_key: str):
         super().__init__(api_key)
-        # 模型名称在 generate_image 时动态获取
         self._model = None
         if self.model in self.H3_MODELS:
             self.supports_reference_image = False
@@ -160,7 +159,7 @@ export MINIMAX_MODEL=image-01"""
     async def _generate_h3(self, prompt: str, aspect_ratio: str) -> GeneratedImage:
         region = os.environ.get("MINIMAX_IMAGE_REGION", "cn").strip().lower()
         if region not in self.H3_ENDPOINTS:
-            raise ValueError("MINIMAX_IMAGE_REGION must be cn or global.")
+            raise ImageConfigurationError("MINIMAX_IMAGE_REGION must be cn or global.")
 
         async with httpx.AsyncClient() as client:
             response = await client.post(
