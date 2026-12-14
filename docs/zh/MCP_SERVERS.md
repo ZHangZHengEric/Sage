@@ -57,7 +57,7 @@ Server 的 `/api/mcp` 请求使用 `url`，Desktop 的连接载荷使用 `stream
 凭据通过声明的 `credentials.provider` 依赖，使用 Run 请求上下文解析 `CredentialRef`。
 密钥保存在凭据提供者中，配置和持久化元数据只保存引用。
 `${REMOTE_MCP_API_KEY}` 是字面值，不会自动展开环境变量。
-完整注册、配置及标准执行示例见[标准宿主参考项目](../../examples/v2/standard_host/README.md)。
+完整注册、配置及标准执行示例见[标准宿主参考项目](https://github.com/ZHangZHengEric/Sage/blob/main/examples/v2/standard_host/README.md)。
 
 ### 发现、授权、调用与清理
 
@@ -132,20 +132,20 @@ SDK 的 stdio 清理或抑制取消的自定义会话工厂可能超过宿主等
 
 ## 免 Key 的 Parallel 搜索示例
 
-[可运行的 SAgents 示例](../../examples/v2/PARALLEL_SEARCH.md)通过 Streamable HTTP
+[可运行的 SAgents 示例](https://github.com/ZHangZHengEric/Sage/blob/main/examples/v2/PARALLEL_SEARCH.md)通过 Streamable HTTP
 使用 Parallel Search MCP，在不提供 Parallel API Key 的情况下，经 v2 桥接发现并调用
 网页搜索和页面抓取工具。示例由宿主显式调用；接入 Agent 时，请按上面的授权步骤配置。
 
 ## 免 Key 的 Keenable 搜索示例
 
-[Keenable 示例](../../examples/v2/KEENABLE_SEARCH.md)以同样方式通过 Streamable HTTP
+[Keenable 示例](https://github.com/ZHangZHengEric/Sage/blob/main/examples/v2/KEENABLE_SEARCH.md)以同样方式通过 Streamable HTTP
 使用 Keenable 的 MCP 服务：未设置 `KEENABLE_API_KEY` 时使用公共端点且不发送任何凭据；
 设置后改用带 `X-API-Key` 请求头的密钥端点。该示例同样由宿主显式调用。示例页面说明了
 会发送到托管服务的内容，并链接了该服务的速率限制与隐私说明。
 
 ## 可选的 You.com MCP 示例
 
-[You.com MCP 示例](../../examples/v2/YOUCOM_MCP.md)以同样方式通过 Streamable HTTP
+[You.com MCP 示例](https://github.com/ZHangZHengEric/Sage/blob/main/examples/v2/YOUCOM_MCP.md)以同样方式通过 Streamable HTTP
 使用 You.com 托管的 MCP 服务：未设置密钥时连接到 `https://api.you.com/mcp/free`
 （`you-search`、`you-extract`、`you-discover`，每天 100 次查询；免密钥的 extract
 只接受 `url`）。设置 `YDC_API_KEY` 后改用 `https://api.you.com/mcp`，并发送

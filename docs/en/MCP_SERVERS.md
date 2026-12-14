@@ -63,7 +63,7 @@ than secret values. `${REMOTE_MCP_API_KEY}` in an API-key field is a literal
 value, not automatic environment expansion. Do not commit tokens to configuration
 or include them in screenshots or logs.
 
-The runnable [standard host reference](../../examples/v2/standard_host/README.md)
+The runnable [standard host reference](https://github.com/ZHangZHengEric/Sage/blob/main/examples/v2/standard_host/README.md)
 exercises MCP alongside files, Shell, Skills, nested Teams and restart recovery.
 See the [host integration manual](architecture/sagents-host-development.md) for
 the registration, configuration and lifecycle contracts.
@@ -151,14 +151,14 @@ Pooling does not add a durable operation ledger or exactly-once execution.
 
 ## Keyless Parallel search example
 
-The [runnable SAgents example](../../examples/v2/PARALLEL_SEARCH.md) uses
+The [runnable SAgents example](https://github.com/ZHangZHengEric/Sage/blob/main/examples/v2/PARALLEL_SEARCH.md) uses
 Parallel Search MCP over Streamable HTTP to discover and execute web search and
 page fetch through the v2 bridge without a Parallel API key. It demonstrates
 explicit host-side calls; see the authorization steps above when wiring an Agent.
 
 ## Keyless Keenable search example
 
-The [Keenable example](../../examples/v2/KEENABLE_SEARCH.md) uses Keenable's MCP
+The [Keenable example](https://github.com/ZHangZHengEric/Sage/blob/main/examples/v2/KEENABLE_SEARCH.md) uses Keenable's MCP
 server over Streamable HTTP the same way: the public endpoint without credentials,
 or the keyed endpoint with an `X-API-Key` header when `KEENABLE_API_KEY` is set.
 It is also an explicit host-side call demo. Its page lists what is sent to the
@@ -166,7 +166,7 @@ hosted service and links the service's rate limits and privacy information.
 
 ## Opt-in You.com MCP example
 
-The [You.com MCP example](../../examples/v2/YOUCOM_MCP.md) uses You.com's hosted
+The [You.com MCP example](https://github.com/ZHangZHengEric/Sage/blob/main/examples/v2/YOUCOM_MCP.md) uses You.com's hosted
 MCP server over Streamable HTTP the same way. Without a key it connects to
 `https://api.you.com/mcp/free` (`you-search`, `you-extract`, and `you-discover`,
 100 queries per day; keyless extract accepts only a URL). With `YDC_API_KEY` it
