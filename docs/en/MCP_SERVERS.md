@@ -174,3 +174,18 @@ uses `https://api.you.com/mcp` and sends `Authorization: Bearer`. It is also an
 explicit host-side call demo. It does not change the built-in provider list,
 default search behavior, or fallback. Its page lists what is sent to the hosted
 service and links official MCP, authentication, rate-limit, and privacy docs.
+
+## Keyless WebRouter search example
+
+The [WebRouter example](../../examples/v2/WEBROUTER_SEARCH.md) starts WebRouter's
+local MCP server (`web-router-mcp`, tested with `0.17.0`) over stdio and executes
+search and page extract through the v2 bridge without any API key. WebRouter
+falls back across several free search and extract tiers, Nimble first, and names
+the service that answered; the query or URL may be sent to each service it
+attempts. The server is a trusted local executable installed in its own
+environment. The example starts it with an empty temporary config home and
+WebRouter's key-file switches off, and checks each server process before using
+it: it refuses a process that is not `0.17.0`, gives no or a malformed key
+report, or loaded keys from anywhere but an explicit `--env-file`. Tool calls are bounded
+at 120 seconds. It is also an explicit host-side call demo and does not change
+the built-in provider list, default search behavior, or fallback.
