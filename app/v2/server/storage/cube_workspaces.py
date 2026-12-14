@@ -6,13 +6,16 @@ download buffers and immutable Skill sources touch the Sage host filesystem.
 
 from __future__ import annotations
 
+import asyncio
 import base64
+from contextlib import asynccontextmanager
 import re
 from datetime import datetime, timezone
 from pathlib import PurePosixPath
 from tempfile import SpooledTemporaryFile
 from zipfile import ZipFile, ZIP_DEFLATED
 
+from sagents.v2.runtime.execution.sandbox.contracts import FileScanEntry
 from sagents.v2.runtime.execution.sandbox.plugins.cube import cube_volume_name
 from sagents.v2.runtime.execution.sandbox.plugins.cube.files import cube_file_call
 from app.v2.server.storage.downloads import (
@@ -443,3 +446,47 @@ class CubeWorkspaceStorage:
                     pass
 
         self._operation(user, agent, replace)
+
+
+class CubeIndexSource:
+    """One temporary read-only mount per maintenance batch, never per query."""
+
+    def __init__(self, root, config, volume, client):
+        self.root, self.config = root, config
+        self.volume, self.client = volume, client
+        self.sandbox = None
+
+    @asynccontextmanager
+    async def session(self):
+        creation = asyncio.create_task(asyncio.to_thread(
+            self.client.create_sandbox, self.volume, timeout=300, read_only=True, existing_only=True))
+        try:
+            self.sandbox = await asyncio.shield(creation)
+            yield
+        finally:
+            sandbox = await creation
+            self.sandbox = None
+            try:
+                await asyncio.to_thread(sandbox.kill)
+            finally:
+                if close := getattr(sandbox, "close", None):
+                    await asyncio.to_thread(close)
+
+    async def scan(self, path="."):
+        from sagents.v2.memory.plugins.workspace_memory.documents import EXCLUDED_DIRS
+        result = await asyncio.to_thread(cube_file_call, self.sandbox, "scan", path,
+                                         max_entries=self.config.max_entries, excluded_dirs=EXCLUDED_DIRS)
+        return [FileScanEntry(path=item["path"], size=item["size"], version=item["version"])
+                for item in result]
+
+    async def entry(self, path):
+        item = await asyncio.to_thread(cube_file_call, self.sandbox, "stat", path)
+        if not item["is_file"]:
+            raise IsADirectoryError(path)
+        return FileScanEntry(path=path, size=item["size"],
+                             version=str([item["size"], item["mtime_ns"], item["ctime_ns"]]))
+
+    async def read(self, path):
+        value = await asyncio.to_thread(cube_file_call, self.sandbox, "read", path,
+                                        max_bytes=self.config.max_file_bytes)
+        return base64.b64decode(value["data"])

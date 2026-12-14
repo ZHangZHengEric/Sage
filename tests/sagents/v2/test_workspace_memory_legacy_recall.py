@@ -1,5 +1,7 @@
 """Workspace search extends the original memory search without replacing it."""
 
+import asyncio
+
 import pytest
 
 from sagents.v2.context import ContextProjection
@@ -58,6 +60,7 @@ async def test_workspace_search_preserves_legacy_queries_and_result_groups(tmp_p
         tool_call_id="search", operation_id="search", idempotency_key="search",
         owner_run_id=run.run_id, owner_session_id=run.session_id, owner_agent_id="agent_1")
     try:
+        await asyncio.wait_for(plugin.tools.index.worker.ready.wait(), 5)
         legacy = await MemoryTools(official.runtime).search_memory(
             "cobaltcoffee", top_k=top_k, invocation=ToolInvocation(call, CONTEXT))
         actual = (await plugin.executor.execute(call, CONTEXT)).content[0].value
@@ -93,6 +96,7 @@ async def test_workspace_search_does_not_add_a_legacy_query_length_limit(tmp_pat
         tool_call_id="long-query", operation_id="long-query", idempotency_key="long-query",
         owner_run_id="run_1", owner_session_id="session_1", owner_agent_id="agent_1")
     try:
+        await asyncio.wait_for(plugin.tools.index.worker.ready.wait(), 5)
         legacy = await MemoryTools(plugin.runtime).search_memory(query, invocation=ToolInvocation(call, CONTEXT))
         actual = (await plugin.executor.execute(call, CONTEXT)).content[0].value
         assert actual["long_term_results"] == legacy["long_term_results"] == []

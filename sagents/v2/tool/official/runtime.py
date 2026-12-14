@@ -448,6 +448,9 @@ class OfficialToolRuntime:
         result = await self.sandbox.process.run(
             request, intent=intent, grant=self._grant(intent)
         )
+        if not hasattr(self.sandbox.filesystem, "watch_root"):
+            if callback := getattr(self.sandbox.filesystem, "on_workspace_change", None):
+                callback()
         if result.stdout:
             await emit("stdout", result.stdout)
         if result.stderr:

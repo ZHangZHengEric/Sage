@@ -182,7 +182,21 @@ def workspace_usage(root):
     return count, size
 
 
-def scan(root, relative, *, max_entries, excluded_dirs):
+def version(info):
+    return f"{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}"
+
+
+def metadata(root, relative):
+    with parent_fd(root, relative) as (parent, name):
+        info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if stat.S_ISDIR(info.st_mode):
+            raise IsADirectoryError(name)
+        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+            raise PermissionError("only regular files without hard links are allowed")
+        return info.st_size, version(info)
+
+
+def scan(root, relative, *, max_entries, excluded_dirs, filenames=None):
     """Enumerate regular file metadata without reading contents or following links."""
     result, scanned = [], 0
     flags = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
@@ -199,17 +213,26 @@ def scan(root, relative, *, max_entries, excluded_dirs):
                 name = entry.name
                 if name.startswith(".") or "\\" in name:
                     continue
-                info = entry.stat(follow_symlinks=False)
-                path = prefix / name
-                if stat.S_ISDIR(info.st_mode) and name not in excluded_dirs:
-                    child = os.open(name, flags, dir_fd=parent)
+                # Use dirent type before stat: skip entire trees and non-text
+                # leaves without constructing a Path or fetching inode metadata.
+                if entry.is_dir(follow_symlinks=False):
+                    if name in excluded_dirs:
+                        continue
                     try:
-                        walk(child, path, depth + 1)
+                        child = os.open(name, flags, dir_fd=parent)
+                    except (FileNotFoundError, NotADirectoryError):
+                        continue
+                    try:
+                        walk(child, prefix / name, depth + 1)
                     finally:
                         os.close(child)
-                elif stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
-                    version = f"{info.st_dev}:{info.st_ino}:{info.st_size}:{info.st_mtime_ns}:{info.st_ctime_ns}"
-                    result.append((path, info.st_size, version))
+                elif entry.is_file(follow_symlinks=False) and (filenames is None or filenames(name)):
+                    try:
+                        info = entry.stat(follow_symlinks=False)
+                    except FileNotFoundError:
+                        continue
+                    if stat.S_ISREG(info.st_mode) and info.st_nlink == 1:
+                        result.append((prefix / name, info.st_size, version(info)))
 
     fd = os.open(root, flags)
     try:

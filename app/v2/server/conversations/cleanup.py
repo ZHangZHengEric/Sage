@@ -120,6 +120,7 @@ async def _purge_workspace_data(host, service, tenant_id, agent_id, owner_id):
         raise RuntimeError("configured memory provider cannot purge a workspace")
     await forget_workspace(context.actor.tenant_id, tenant_id, agent_id,
                            private_scopes=private_memory)
+    await host.workspace_indexes.forget(tenant_id, agent_id)
     await finish_file_operation(clear_workspace, host.paths, tenant_id, agent_id)
     if host.workspace_storage is not None:
         await finish_file_operation(host.workspace_storage.clear_workspace, tenant_id, agent_id)

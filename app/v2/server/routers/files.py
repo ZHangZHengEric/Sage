@@ -148,4 +148,5 @@ async def workspace_delete(user: CurrentUser, host: HostDep, service: Conversati
             else:
                 status, code = 500, "workspace_storage_failure"
             return error_response(status_code=status, message=code, detail=code)
+    host.workspace_indexes.changed(owner_id, agent_id, [path])
     return success({"path": path, "deleted": deleted})

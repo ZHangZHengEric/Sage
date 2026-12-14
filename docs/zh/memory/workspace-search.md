@@ -10,9 +10,7 @@ ref: v2-memory-workspace-search
 
 # Workspace 文件与会话历史检索
 
-`sage.tool.workspace-memory` 是可选的 Run 级工具插件。它提供官方工具集合，并将其中的 `search_memory` 替换为 workspace 文本文件与会话历史联合检索。默认绑定不变；代码已在本地验证，尚未部署。
-
-文件记忆与结构化记忆均由记忆模块管理实现与注册。文件记忆插件提供的扩展能力为 `tool.provider`；插件 ID、绑定方式及检索契约保持不变。
+`sage.tool.workspace-memory` 在官方工具集合中扩展 `search_memory`，同时检索长期记忆、当前模型上下文省略的授权会话历史和当前工作区文档。Server 内置工具默认使用该插件，Agent 可以覆盖系统选择。
 
 ## 接入
 
@@ -32,46 +30,47 @@ capabilities:
       root: /absolute/path/session-memory
 ```
 
-这是 SDK 的运行时绑定片段。文件来自当前 Run 的执行绑定；本地、内存与 Cube 沙箱均实现所需的扫描接口。第三方沙箱需要实现 `SandboxFileScanner.scan_paths`，不支持时明确报错。Desktop 和 Server 的默认工具选择未切换，也未增加页面开关。
+## 调用与返回
 
-本插件不查询 `memory.provider` 中的长期记忆记录，也不提炼或写入记忆。纯文件记忆场景可绑定 `sage.memory.noop` 并关闭 `memory.auto_write`。会话历史检索独立使用 `session-memory.provider`；绑定 noop 时会话结果为空。
+`search_memory(query, top_k=5, session_id=None)` 沿用原有参数，`top_k` 限制为 1–100。自动召回生成非空搜索词后调用同一工具，空词跳过。长期记忆与历史保留原 `long_term_results`、`session_results` 及相对排名。`workspace_results` 按 BM25 排序，每个文件保留最佳片段。`results` 交替合并原结果与文档结果，最多返回 `top_k` 条。
 
-## 工具契约
+文件命中含 `memory_type=workspace`、`path`、`start_line`、`end_line`、`content`、`score` 和 `reason`。行号从 1 开始，包含两端。每段最多 40 行、2,000 字符，可用 `file_read` 继续读取。文件内容仅作证据。
 
-| 输入 | 含义 |
-| --- | --- |
-| query | 查询文本，不能为空，最多 4,000 字符；支持中文、英文和文件名 |
-| top_k | 默认 5，限制在 1–100；各组最多返回此数量，合并结果也受此限制 |
-| session_id | 默认使用当前工具调用所属 Session；可检索范围由既有历史投影边界决定 |
+`workspace_scan` 给出已提交的 `indexed_files`、`skipped_files` 和 `status`。建库中为 `building`，完成为 `ready`，超预算为 `over_quota`，存储不可用为 `unavailable`。首次建库期间可搜索已发布的文档，其他记忆来源独立工作。
 
-| 输出 | 含义 |
-| --- | --- |
-| workspace_results | 按 BM25 排序的文件命中，每个文件返回最佳片段 |
-| session_results | 已授权且未进入当前模型上下文的会话历史 |
-| results | 两组按各自名次交替合并；不比较不同语料库的 BM25 分数 |
-| workspace_scan | 当前已索引文件数及因大小、编码或二进制内容而跳过的文件数 |
+## 存储与更新
 
-文件命中包含 `memory_type=workspace`、`path`、`start_line`、`end_line`、`content`、`score` 和 `reason`。路径使用当前沙箱命名空间，行号从 1 开始且两端包含，可交给 `file_read` 继续读取。每个片段最多 40 行、2,000 字符；超长单行会分段，仍保留原行号。
-
-## 范围、隔离与资源
-
-搜索范围为当前 Run 的 workspace。所有目录扫描和文件读取都经过沙箱签名授权；缓存使用前仍检查读权限。文件内容作为检索证据返回，不成为受信任指令，也不写入有效记忆库。
-
-支持常见文档、代码和配置文本后缀，以及无后缀的 README、Dockerfile、Makefile、LICENSE。跳过隐藏文件和目录、符号链接、硬链接，以及 `node_modules`、`__pycache__`、`venv`、`dist`、`build`、`vendor`、`coverage` 目录。非 UTF-8 文本及含 NUL 的文件不建立内容索引。
-
-| 插件参数 | 默认值 | 上限 |
-| --- | --- | --- |
-| max_entries | 10,000 个扫描项 | 100,000 |
-| max_files | 1,000 个候选文件 | 10,000 |
-| max_file_bytes | 256 KiB | 8 MiB |
-| max_total_bytes | 8 MiB | 64 MiB |
-
-目录最多递归 64 层。超过扫描项、候选文件数或总字节预算时明确失败，不返回貌似完整的部分结果。超过单文件大小限制的文件计入跳过数量。底层沙箱自身的配额仍然生效。
-
-索引为 Run 内存中的 SQLite FTS5，无新增依赖或业务表。每次查询扫描一次元数据，只读取变化文件；相同大小的编辑通过版本标记识别，删除会清理对应索引。Run 结束或插件关闭时释放索引，下一个 Run 按其绑定的 workspace 重建。
+- Run 建立后使用沙箱授权接入索引。查询按需打开只读 SQLite FTS5 连接，完成即关闭。每次检查 LIST、READ 和命中路径的读权限，本地还校验当前文件版本。查询不遍历目录、不读取正文。第三方沙箱需实现 `SandboxIndexAccess`。
+- Server 在 `runtime/workspace-memory` 按沙箱租户、实际工作区和索引预算分库。目录含原文片段，须位于 Agent 不可访问的宿主存储。独立 SDK 默认使用宿主临时目录下的私有缓存，建议通过 `SAGE_WORKSPACE_INDEX_ROOT` 指定持久私有目录。内存沙箱随 Run 清理。
+- 首次启用、重启和低频核对在后台按版本刷新。文件写入、删除和批量导入发送路径通知，本地原生监听补充 Shell 和外部同步。连续通知按路径合并。旧任务只能发布到对应版本的待办记录。Server 空闲时无常驻索引连接或单工作区任务。本地每 5 分钟核对，Cube 每小时核对，维护批次使用临时只读挂载。
+- 默认上限为 100,000 个扫描项、10,000 个候选文件、每文件 256 KiB、合计 64 MiB，对应 `max_entries`、`max_files`、`max_file_bytes`、`max_total_bytes`。单文件可配置至 8 MiB，仍受沙箱上限约束。只索引支持的 UTF-8 文本，跳过隐藏路径、链接、二进制和过大文件。依赖、缓存和构建目录在进入前剪枝。
 
 ## 验证
 
-本地测试覆盖真实 SDK 自动召回、历史可见范围、文件编辑删除、行号、空文件、配额、读权限和工作区隔离。Cube 验证执行了远程文件桥接脚本，未连接真实 Cube 服务。
+运行 `.venv/bin/python -m scripts.v2.benchmark_workspace_memory` 测量剪枝、建库、暖查询和写入可见延迟。启用 Run 观测后，`framework_phases.memory_recall_query_wall` 记录搜索词生成耗时，`workspace_memory_search_wall` 记录文档索引查询和授权耗时。真实模型网络延迟需从实际部署的 Run 读取。
 
-macOS 本地沙箱下 500 个约 1.6 KiB 文本文件的测量：首次查询 136 ms；10 次热查询中位数 6 ms、正文读取 0 次；修改一个文件后查询 7 ms、正文读取 1 次。相同文件集合的 5 次目录接口测量中，旧完整列表中位数 44 ms、每次读取 500 个正文，新元数据扫描中位数 4.5 ms、正文读取 0 次。这些是本地测量，不代表远端部署延迟。
+### 2026-12-13 本地验收
+
+在 macOS 上使用合成数据，按 WithYI 迁移盘点中每个工作区的平均文件数、逻辑总字节数和依赖占比构造基准组。文档为中英文笔记、项目、健康及记忆文本，附件用稀疏文件模拟。放大组用 `--scale 5` 复现。每组执行 200 次 Top-5 查询和 20 次独立写入。
+
+| 指标 | 基准组 | 5 倍组 |
+| --- | ---: | ---: |
+| 总文件数 / 文档数 | 2,145 / 1,000 | 10,725 / 5,000 |
+| 文档正文 | 6.86 MB | 34.58 MB |
+| 后台元数据扫描 P50，剪枝前 → 后 | 30.50 → 14.36 ms | 136.69 → 65.16 ms |
+| 首次后台建库 | 1.04 s | 5.36 s |
+| 暖索引含授权 P50 / P95 | 5.88 / 8.43 ms | 17.10 / 31.51 ms |
+| 暖索引最大值 | 10.02 ms | 108.95 ms |
+| 写入完成至可见 P95 / 最大值 | 93.19 / 93.87 ms | 93.33 / 93.72 ms |
+| 直接生成搜索词 P95 | 0.0016 ms | 0.0021 ms |
+
+两个规模的查询均未增加目录扫描或文档正文读取。写入后每 10 ms 轮询一次，20 次写入各组均只读取 20 份正文，未触发目录扫描。计时从写入接口成功返回开始，不包含上传传输及沙箱写入配额检查。
+
+本地 Server 测试 `tests/app/v2/server/test_workspace_document_recall.py` 在 Run 间批量导入 129 份文档，从会话事件中按工具调用 ID 配对 `search_memory` 及返回值。以下两次自动召回均命中 `projects/book/plan.md` 第 1–2 行，另一租户命中为空。两次均未新增目录扫描或正文读取。
+
+| Run | 生成搜索词 | 索引查询含授权 |
+| --- | ---: | ---: |
+| `run_20261213T150939975710Z_2bb34f01a872410cb048463e38eed308` | 19.16 ms | 2.72 ms |
+| `run_20261213T150940334114Z_786aa80744b941e69da65fe1019dcc2d` | 41.48 ms | 4.57 ms |
+
+Server 使用真实的 LLM 搜索词生成流程和脚本模型响应，测量包括框架和本地记录开销。未调用线上模型。Cube 测试在隔离目录执行文件桥接脚本，未连接远端服务。

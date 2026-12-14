@@ -136,6 +136,7 @@ class _CubeRow:
 class _CubeFiles:
     def __init__(self, provider, row):
         self.provider, self.row = provider, row
+        self.index_file_limit = row.spec.filesystem.max_file_bytes or 8 * 1024 * 1024
 
     def normalize_path(self, path):
         parts = relative_parts(path)
@@ -178,6 +179,8 @@ class _CubeFiles:
         )
         self.row.revision += 1
         self.row.updated_at = utc_now()
+        if callback := getattr(self, "on_workspace_change", None):
+            callback(self.normalize_path(path))
         return self.provider._file_stat(value)
 
     async def delete(self, path, *, intent, grant):
@@ -185,6 +188,8 @@ class _CubeFiles:
                          policy_operation=FileOperation.DELETE)
         self.row.revision += 1
         self.row.updated_at = utc_now()
+        if callback := getattr(self, "on_workspace_change", None):
+            callback(self.normalize_path(path))
 
     async def stat(self, path, *, intent, grant):
         value = await self._call("stat", path, intent=intent, grant=grant,
@@ -195,6 +200,18 @@ class _CubeFiles:
         values = await self._call("walk", path, intent=intent, grant=grant,
                                   policy_operation=FileOperation.LIST)
         return tuple(self.provider._file_stat(item) for item in values)
+
+    def authorize_index(self, path, operation, *, intent, grant, size=0, version=None):
+        self.provider._authorize(self.row, operation, path, intent, grant)
+        return size <= (self.row.spec.filesystem.max_file_bytes or 8 * 1024 * 1024)
+
+    async def index_entry(self, path, *, intent, grant):
+        from sagents.v2.runtime.execution.sandbox.contracts import FileScanEntry
+        item = await self._call("stat", path, intent=intent, grant=grant, policy_operation=FileOperation.READ)
+        if not item["is_file"]:
+            raise IsADirectoryError(path)
+        version = str([item["size"], item["mtime_ns"], item["ctime_ns"]])
+        return FileScanEntry(path=path, size=item["size"], version=version)
 
     async def scan_paths(self, path, *, intent, grant, max_entries, excluded_dirs):
         from sagents.v2.runtime.execution.sandbox.contracts import FileScanEntry

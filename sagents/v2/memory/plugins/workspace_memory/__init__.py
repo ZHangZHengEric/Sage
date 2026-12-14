@@ -7,6 +7,7 @@ from pydantic import Field
 
 from sagents.v2.contracts.common import StrictModel
 from sagents.v2.memory.plugins.workspace_memory.index import WorkspaceIndex
+from sagents.v2.runtime.framework_phases import measure_framework_phase
 from sagents.v2.runtime.extensions import (
     CapabilityOffer,
     ExtensionDependency,
@@ -25,10 +26,10 @@ from sagents.v2.tool.official.memory import MemoryTools
 
 
 class WorkspaceMemoryConfig(StrictModel):
-    max_entries: int = Field(default=10000, ge=1, le=100000)
-    max_files: int = Field(default=1000, ge=1, le=10000)
+    max_entries: int = Field(default=100000, ge=1, le=100000)
+    max_files: int = Field(default=10000, ge=1, le=10000)
     max_file_bytes: int = Field(default=256 * 1024, ge=1, le=8 * 1024 * 1024)
-    max_total_bytes: int = Field(default=8 * 1024 * 1024, ge=1, le=64 * 1024 * 1024)
+    max_total_bytes: int = Field(default=64 * 1024 * 1024, ge=1, le=64 * 1024 * 1024)
 
 
 class WorkspaceMemoryTools:
@@ -49,7 +50,8 @@ class WorkspaceMemoryTools:
             query, top_k=top_k, session_id=session_id, invocation=invocation,
         )
         limit = max(1, min(top_k, 100))
-        workspace_results, scan = await self.index.search(query, limit, invocation)
+        with measure_framework_phase("workspace_memory_search_wall"):
+            workspace_results, scan = await self.index.search(query, limit, invocation)
         # Keep the original ranking intact. File scores belong to a separate
         # corpus, so interleave rather than compare them with memory scores.
         combined = [hit for pair in zip_longest(memory["results"], workspace_results)
@@ -75,8 +77,9 @@ class WorkspaceMemoryToolPlugin:
     )
 
     def __init__(self, runtime, **config):
-        if not callable(getattr(runtime.sandbox.filesystem, "scan_paths", None)):
-            raise TypeError("workspace memory requires SandboxFileScanner.scan_paths")
+        for method in ("scan_paths", "index_entry", "authorize_index"):
+            if not callable(getattr(runtime.sandbox.filesystem, method, None)):
+                raise TypeError(f"workspace memory requires sandbox filesystem.{method}")
         self.runtime = runtime
         self.tools = WorkspaceMemoryTools(runtime, WorkspaceMemoryConfig(**config))
         official = OfficialToolPlugin(runtime)

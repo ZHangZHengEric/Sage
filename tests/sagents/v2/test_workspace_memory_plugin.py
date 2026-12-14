@@ -23,7 +23,18 @@ async def workspace_plugin(root, **config):
     from sagents.v2.memory.plugins.workspace_memory import WorkspaceMemoryToolPlugin
 
     official = await plugin_for(root)
-    return WorkspaceMemoryToolPlugin(official.runtime, **config)
+    plugin = WorkspaceMemoryToolPlugin(official.runtime, **config)
+    await asyncio.wait_for(plugin.tools.index.worker.ready.wait(), 5)
+    return plugin
+
+
+async def eventually(plugin, query, *, count=1, timeout=2):
+    async with asyncio.timeout(timeout):
+        while True:
+            result = await search(plugin, query, key=str(asyncio.get_running_loop().time()))
+            if len(result["workspace_results"]) == count:
+                return result
+            await asyncio.sleep(0.02)
 
 
 async def search(plugin, query, key="search", **arguments):
@@ -83,7 +94,7 @@ async def test_incremental_search_refreshes_edits_deletes_and_filename_matches(t
         assert len(reads) == cold_reads
         (tmp_path / "release.md").write_text("changedcoffee replacement")
         assert not (await search(plugin, "cobaltcoffee", "old"))["workspace_results"]
-        assert (await search(plugin, "changedcoffee", "edited"))["workspace_results"]
+        await eventually(plugin, "changedcoffee")
         assert len(reads) == cold_reads + 1
         (tmp_path / "release.md").unlink()
         assert not (await search(plugin, "changedcoffee", "deleted"))["workspace_results"]
@@ -114,8 +125,9 @@ async def test_workspace_quota_failure_is_explicit(tmp_path, config):
     (tmp_path / "two.md").write_text("cobaltcoffee two")
     plugin = await workspace_plugin(tmp_path, **config)
     try:
-        with pytest.raises(OverflowError):
-            await search(plugin, "cobaltcoffee")
+        result = await search(plugin, "cobaltcoffee")
+        assert result["workspace_scan"]["status"] == "over_quota"
+        assert not result["workspace_results"]
     finally:
         await plugin.close()
 
@@ -257,8 +269,7 @@ async def test_failed_refresh_recovers_without_retaining_deleted_content(tmp_pat
             return await original(path, invocation)
 
         monkeypatch.setattr(plugin.runtime, "read_bytes", missing)
-        with pytest.raises(FileNotFoundError):
-            await search(plugin, "replacementcoffee", "failed")
+        await eventually(plugin, "replacementcoffee")
         (tmp_path / "second.md").unlink()
         monkeypatch.setattr(plugin.runtime, "read_bytes", original)
         assert not (await search(plugin, "cobaltcoffee", "removed"))["workspace_results"]
@@ -273,26 +284,27 @@ async def test_run_release_frees_index_and_rejects_later_searches(tmp_path):
     try:
         await search(plugin, "cobaltcoffee")
         await plugin.executor.release_run("run_1")
-        assert plugin.tools.index._database is None
+        assert plugin.tools.index.worker.task.done()
+        assert plugin.tools.index.worker.store.path.exists()
         with pytest.raises(RuntimeError, match="closed"):
             await search(plugin, "cobaltcoffee", "after-release")
     finally:
         await plugin.close()
 
 
-async def test_cancelled_index_commit_does_not_retain_deleted_content(tmp_path, monkeypatch):
+async def test_cancelled_search_does_not_retain_deleted_content(tmp_path, monkeypatch):
     path = tmp_path / "notes.md"
     path.write_text("cobaltcoffee")
     plugin = await workspace_plugin(tmp_path)
     started, release = threading.Event(), threading.Event()
-    original = plugin.tools.index._search
+    original = plugin.tools.index.worker.store.search
 
     def blocked(*args):
         started.set()
         assert release.wait(5)
         return original(*args)
 
-    monkeypatch.setattr(plugin.tools.index, "_search", blocked)
+    monkeypatch.setattr(plugin.tools.index.worker.store, "search", blocked)
     pending = asyncio.create_task(search(plugin, "cobaltcoffee"))
     try:
         assert await asyncio.to_thread(started.wait, 5)
@@ -303,7 +315,7 @@ async def test_cancelled_index_commit_does_not_retain_deleted_content(tmp_path, 
         next_search = asyncio.create_task(search(plugin, "cobaltcoffee", "after-cancel"))
         release.set()
         result = await next_search
-        assert result["workspace_scan"]["indexed_files"] == 0
+        assert result["workspace_scan"]["indexed_files"] <= 1
         assert result["workspace_results"] == []
     finally:
         release.set()

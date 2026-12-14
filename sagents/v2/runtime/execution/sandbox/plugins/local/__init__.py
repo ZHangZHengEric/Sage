@@ -156,6 +156,9 @@ class _LocalFileSystem:
     def __init__(self, provider: "LocalWorkspaceSandboxProvider", row: _LocalRow):
         self.provider = provider
         self.row = row
+        self.watch_root = row.root
+        self.index_file_limit = min(row.spec.filesystem.max_file_bytes or row.spec.resources.memory_mb * 1024**2,
+                                    row.spec.resources.memory_mb * 1024**2)
 
     def normalize_path(self, path: str) -> str:
         return self.provider._wire_path(self.row, path)
@@ -211,10 +214,13 @@ class _LocalFileSystem:
             )
             self.row.revision += 1
             self.row.updated_at = utc_now()
-            return FileStat(
+            result = FileStat(
                 path=self.row.boundary.paths.wire_path(candidate), size=len(content),
                 is_file=True, is_directory=False, content_hash=content_hash,
             )
+        if callback := getattr(self, "on_workspace_change", None):
+            callback(path)
+        return result
 
     async def delete(self, path, *, intent, grant):
         candidate = self.provider._authorize(
@@ -229,6 +235,8 @@ class _LocalFileSystem:
             )
             self.row.revision += 1
             self.row.updated_at = utc_now()
+        if callback := getattr(self, "on_workspace_change", None):
+            callback(path)
 
     async def stat(self, path, *, intent, grant):
         candidate = self.provider._authorize(
@@ -288,7 +296,25 @@ class _LocalFileSystem:
         finally:
             cancelled.set()
 
-    async def scan_paths(self, path, *, intent, grant, max_entries, excluded_dirs):
+    def authorize_index(self, path, operation, *, intent, grant, size=0, version=None):
+        # stat() computes a content hash. Cached snippets only need the signed
+        # policy check and no-follow identity check, never a body read.
+        candidate = self.provider._authorize(self.row, operation, path, intent, grant)
+        if size > self.index_file_limit:
+            return False
+        if version is not None:
+            from .support import files
+            return files.metadata(self.row.root, candidate.relative_to(self.row.root)) == (size, version)
+        return True
+
+    async def index_entry(self, path, *, intent, grant):
+        from sagents.v2.runtime.execution.sandbox.contracts import FileScanEntry
+        from .support import files
+        candidate = self.provider._authorize(self.row, FileOperation.READ, path, intent, grant)
+        size, version = await asyncio.to_thread(files.metadata, self.row.root, candidate.relative_to(self.row.root))
+        return FileScanEntry(path=path, size=size, version=version)
+
+    async def scan_paths(self, path, *, intent, grant, max_entries, excluded_dirs, filenames=None):
         from sagents.v2.runtime.execution.sandbox.contracts import FileScanEntry
         from .support import files
         from .support.paths import LocalSandboxPaths
@@ -296,7 +322,7 @@ class _LocalFileSystem:
         candidate = self.provider._authorize(self.row, FileOperation.LIST, path, intent, grant)
         values = await asyncio.to_thread(
             files.scan, self.row.root, candidate.relative_to(self.row.root),
-            max_entries=max_entries, excluded_dirs=excluded_dirs,
+            max_entries=max_entries, excluded_dirs=excluded_dirs, filenames=filenames,
         )
         paths = LocalSandboxPaths(self.row.root, self.row.spec.workspace_root, sys.platform)
         return tuple(FileScanEntry(path=paths.wire_path(self.row.root / relative), size=size, version=version)

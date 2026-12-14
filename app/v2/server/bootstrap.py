@@ -98,6 +98,8 @@ class ServerHost:
             linux_execution_uid=settings.linux_execution_uid,
             linux_execution_gid=settings.linux_execution_gid,
         )
+        from app.v2.server.memory.workspace_indexes import WorkspaceIndexes
+        self.workspace_indexes = WorkspaceIndexes(self.paths)
         self._concurrency_config = RunConcurrencyConfig(self.paths.data_root)
         self._run_quota: SchedulerQuotaGroup | None = None
 
@@ -405,6 +407,9 @@ class ServerHost:
             await self.im.initialize()
             # Restore archived Agents with the host services above before any
             # background intake can submit work to the dispatcher.
+            self.workspace_indexes.start(
+                self.execution.sandbox_provider.client if self.workspace_storage is not None else None
+            )
             await self.application.service("execution.dispatcher").start()
             self.im.start_worker()
             self._track(asyncio.create_task(self._expire_approvals(runs), name="approval-expiration"))
@@ -466,6 +471,7 @@ class ServerHost:
             with shutdown_phase("application"):
                 await self._application.close()
         self._application = None
+        await self.workspace_indexes.close()
         with shutdown_phase("skill_indexes"):
             for index in self.skill_search_indexes.values():
                 await asyncio.to_thread(index.close)

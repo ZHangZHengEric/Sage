@@ -63,7 +63,7 @@ than secret values. `${REMOTE_MCP_API_KEY}` in an API-key field is a literal
 value, not automatic environment expansion. Do not commit tokens to configuration
 or include them in screenshots or logs.
 
-The runnable [standard host reference](../../examples/v2/standard_host/README.md)
+The runnable [standard host reference](https://github.com/ZHangZHengEric/Sage/blob/main/examples/v2/standard_host/README.md)
 exercises MCP alongside files, Shell, Skills, nested Teams and restart recovery.
 See the [host integration manual](architecture/sagents-host-development.md) for
 the registration, configuration and lifecycle contracts.
@@ -151,14 +151,14 @@ Pooling does not add a durable operation ledger or exactly-once execution.
 
 ## Keyless Parallel search example
 
-The [runnable SAgents example](../../examples/v2/PARALLEL_SEARCH.md) uses
+The [runnable SAgents example](https://github.com/ZHangZHengEric/Sage/blob/main/examples/v2/PARALLEL_SEARCH.md) uses
 Parallel Search MCP over Streamable HTTP to discover and execute web search and
 page fetch through the v2 bridge without a Parallel API key. It demonstrates
 explicit host-side calls; see the authorization steps above when wiring an Agent.
 
 ## Keyless Keenable search example
 
-The [Keenable example](../../examples/v2/KEENABLE_SEARCH.md) uses Keenable's MCP
+The [Keenable example](https://github.com/ZHangZHengEric/Sage/blob/main/examples/v2/KEENABLE_SEARCH.md) uses Keenable's MCP
 server over Streamable HTTP the same way: the public endpoint without credentials,
 or the keyed endpoint with an `X-API-Key` header when `KEENABLE_API_KEY` is set.
 It is also an explicit host-side call demo. Its page lists what is sent to the
@@ -166,7 +166,7 @@ hosted service and links the service's rate limits and privacy information.
 
 ## Opt-in You.com MCP example
 
-The [You.com MCP example](../../examples/v2/YOUCOM_MCP.md) uses You.com's hosted
+The [You.com MCP example](https://github.com/ZHangZHengEric/Sage/blob/main/examples/v2/YOUCOM_MCP.md) uses You.com's hosted
 MCP server over Streamable HTTP the same way. Without a key it connects to
 `https://api.you.com/mcp/free` (`you-search`, `you-extract`, and `you-discover`,
 100 queries per day; keyless extract accepts only a URL). With `YDC_API_KEY` it
@@ -174,3 +174,18 @@ uses `https://api.you.com/mcp` and sends `Authorization: Bearer`. It is also an
 explicit host-side call demo. It does not change the built-in provider list,
 default search behavior, or fallback. Its page lists what is sent to the hosted
 service and links official MCP, authentication, rate-limit, and privacy docs.
+
+## Keyless WebRouter search example
+
+The [WebRouter example](../../examples/v2/WEBROUTER_SEARCH.md) starts WebRouter's
+local MCP server (`web-router-mcp`, tested with `0.17.0`) over stdio and executes
+search and page extract through the v2 bridge without any API key. WebRouter
+falls back across several free search and extract tiers, Nimble first, and names
+the service that answered; the query or URL may be sent to each service it
+attempts. The server is a trusted local executable installed in its own
+environment. The example starts it with an empty temporary config home and
+WebRouter's key-file switches off, and checks each server process before using
+it: it refuses a process that is not `0.17.0`, gives no or a malformed key
+report, or loaded keys from anywhere but an explicit `--env-file`. Tool calls are bounded
+at 120 seconds. It is also an explicit host-side call demo and does not change
+the built-in provider list, default search behavior, or fallback.

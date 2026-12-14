@@ -10,6 +10,7 @@ from __future__ import annotations
 from typing import Protocol, AsyncContextManager
 
 from sagents.v2.runtime.execution.sandbox.contracts import (
+    FileOperation,
     FileScanEntry,
     FileStat,
     NetworkRequest,
@@ -79,6 +80,19 @@ class SandboxFileScanner(Protocol):
         hard links are followed. Exceeding the entry budget raises OverflowError.
         """
         ...
+
+
+class SandboxIndexAccess(SandboxFileScanner, Protocol):
+    """Signed access to a cached document. Neither check may read a body."""
+
+    def authorize_index(
+        self, path: str, operation: FileOperation, *, intent: OperationIntent,
+        grant: SandboxGrant, size: int = 0, version: str | None = None,
+    ) -> bool: ...
+
+    async def index_entry(
+        self, path: str, *, intent: OperationIntent, grant: SandboxGrant,
+    ) -> FileScanEntry: ...
 
 
 class SandboxProcessStream(Protocol):

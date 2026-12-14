@@ -657,6 +657,9 @@ async def put_workspace_files(body: WorkspaceImport, caller: CallerDep, host: Ho
                     body.directory, dict.fromkeys(paths, "") if paths is not None else body.files,
                     validate_only=validate_only,
                 )
+                if not validate_only:
+                    host.workspace_indexes.changed(caller.tenant_id, caller.agent_id,
+                        [f"{body.directory}/{name}" for name in body.files])
                 return success({"directory": body.directory, "file_count": count,
                                 "overwrite": True, "validated": validate_only,
                                 "audio_file_limit": MAX_AUDIO_FILE_BYTES})
@@ -673,6 +676,8 @@ async def put_workspace_files(body: WorkspaceImport, caller: CallerDep, host: Ho
     except (ValueError, OSError) as exc:
         raise _error("invalid_workspace", ErrorCategory.VALIDATION,
                      "invalid workspace files") from exc
+    host.workspace_indexes.changed(caller.tenant_id, caller.agent_id,
+        [f"{body.directory}/{name}" for name in body.files])
     return success({"directory": body.directory, "file_count": count})
 
 
@@ -829,6 +834,7 @@ async def put_workspace_file(request: Request, caller: CallerDep, host: HostDep,
     except (ValueError, OSError) as exc:
         raise _error("invalid_workspace", ErrorCategory.VALIDATION,
                      "invalid workspace file") from exc
+    host.workspace_indexes.changed(caller.tenant_id, caller.agent_id, [path])
     return success({"path": path})
 
 
@@ -865,6 +871,7 @@ async def delete_workspace_files(caller: CallerDep, host: HostDep,
             else:
                 status, code = 500, "workspace_storage_failure"
             return error_response(status_code=status, message=code, detail=code)
+        host.workspace_indexes.changed(caller.tenant_id, caller.agent_id, [path])
         return success({"path": path, "deleted": deleted})
 
 
