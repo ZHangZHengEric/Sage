@@ -46,6 +46,13 @@ export MINIMAX_API_KEY=your_api_key_here
 export MINIMAX_MODEL=image-01
 ```
 
+H3 文生图支持 `MiniMax-H3-Image` 和 `MiniMax-H3-Image-Highspeed`，通过 `MINIMAX_MODEL` 选择。
+根据密钥所属区域配置 `MINIMAX_IMAGE_REGION`，默认使用 [中国区 cn](https://platform.minimax.cn/docs/api-reference/image-generation-h3-generations)，
+海外密钥使用 [全球区 global](https://platform.minimax.io/docs/api-reference/image-generation-h3-generations)。
+请求使用 `POST /v1/images/generations`，按指定宽高比生成 JPEG，从 `data[0].b64_json` 读取结果。
+提供参考图时跳过 H3。区域值无效时不会向 H3 发请求，可继续尝试其他已配置的服务。
+一旦开始提交 H3 请求，超时、响应异常或写入文件失败都会直接返回错误，避免重复生成和计费。
+
 ### 3. 火山引擎（Seedream / 豆包）
 
 ```bash

@@ -20,7 +20,7 @@ from .image_providers import (
     QwenProvider,
     SeedreamProvider,
 )
-from .image_providers.base import BaseImageProvider
+from .image_providers.base import BaseImageProvider, ImageConfigurationError
 from sagents.v1.tool.mcp_tool_base import sage_mcp_tool
 from sagents.v1.utils.logger import logger
 
@@ -256,6 +256,8 @@ async def generate_image_impl(
         except Exception as e:
             logger.warning(f"图片生成提供商 {provider.name} 失败: {e}")
             last_error = str(e)
+            if not isinstance(e, ImageConfigurationError) and not provider.allow_generation_fallback:
+                return None, last_error
             continue
 
     error_msg = "所有图片生成提供商都失败了"

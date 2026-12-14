@@ -18,12 +18,18 @@ class GeneratedImage:
     provider: str  # 提供商名称
 
 
+class ImageConfigurationError(ValueError):
+    """Local configuration rejected before dispatch. Trying another provider is safe."""
+
+
 class BaseImageProvider:
     """图片生成 Provider 基类"""
 
     name: str = ""
     env_key: str = ""  # 环境变量名
     supports_reference_image: bool = False  # 是否支持参考图
+
+    allow_generation_fallback: bool = True
 
     def __init__(self, api_key: str):
         self.api_key = api_key
