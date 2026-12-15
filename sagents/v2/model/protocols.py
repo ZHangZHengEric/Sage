@@ -13,14 +13,12 @@ from typing import Any, Literal, cast
 from pydantic import Field
 
 from sagents.v2.contracts.common import StrictModel
-from sagents.v2.package.manifest.models import ModelRoute
-from sagents.v2.runtime.credentials.contracts import CredentialMaterial
-from sagents.v2.runtime.artifact.video_storage import S3VideoStorageConfig
+from sagents.v2.model.capability_contracts import ModelCapabilityProfile
+from sagents.v2.model.contracts import ModelCapabilities
 from sagents.v2.model.plugins.anthropic_messages import (
     AnthropicMessagesConfig,
     AnthropicMessagesModelProvider,
 )
-from sagents.v2.model.contracts import ModelCapabilities
 from sagents.v2.model.plugins.gemini_generate_content import (
     GeminiGenerateContentConfig,
     GeminiGenerateContentModelProvider,
@@ -34,7 +32,9 @@ from sagents.v2.model.plugins.openai_responses import (
     OpenAIResponsesModelProvider,
 )
 from sagents.v2.model.provider import ModelProvider
-from sagents.v2.model.capability_contracts import ModelCapabilityProfile
+from sagents.v2.package.manifest.models import ModelRoute
+from sagents.v2.runtime.artifact.video_storage import S3VideoStorageConfig
+from sagents.v2.runtime.credentials.contracts import CredentialMaterial
 
 
 class BuiltinModelProtocol(str, Enum):
@@ -226,11 +226,15 @@ def create_registered_model_provider(
     }:
         raise ValueError("This model protocol does not support hosted video.")
     common["stream_idle_timeout_seconds"] = extra.pop("stream_idle_timeout_seconds", None)
+    # All built-in protocols consume this host-side option. Never forward
+    # the budget as an extension field in the upstream request body.
+    if "max_request_bytes" in extra:
+        common["max_request_bytes"] = extra.pop("max_request_bytes")
     image_limits = {}
     if protocol in {BuiltinModelProtocol.OPENAI_CHAT_COMPLETIONS, BuiltinModelProtocol.OPENAI_RESPONSES}:
         image_limits = {
             key: extra.pop(key)
-            for key in ("max_request_bytes", "max_inline_images", "max_inline_image_bytes", "max_inline_image_edge")
+            for key in ("max_inline_images", "max_inline_image_bytes", "max_inline_image_edge")
             if key in extra
         }
     if protocol == BuiltinModelProtocol.OPENAI_CHAT_COMPLETIONS:
@@ -267,6 +271,12 @@ def create_registered_model_provider(
             **image_limits,
             reasoning_effort=route.request.reasoning_effort,
             store=bool(extra.pop("store", False)),
+            video_execution=extra.pop("video_execution", "server"),
+            **{
+                key: extra.pop(key)
+                for key in ("max_video_rounds", "max_video_frames", "max_video_frame_bytes")
+                if key in extra
+            },
             reasoning_parameter_fallback=bool(
                 extra.pop("reasoning_parameter_fallback", False)
             ),
@@ -276,10 +286,8 @@ def create_registered_model_provider(
             config = implementation.apply_capability_profile(config, capability_profile)
         return OpenAIResponsesModelProvider(config, credential, client=client)
     if protocol == BuiltinModelProtocol.GEMINI_GENERATE_CONTENT:
-        request_limits = {"max_request_bytes": extra.pop("max_request_bytes")} if "max_request_bytes" in extra else {}
         config = GeminiGenerateContentConfig(
             **common,
-            **request_limits,
             reasoning_effort=route.request.reasoning_effort,
             thinking_control=extra.pop("thinking_control", "auto"),
             thinking_budget=extra.pop("thinking_budget", None),
@@ -297,7 +305,6 @@ def create_registered_model_provider(
         anthropic_version=str(extra.pop("anthropic_version", "2023-06-01")),
         prompt_cache=extra.pop("prompt_cache", True),
         automatic_prompt_cache=extra.pop("automatic_prompt_cache", True),
-        max_request_bytes=extra.pop("max_request_bytes", None),
         max_inline_images=extra.pop("max_inline_images", 20),
         max_inline_image_bytes=extra.pop("max_inline_image_bytes", 10_000_000),
         max_inline_image_edge=extra.pop("max_inline_image_edge", 8_000),

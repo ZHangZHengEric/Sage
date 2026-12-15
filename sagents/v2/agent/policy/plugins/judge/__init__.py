@@ -44,6 +44,7 @@ from sagents.v2.contracts.items import (
     UsageSummary,
 )
 from sagents.v2.model import ModelEventKind, ModelMessage, ModelProvider, ModelRequest
+from sagents.v2.model.media_evidence import media_evidence, media_history_text
 from sagents.v2.model.provider import (
     DEFAULT_AUXILIARY_MODEL_TIMEOUT_SECONDS,
     auxiliary_model_timeout_error,
@@ -176,6 +177,18 @@ class LLMContinuationJudge:
         language = prompt_language(context.language)
         messages = self._recent_request_trace(context.ledger)
         trace = self._format_messages(messages, language=language)
+        # Client video reads take place inside a model turn, outside the tool ledger.
+        evidence = media_evidence(context.response.provider_metadata)
+        if evidence:
+            kind = "Video" if "video_reads" in evidence else "Audio"
+            trace += (
+                f"\n{kind} inputs delivered to the answering model within this turn "
+                "(delivery records document coverage, not interpretation). "
+                "Media observations are intermediate notes only. The last segment's "
+                "findings may appear only in the assistant reply. Consider both. "
+                "Do not infer a missing read from absent replay bytes or notes.\n"
+                + json.dumps(evidence, ensure_ascii=False, allow_nan=False)
+            )
         todo_plan, has_open_todo = self._todo_plan(messages)
         if todo_plan:
             trace = f"{todo_plan}\n\n{trace}"
@@ -222,6 +235,11 @@ class LLMContinuationJudge:
                 last_assistant_text_index = index
 
         for index, message in enumerate(messages):
+            if message.role == "assistant" and (receipt := media_history_text(message.metadata)):
+                lines.append("assistant: " + receipt)
+                # A tool call can accompany an observation about the preceding media.
+                if message.tool_calls and (observed := cls._content_text(message, language=language).strip()):
+                    lines.append("assistant: " + observed[:2000])
             if message.tool_calls:
                 names = []
                 for call in message.tool_calls:

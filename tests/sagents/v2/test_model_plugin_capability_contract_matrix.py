@@ -75,6 +75,19 @@ class _SemanticProbeMixin:
             if "contents" in payload:
                 media = payload["contents"][-1]["parts"][-1]["inlineData"]
                 assert media["mimeType"] == expected_mime and media["data"]
+            elif "input" in payload and isinstance(last_block, FileBlock):
+                execution = self.config.video_execution
+                ref = {"type": "input_video_reference", "execution": execution}
+                if execution == "client":
+                    ref["video_id"] = "clip_1"
+                else:
+                    ref["file_id"] = "<pending-upload-1>"
+                assert payload["input"][-1]["content"][-1] == ref
+                assert payload["tools"][-1] == {"type": "video_read", "execution": execution}
+            elif "input" in payload:
+                assert payload["input"][-1]["content"][-1] == {
+                    "type": "input_audio", "audio_url": last_block.uri,
+                }
             else:
                 media = payload["messages"][-1]["content"][-1]
                 assert media["type"] == wire_type
@@ -187,6 +200,19 @@ class _GeminiProbeProvider(_SemanticProbeMixin, GeminiGenerateContentModelProvid
             "sage.model.openai-responses",
         ),
         (
+            _ResponsesProbeProvider(
+                OpenAIResponsesConfig(
+                    model="client-video-test",
+                    video_execution="client",
+                    capabilities=CAPABILITIES,
+                    default_max_output_tokens=128,
+                ),
+                client=object(),
+            ),
+            "openai-responses",
+            "sage.model.openai-responses",
+        ),
+        (
             _AnthropicProbeProvider(
                 AnthropicMessagesConfig(
                     model="claude-test",
@@ -218,7 +244,7 @@ async def test_every_builtin_model_plugin_returns_owned_versioned_profile(
     assert profile.protocol == protocol
     for modality in ("audio_input", "video_input"):
         outcome = profile.outcome(modality)
-        if protocol in {"gemini-generate-content", "openai-chat-completions"}:
+        if protocol in {"gemini-generate-content", "openai-chat-completions", "openai-responses"}:
             assert outcome.status == ModelCapabilityProbeStatus.SUPPORTED
         else:
             assert outcome.status == ModelCapabilityProbeStatus.SKIPPED

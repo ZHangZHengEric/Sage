@@ -82,14 +82,83 @@ models:
 - `gemini-generate-content`：省略时跟随 `multimodal`。
 - `openai-chat-completions`：省略时为 `false`。后端模型支持时（如 Qwen-Omni、
   部分 OpenRouter 模型）设为 `true`，音频以 `input_audio`、视频以 `video_url` 发送。
-- `openai-responses`、`anthropic-messages`：始终不支持，声明会被忽略。
+- `openai-responses`：音频、视频分别启用。未声明且没有已验证的探测结果时默认关闭。
+- `anthropic-messages`：不支持音视频，声明会被忽略。
 
-模型能力探测分别测试图片输入、WAV 音频和内联 MP4 视频。保存探测结果后，未手动声明的
+模型能力探测分别测试图片输入、WAV 音频和 MP4 视频。保存探测结果后，未手动声明的
 `audio_input` 和 `video_input` 采用明确的支持或不支持结果。显式声明优先。连接错误
 会保留未校验状态。对象存储托管的视频上传需要归属 Run，设置中的探测会跳过该路径。
 
 Sage 会按模型能力、请求限额和 32 MB 的附件 Base64 总预算优先选择近期附件，再加载
 选中的内容。不支持或超出限额的附件会替换为一行省略说明，会话仍保留原始附件快照。
+
+### Responses 音视频输入
+
+仅对支持相应协议的模型和端点启用。以下为模型目录片段：
+
+```yaml
+models:
+  primary:
+    provider: openai-responses
+    model: gpt-6.3-astra
+    capabilities:
+      multimodal: true
+      audio_input: true
+      video_input: true
+    request:
+      extra:
+        video_execution: client
+        max_request_bytes: 32000000
+        max_video_rounds: 8
+        max_video_frames: 450
+        max_video_frame_bytes: 16777216
+```
+
+四种内置协议都从路由的 `request.extra.max_request_bytes` 读取单次请求体预算。省略时使用协议默认值。
+Responses 对每次发送的 JSON 整体计数，包括指令、工具、历史和编码后的媒体。
+示例中的 32,000,000 字节是兼容网关的默认预算。这些预算只供 Sage 使用，上游不会收到同名参数。
+
+Responses 只发送上次助手回复之后的用户音视频附件，包括 `analyze_audio` 和 `analyze_video`
+产生的后续用户消息。后续轮次需要重新分析时再调用工具。不接受远程媒体 URL。
+独立音频使用 `input_audio.audio_url` 的 Base64 data URL。探测使用内置 WAV 验证语音转写，
+使用内置 MP4 验证首尾颜色及顺序。服务端模式只将视频样本上传至配置的 Files API，
+设置一小时过期，成功、失败或取消时都会尝试删除。客户端模式在本地解码。
+Sage v2 服务端镜像包含 FFmpeg 和 FFprobe。探测可能产生模型调用费用。
+
+客户端模式下，`analyze_video` 可绑定本地沙箱内的文件。每次读取都会核验 Run 归属、权限和文件身份。
+此路径不受内联附件的 12 MiB 限制，仍受沙箱文件策略约束。文件变更后需重新调用工具。
+独立音频、服务端视频及不支持文件绑定的沙箱仍走原有附件路径，单个内联附件上限为 12 MiB。
+客户端读取需要 PATH 中的 ffmpeg 和 ffprobe，本地绑定还要求这两个程序支持 `fd:` 协议。
+原视频留在本地，按需发送元数据、带时间戳的 JPEG 和单声道音轨。多次读取可能披露全部内容。
+
+- 画面读取按帧数与体积限制。默认每次最多 450 帧、16 MiB 编码帧数据，单帧最多 8,294,400 像素，每次合计最多 150,000,000 像素。
+  例如 30 分钟按 0.1 fps 读取 180 帧。插件会尝试降低 JPEG 质量，仍超限时提示模型缩小画面、降低帧率或缩短区间。
+- 音轨每次最多 1200 秒。30 秒以内使用 WAV，更长的区间使用 AAC 编码的 M4A。长片可先稀疏看画面，再分段听音轨。
+- 每轮设置 `store=false`，保留元数据、加密推理和模型已写下的观察。新片段读取时移除之前的画面和音轨数据，
+  保留读取范围和数量。模型没记录的细节可能需要重读。插件在请求指令中告知模型预算和记录要求，并累计各轮用量。
+- 默认最多 8 轮模型请求，含首轮和最终回答，可设置 1 至 32 轮。合计最多 32 个视频调用。
+  客户端读取时关闭并行工具调用，普通函数仍由 Agent 调度。同一响应混合普通函数和视频请求时会报错。
+
+客户端读取的恢复与核验
+
+- 发送片段后遇到可重试的临时故障时，Sage 使用现有的重试次数和截止时间。
+  第一次重试将每次读取的帧数和编码帧字节预算减半，音轨上限降为 60 秒。
+  第二次及后续重试使用原画面预算的四分之一，音轨上限为 30 秒。新一次模型调用恢复正常预算。
+- 恢复期间请模型每次只请求一段画面或音轨。超限会提示重新选择区间，不会静默截短到预算上限。
+  仅在路由支持独立音频输入时，才把请求的音轨作为单独的 `input_audio` 发送，否则沿用视频读取结果。
+  分段仍受 `max_video_rounds` 约束。例如十分钟的音轨按 60 秒分段需要十次读取，
+  如果还要单独读取元数据并给出最终回答，至少需要 12 轮。默认 8 轮不保证完整覆盖。
+- 历史和完成度核验可使用已发送的采样范围、帧数和限长的公开观察。发送记录无法证明模型理解了全部内容。
+  先前 Run 即使以工具返回结束，也不会把工作区视频授权带到新 Run。需要再看原文件时请重新调用 `analyze_video`。
+- 普通 `server_error` 与明确的过载错误分开记录。每个 HTTP 请求独立追踪 `response_id` 和可获得的
+  `request_id`。如果当前响应没有提供 ID，不会沿用上一轮的响应 ID。
+
+未指定 `video_execution` 或设为 `server` 时使用[服务端读取](https://developers.openai.com/api/docs/guides/tools-video-understanding)。
+插件通过同一客户端的 Files API 上传视频，用途为 `user_data`，请求中附带
+`input_video_reference` 和 `video_read`，两者均使用 `execution=server`。网关需支持
+multipart 文件上传、过期参数、文件删除和 Responses 流式视频事件。禁止使用工具的请求会省略视频。
+同一请求内相同视频只上传一次。请求结束、失败或取消时尝试删除文件，同时设置一小时自动过期。
+重新执行时从会话附件生成新的上传，诊断预览只显示占位符。
 
 ### Chat Completions 视频 URL
 

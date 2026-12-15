@@ -151,7 +151,7 @@ async def collect_response(model, request, *, transient_retries=None, purpose=No
     from sagents.v2.contracts.items import TextBlock
     from sagents.v2.model.contracts import ModelMessage
     from sagents.v2.contracts.model_recovery import ModelRecoveryAction
-    from sagents.v2.model.recovery_policy import ModelRecoveryPolicy, checked_response, reserve_recovery
+    from sagents.v2.model.recovery_policy import ModelRecoveryPolicy, checked_response, reserve_recovery, project_retry_request
     from sagents.v2.model.recovery_scope import recovery_scope, recovery_call, resume_pending_recovery
     import random
 
@@ -188,7 +188,7 @@ async def collect_response(model, request, *, transient_retries=None, purpose=No
                     metadata=state.first_failure_metadata())
             state = await scope.record_dispatch(key, state)
             from sagents.v2.model.stream_errors import normalized_model_stream
-            stream = normalized_model_stream(model, request)
+            stream = normalized_model_stream(model, project_retry_request(request, state))
             response = None
             try:
                 async with scope.enforce_deadline():
@@ -291,7 +291,7 @@ async def execute_recoverable_operation(operation, *, scope, key, purpose, trans
         except SageV2Error as exc:
             if failure_from_error(exc.info).kind not in {
                 ModelFailureKind.TRANSPORT, ModelFailureKind.STREAM, ModelFailureKind.RATE_LIMIT,
-                ModelFailureKind.OVERLOADED, ModelFailureKind.CAPACITY,
+                ModelFailureKind.OVERLOADED, ModelFailureKind.SERVER_ERROR, ModelFailureKind.CAPACITY,
             }:
                 raise
             decision = await schedule_failure_recovery(exc.info, purpose=purpose, key=key, transient_retries=transient_retries)

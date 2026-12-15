@@ -47,6 +47,11 @@ def bind_image_workspace(runtime):
         _workspace.reset(token)
 
 
+def active_media_workspace():
+    """Return the tool runtime bound to the current model call, if any."""
+    return _workspace.get()
+
+
 async def materialize_image_source(source: dict) -> str:
     runtime = _workspace.get()
     if runtime is None:

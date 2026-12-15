@@ -18,7 +18,8 @@ from sagents.v2.runtime.artifact.images import snapshot_image
 from sagents.v2.runtime.artifact.media import MAX_INLINE_MEDIA_BYTES, snapshot_media
 from sagents.v2.tool import SideEffectLevel, ToolExecutionResult, ToolInvocation, tool
 from sagents.v2.tool.official.runtime import OfficialToolRuntime
-from sagents.v2.tool.contracts import remote_audio_input
+from sagents.v2.tool.contracts import remote_audio_input, workspace_video_input
+from sagents.v2.runtime.artifact.workspace_video import bind_workspace_video
 
 # V2 carries its own copy rather than importing the V1 helper: V2 is built to
 # stand alone, and a model-facing byte budget is not a detail worth coupling
@@ -183,17 +184,21 @@ class MediaTools:
                     reason="attachment_store_unavailable",
                 )
             try:
-                stat = await self.runtime.stat(path, invocation)
-                if not stat.is_file or not 0 < stat.size <= MAX_INLINE_MEDIA_BYTES:
-                    return result(
-                        "error",
-                        "Expected a nonempty media file of at most "
-                        f"{MAX_INLINE_MEDIA_BYTES // (1024 * 1024)} MiB.",
-                        reason="invalid_size",
-                    )
-                payload = await self.runtime.read_bytes(path, invocation)
-                size = len(payload)
-                uri = await snapshot_media(store, payload, mime_type)
+                if (kind == "video" and workspace_video_input.get()
+                        and callable(getattr(self.runtime.sandbox.filesystem, "open_media", None))):
+                    uri, size = await bind_workspace_video(self.runtime, invocation, path, mime_type)
+                else:
+                    stat = await self.runtime.stat(path, invocation)
+                    if not stat.is_file or not 0 < stat.size <= MAX_INLINE_MEDIA_BYTES:
+                        return result(
+                            "error",
+                            "Expected a nonempty media file of at most "
+                            f"{MAX_INLINE_MEDIA_BYTES // (1024 * 1024)} MiB.",
+                            reason="invalid_size",
+                        )
+                    payload = await self.runtime.read_bytes(path, invocation)
+                    size = len(payload)
+                    uri = await snapshot_media(store, payload, mime_type)
             except FileNotFoundError:
                 return result(
                     "error", f"{kind.capitalize()} file not found.", reason="not_found"

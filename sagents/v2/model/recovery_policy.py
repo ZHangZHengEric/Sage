@@ -94,6 +94,7 @@ class ModelRecoveryPolicy:
             Kind.TRANSPORT,
             Kind.STREAM,
             Kind.OVERLOADED,
+            Kind.SERVER_ERROR,
             Kind.RATE_LIMIT,
             Kind.CAPACITY,
         }:
@@ -152,9 +153,22 @@ class ModelRecoveryPolicy:
         )
 
 
+def project_retry_request(request, state):
+    """Apply the same per-call media backoff after a restart or an in-process retry."""
+    level = state.counts.get("video_read", 0)
+    if not level:
+        return request
+    return request.model_copy(update={
+        "metadata": {**request.metadata, "video_read_retry": level},
+    })
+
+
 def reserve_recovery(state, decision, config, *, now, logical_call_id, error):
     """Caller persists this reservation BEFORE issuing any additional request."""
     counts = dict(state.counts)
+    # This is a projection of existing retry reservations, never an extra retry.
+    if decision.counter == "transient" and failure_from_error(error).phase == "video_read":
+        counts["video_read"] = counts.get("video_read", 0) + 1
     counts[decision.counter] = counts.get(decision.counter, 0) + 1
     return state.model_copy(
         update={

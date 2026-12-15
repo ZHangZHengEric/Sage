@@ -1,18 +1,16 @@
 """OpenAI Responses API adapter for the v2 model capability port."""
 
 from __future__ import annotations
-from sagents.v2.model.failures import annotate_stream_failure
-
-from sagents.v2.model.wire_diagnostics import record_wire_event, record_wire_request
 
 from collections.abc import AsyncIterator
-from typing import Any
+from typing import Any, Literal
 
 from openai import AsyncOpenAI
 from pydantic import Field
 
-from sagents.v2.contracts.errors import SageV2Error, RuntimeErrorInfo, ErrorCategory
 from sagents.v2.contracts.common import StrictModel, new_id
+from sagents.v2.contracts.conversation import is_tool_context, is_user_request
+from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
 from sagents.v2.contracts.items import (
     FileBlock,
     ImageBlock,
@@ -22,33 +20,6 @@ from sagents.v2.contracts.items import (
     UsageSummary,
 )
 from sagents.v2.contracts.provider_state import make_provider_state, read_provider_state
-from sagents.v2.runtime.credentials.contracts import CredentialMaterial
-from sagents.v2.model.plugins._shared.media import (
-    media_kind,
-    omitted_media_text,
-    resolve_media_capabilities,
-)
-from sagents.v2.model.plugins._shared.stream_idle import StreamIdleTimeout
-from sagents.v2.model.plugins._shared.wire import (
-    compact_json,
-    minimum_reasoning_control,
-    parse_tool_arguments,
-    provider_error,
-    ProviderStreamFailure,
-    stream_incomplete_error,
-    validate_extra_body,
-    wire_json_value,
-    wire_value,
-)
-from sagents.v2.model.plugins._shared.usage import canonical_token_usage
-from sagents.v2.model.plugins._shared.image_limits import (
-    OPENAI_INLINE_IMAGE_BYTES,
-    OPENAI_INLINE_IMAGE_EDGE,
-    OPENAI_MAX_IMAGES,
-    OPENAI_MAX_REQUEST_BYTES,
-    limit_openai_images,
-    retry_openai_image_payload,
-)
 from sagents.v2.model.contracts import (
     ModelCapabilities,
     ModelEventKind,
@@ -57,7 +28,49 @@ from sagents.v2.model.contracts import (
     ModelResponse,
     ModelStreamEvent,
 )
-
+from sagents.v2.model.failures import (
+    annotate_error,
+    annotate_stream_failure,
+    failure_from_error,
+)
+from sagents.v2.model.media_evidence import media_evidence, media_history_text
+from sagents.v2.model.plugins._shared.image_limits import (
+    OPENAI_INLINE_IMAGE_BYTES,
+    OPENAI_INLINE_IMAGE_EDGE,
+    OPENAI_MAX_IMAGES,
+    OPENAI_MAX_REQUEST_BYTES,
+    limit_openai_images,
+    openai_request_bytes,
+    openai_request_limit,
+    request_too_large,
+    retry_openai_image_payload,
+)
+from sagents.v2.model.plugins._shared.media import (
+    media_kind,
+    omitted_media_text,
+    resolve_media_capabilities,
+)
+from sagents.v2.model.plugins._shared.responses_media import ResponsesMedia
+from sagents.v2.model.plugins._shared.responses_video import (
+    DEFAULT_FRAME_BYTES,
+    DEFAULT_MAX_FRAMES,
+)
+from sagents.v2.model.plugins._shared.stream_idle import StreamIdleTimeout
+from sagents.v2.model.plugins._shared.usage import canonical_token_usage
+from sagents.v2.model.plugins._shared.video_storage import current_turn_start
+from sagents.v2.model.plugins._shared.wire import (
+    ProviderStreamFailure,
+    compact_json,
+    minimum_reasoning_control,
+    parse_tool_arguments,
+    provider_error,
+    stream_incomplete_error,
+    validate_extra_body,
+    wire_json_value,
+    wire_value,
+)
+from sagents.v2.model.wire_diagnostics import record_wire_event, record_wire_request
+from sagents.v2.runtime.credentials.contracts import CredentialMaterial
 
 _HOST_OWNED_REQUEST_FIELDS = frozenset(
     {
@@ -98,6 +111,10 @@ class OpenAIResponsesConfig(StrictModel):
     max_inline_image_bytes: int = Field(default=OPENAI_INLINE_IMAGE_BYTES, gt=0, le=OPENAI_MAX_REQUEST_BYTES)
     max_inline_image_edge: int = Field(default=OPENAI_INLINE_IMAGE_EDGE, gt=0, le=65_535)
     store: bool = False
+    video_execution: Literal["client", "server"] = "server"
+    max_video_rounds: int = Field(default=8, ge=1, le=32)
+    max_video_frames: int = Field(default=DEFAULT_MAX_FRAMES, ge=1, le=16384)
+    max_video_frame_bytes: int = Field(default=DEFAULT_FRAME_BYTES, gt=0, le=OPENAI_MAX_REQUEST_BYTES)
     extra_body: dict[str, Any] = Field(default_factory=dict)
     reasoning_parameter_fallback: bool = False
 
@@ -183,9 +200,19 @@ class OpenAIResponsesModelProvider:
             await result
 
     async def capabilities(self, model_binding: str) -> ModelCapabilities:
-        return resolve_media_capabilities(
-            self.config.capabilities, native=False, default=False
+        capabilities = resolve_media_capabilities(
+            self.config.capabilities, native=True, default=False
         )
+        if not (capabilities.supports_video_input or capabilities.supports_audio_input):
+            return capabilities
+        return capabilities.model_copy(update={
+            "supports_remote_audio_input": False,
+            "media_request_bytes": openai_request_limit(self.config),
+            "hosts_inline_video": capabilities.supports_video_input is True,
+            "supports_workspace_video": (
+                capabilities.supports_video_input is True and self.config.video_execution == "client"
+            ),
+        })
 
     def stream(self, request: ModelRequest) -> AsyncIterator[ModelStreamEvent]:
         return self._stream(request)
@@ -221,6 +248,9 @@ class OpenAIResponsesModelProvider:
         model_provider = clone()
         report = await probe_model_capabilities(
             model_provider,
+            # Unlike a session-owned object store, the Responses Files API
+            # accepts a temporary probe upload. Use normal expiry and cleanup.
+            media_inputs=("audio_input", "video_input"),
             model_binding=request.model_binding,
             max_output_tokens=effective,
             timeout_seconds=request.timeout_seconds,
@@ -267,17 +297,38 @@ class OpenAIResponsesModelProvider:
         )
 
     def diagnostic_request(self, request: ModelRequest) -> dict[str, Any]:
-        """Return the exact non-secret keyword arguments passed to the SDK."""
+        """Preview SDK arguments without uploading files. Video IDs are placeholders."""
+        payload, _ = self._prepare_request(request)
+        return payload
 
+    def _prepare_request(
+        self, request: ModelRequest,
+    ) -> tuple[dict[str, Any], ResponsesMedia]:
         self._validate_request(request)
+        media = ResponsesMedia(
+            self.config.capabilities, tools_disabled=request.tool_choice == "none",
+            execution=self.config.video_execution, run_id=request.run_id,
+            retry=request.metadata.get("video_read_retry", 0),
+            max_frames=self.config.max_video_frames,
+            frame_bytes=min(self.config.max_video_frame_bytes, openai_request_limit(self.config)),
+        )
         payload: dict[str, Any] = {
             "model": self.config.model,
-            "input": self._input_items(request.messages),
+            "input": self._input_items(request.messages, media),
             "stream": True,
             "store": self.config.store,
         }
-        if request.tools:
+        if request.tools or media.pending:
             payload["tools"] = [self._tool_definition(tool) for tool in request.tools]
+            if media.pending:
+                payload["tools"].append({"type": "video_read", "execution": media.execution})
+                if media.execution == "client":
+                    payload.update(
+                        instructions=media.guidance(self.config.max_video_rounds),
+                        store=False,
+                        parallel_tool_calls=False,
+                        include=["reasoning.encrypted_content"],
+                    )
             if request.tool_choice is not None:
                 payload["tool_choice"] = request.tool_choice
         maximum = request.max_output_tokens or self.config.default_max_output_tokens
@@ -319,18 +370,28 @@ class OpenAIResponsesModelProvider:
             reserved_fields=_HOST_OWNED_REQUEST_FIELDS,
             provider=self.config.provider_id,
         )
+        if media.pending and media.execution == "client":
+            validate_extra_body(
+                self.config.extra_body,
+                reserved_fields=frozenset({"previous_response_id", "conversation", "parallel_tool_calls"}),
+                provider=self.config.provider_id,
+            )
         if self.config.extra_body:
-            payload["extra_body"] = dict(self.config.extra_body)
-        return payload
+            extra_body = dict(self.config.extra_body)
+            if media.pending and media.execution == "client":
+                instructions = extra_body.pop("instructions", None)
+                if instructions:
+                    payload["instructions"] = f"{instructions}\n\n{payload['instructions']}"
+            if extra_body:
+                payload["extra_body"] = extra_body
+        return payload, media
 
     async def _stream(self, request: ModelRequest) -> AsyncIterator[ModelStreamEvent]:
-        payload = self.diagnostic_request(request)
+        payload, media = self._prepare_request(request)
         original_sources = {}
-        request_bytes = await limit_openai_images(
-            payload, self.config, responses=True, original_sources=original_sources,
-        )
+        request_bytes = 0
         upstream = None
-        response_id = new_id("model_response")
+        response_id = None
         text = ""
         refused = False
         reasoning = ""
@@ -347,6 +408,9 @@ class OpenAIResponsesModelProvider:
 
         compatibility_fallback: dict[str, Any] | None = None
         def stream_failure(error):
+            if media.sent_segment:
+                failure = failure_from_error(error)
+                error = annotate_error(error, failure.model_copy(update={"phase": "video_read"}))
             observed_usage = usage
             return SageV2Error(annotate_stream_failure(
                 error.model_copy(update={"metadata": {
@@ -357,6 +421,10 @@ class OpenAIResponsesModelProvider:
             ))
 
         try:
+            await media.prepare(self._client)
+            request_bytes = await limit_openai_images(
+                payload, self.config, responses=True, original_sources=original_sources,
+            )
             allow_negotiation = not request.metadata.get("capability_probe")
             image_retry_used = False
             while True:
@@ -389,9 +457,11 @@ class OpenAIResponsesModelProvider:
                     if compatibility_fallback is not None:
                         raise
                     fallback = self._reasoning_fallback_request(payload, exc)
-                    if fallback is None:
+                    if fallback is None or media.local:
                         raise
-                    from sagents.v2.model.recovery_scope import reserve_additional_request
+                    from sagents.v2.model.recovery_scope import (
+                        reserve_additional_request,
+                    )
                     await reserve_additional_request("compatibility", purpose="responses_reasoning")
                     request_bytes = await limit_openai_images(
                         fallback, self.config, responses=True,
@@ -405,7 +475,79 @@ class OpenAIResponsesModelProvider:
                     }
             if compatibility_fallback is not None:
                 self._reasoning_control_rejected = True
-            async for event in idle.iterate(upstream):
+
+            async def observed_events() -> AsyncIterator[Any]:
+                nonlocal response_id
+                async for event in idle.iterate(upstream):
+                    # A stream may emit error and close without response.failed.
+                    # Capture the ID before buffering or forwarding any deltas.
+                    current_id = wire_value(wire_value(event, "response"), "id")
+                    if isinstance(current_id, str) and current_id:
+                        response_id = current_id
+                    yield event
+
+            async def response_events() -> AsyncIterator[Any]:
+                # A local video read is part of this model invocation. Hold intermediate
+                # previews until the terminal output tells us whether a read is pending.
+                nonlocal upstream, request_bytes, usage, response_id, idle
+                if not media.local:
+                    async for event in observed_events():
+                        yield event
+                    return
+                rounds = 0
+                while True:
+                    rounds += 1
+                    previews, event = await media.read_round(idle, observed_events())
+                    if event is None:
+                        return
+                    response = wire_value(event, "response")
+                    if wire_value(event, "type") != "response.completed":
+                        yield event
+                        return
+                    output = wire_json_value(wire_value(response, "output") or [])
+                    if not any(media.is_video_item(item) for item in output):
+                        for preview in previews:
+                            yield preview
+                        yield event
+                        return
+                    response_id = wire_value(response, "id", response_id)
+                    usage = self._accumulate_usage(usage, wire_value(response, "usage"))
+                    await self._close_stream(upstream)
+                    upstream = None
+                    if wire_value(response, "status") != "completed":
+                        raise stream_incomplete_error(
+                            provider=self.config.provider_id, response_started=True,
+                        )
+                    if rounds >= self.config.max_video_rounds:
+                        raise SageV2Error(RuntimeErrorInfo(
+                            code="model.video_round_limit",
+                            category=ErrorCategory.VALIDATION,
+                            message="Video reading reached the configured request limit.",
+                            safe_to_resume=True,
+                        ))
+                    media.remember_observations(output)
+                    prior = media.compact_history(payload["input"], output)
+                    payload["input"] = [*prior, *output]
+                    limit = openai_request_limit(self.config)
+                    request_bytes = openai_request_bytes(payload)
+                    if request_bytes >= limit:
+                        raise request_too_large(request_bytes, limit)
+                    results = await media.fulfill(output, limit - request_bytes)
+                    payload["input"].extend(results)
+                    request_bytes = openai_request_bytes(payload)
+                    if request_bytes > limit:
+                        raise request_too_large(request_bytes, limit)
+                    # Keep decoded media and encrypted history out of diagnostic payloads.
+                    record_wire_event({"diagnostic_event": "video_continuation",
+                                       "round": rounds, "reads": len(results),
+                                       "request_bytes": request_bytes})
+                    response_id = None
+                    idle = StreamIdleTimeout(
+                        self.config.stream_idle_timeout_seconds, provider=self.config.provider_id
+                    )
+                    upstream = await self._client.responses.create(**payload)
+
+            async for event in response_events():
                 record_wire_event(event)
                 event_type = str(wire_value(event, "type", "") or "")
                 if event_type == "response.refusal.delta":
@@ -441,6 +583,11 @@ class OpenAIResponsesModelProvider:
                         yield ModelStreamEvent(
                             kind=ModelEventKind.REASONING_DELTA, delta=delta
                         )
+                    continue
+                if event_type in {
+                    "response.output_item.added", "response.output_item.done",
+                } and media.is_video_item(wire_value(event, "item")):
+                    idle.progress()
                     continue
                 if event_type == "response.output_item.added":
                     item = wire_value(event, "item")
@@ -478,9 +625,7 @@ class OpenAIResponsesModelProvider:
                     terminal_event_received = True
                     idle.finish()
                     response = wire_value(event, "response")
-                    response_id = str(
-                        wire_value(response, "id", response_id) or response_id
-                    )
+                    response_id = wire_value(response, "id") or response_id
                     status = str(
                         wire_value(response, "status", "completed") or "completed"
                     )
@@ -492,9 +637,11 @@ class OpenAIResponsesModelProvider:
                             or finish_reason
                         )
                     raw_usage = wire_value(response, "usage")
-                    usage = self._usage(raw_usage)
+                    usage = self._accumulate_usage(usage, raw_usage)
                     final_text = []
                     for output_item in wire_value(response, "output", ()) or ():
+                        if media.is_video_item(output_item):
+                            continue
                         item_type = wire_value(output_item, "type")
                         if item_type not in {"message", "function_call", "reasoning"}:
                             raise SageV2Error(RuntimeErrorInfo(code="model.response_unsupported",
@@ -528,10 +675,10 @@ class OpenAIResponsesModelProvider:
                     if event_type == "response.failed":
                         terminal_event_received = True
                     if failed_response is not None:
-                        response_id = str(wire_value(failed_response, "id", response_id) or response_id)
+                        response_id = wire_value(failed_response, "id") or response_id
                         raw_usage = wire_value(failed_response, "usage")
                         if raw_usage is not None:
-                            usage = self._usage(raw_usage)
+                            usage = self._accumulate_usage(usage, raw_usage)
                     error = wire_value(event, "error") or wire_value(
                         wire_value(event, "response"), "error"
                     )
@@ -554,8 +701,11 @@ class OpenAIResponsesModelProvider:
                 raise stream_failure(exc.info) from exc
             raise stream_failure(provider_error(exc, response_started=idle.response_started, provider=self.config.provider_id).info) from exc
         finally:
-            if upstream is not None:
-                await self._close_stream(upstream)
+            try:
+                if upstream is not None:
+                    await self._close_stream(upstream)
+            finally:
+                await media.cleanup(self._client)
 
         if not terminal_event_received:
             raise stream_failure(stream_incomplete_error(
@@ -602,7 +752,7 @@ class OpenAIResponsesModelProvider:
         yield ModelStreamEvent(
             kind=ModelEventKind.COMPLETED,
             response=ModelResponse(
-                response_id=response_id,
+                response_id=response_id or new_id("model_response"),
                 text=text,
                 reasoning=reasoning,
                 tool_calls=calls,
@@ -612,6 +762,11 @@ class OpenAIResponsesModelProvider:
                     "provider_id": self.config.provider_id,
                     "model": self.config.model,
                     "api": "responses",
+                    **media_evidence({
+                        "video_reads": media.video_reads,
+                        "audio_inputs": media.audio_inputs,
+                        "media_observations": media.observations,
+                    }),
                     **(
                         {"compatibility_fallback": compatibility_fallback}
                         if compatibility_fallback is not None
@@ -706,9 +861,23 @@ class OpenAIResponsesModelProvider:
         )
 
     @classmethod
-    def _input_items(cls, messages: tuple[ModelMessage, ...]) -> list[dict[str, Any]]:
+    def _input_items(
+        cls, messages: tuple[ModelMessage, ...], media: ResponsesMedia,
+    ) -> list[dict[str, Any]]:
         items: list[dict[str, Any]] = []
-        for message in messages:
+        start = current_turn_start([m.role for m in messages], "assistant")
+        # A failed run can end with a tool attachment and no assistant response.
+        # Never resolve that Run's handle for the next real user request.
+        last_request = next(
+            (i for i in range(len(messages) - 1, -1, -1) if is_user_request(messages[i])),
+            -1,
+        )
+        for index, message in enumerate(messages):
+            current = (
+                index >= start
+                and message.metadata.get("source_run_id", media.run_id) == media.run_id
+                and not (is_tool_context(message) and index < last_request)
+            )
             if message.role == "tool":
                 items.append(
                     {
@@ -720,6 +889,8 @@ class OpenAIResponsesModelProvider:
                 continue
             replayed_reasoning = False
             if message.role == "assistant":
+                if receipt := media_history_text(message.metadata):
+                    items.append({"role": "assistant", "content": receipt})
                 state = read_provider_state(message.provider_state, "openai_responses")
                 if state is not None:
                     reasoning_items = state.get("reasoning_items")
@@ -734,7 +905,7 @@ class OpenAIResponsesModelProvider:
                         replayed_reasoning = bool(replay)
             if message.tool_calls:
                 if message.content:
-                    items.append(cls._message_item(message))
+                    items.append(cls._message_item(message, media, current=current))
                 items.extend(
                     {
                         "type": "function_call",
@@ -747,7 +918,7 @@ class OpenAIResponsesModelProvider:
                 continue
             if replayed_reasoning and not message.content:
                 continue
-            items.append(cls._message_item(message))
+            items.append(cls._message_item(message, media, current=current))
         return items
 
     @classmethod
@@ -761,15 +932,17 @@ class OpenAIResponsesModelProvider:
         return blocks
 
     @classmethod
-    def _message_item(cls, message: ModelMessage) -> dict[str, Any]:
-        role = "developer" if message.role == "developer" else message.role
-        return {
-            "type": "message",
-            "role": role,
-            "content": [
-                cls._content_block(block, role=role) for block in message.content
-            ],
-        }
+    def _message_item(
+        cls, message: ModelMessage, media: ResponsesMedia, *, current: bool,
+    ) -> dict[str, Any]:
+        parts = []
+        for block in message.content:
+            kind = media_kind(block)
+            if kind and message.role == "user":
+                parts.append(media.part(kind, block, current=current))
+            else:
+                parts.append(cls._content_block(block, role=message.role))
+        return {"type": "message", "role": message.role, "content": parts}
 
     @staticmethod
     def _content_block(block: Any, *, role: str) -> dict[str, Any]:
@@ -859,6 +1032,20 @@ class OpenAIResponsesModelProvider:
             or wire_value(value, "id", None)
             or wire_value(value, "call_id", None)
             or wire_value(value, "output_index", 0)
+        )
+
+    def _accumulate_usage(self, previous: UsageSummary, raw: Any) -> UsageSummary:
+        current = self._usage(raw)
+        if not previous.reported:
+            return current
+        rounds = previous.provider_usage.get("video_rounds", [previous.provider_usage])
+        return UsageSummary(
+            reported=True, models=current.models,
+            input_tokens=previous.input_tokens + current.input_tokens,
+            output_tokens=previous.output_tokens + current.output_tokens,
+            cached_input_tokens=previous.cached_input_tokens + current.cached_input_tokens,
+            reasoning_tokens=previous.reasoning_tokens + current.reasoning_tokens,
+            provider_usage={"video_rounds": [*rounds, current.provider_usage]},
         )
 
     def _usage(self, raw: Any) -> UsageSummary:

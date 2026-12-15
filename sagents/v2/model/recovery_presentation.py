@@ -35,6 +35,10 @@ _MESSAGES = {
         "The model response was interrupted and automatic recovery has stopped.",
         "模型响应中断，自动恢复已停止。",
     ),
+    "server_error": (
+        "The model service returned an internal error and automatic recovery has stopped.",
+        "模型服务返回内部错误，自动恢复已停止。",
+    ),
     "overloaded": (
         "The model service is unavailable and automatic recovery has stopped.",
         "模型服务暂时不可用，自动恢复已停止。",

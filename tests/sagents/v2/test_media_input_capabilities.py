@@ -94,7 +94,7 @@ BOTH = {"supports_audio_input": True, "supports_video_input": True}
                 OpenAIResponsesConfig(model="m", capabilities=_caps(**BOTH)),
                 client=object(),
             ),
-            (False, False),
+            (True, True),
         ),
         (
             AnthropicMessagesModelProvider(
@@ -110,7 +110,7 @@ BOTH = {"supports_audio_input": True, "supports_video_input": True}
         "gemini-video-off",
         "chat-default",
         "chat-audio",
-        "responses-ignored",
+        "responses-declared",
         "anthropic-ignored",
     ],
 )

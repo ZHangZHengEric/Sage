@@ -89,20 +89,116 @@ matching input. Declare it with `audio_input` and `video_input` under
 - `openai-chat-completions`: `false` when omitted. Set `true` when the backend
   model accepts it (for example Qwen-Omni or some OpenRouter models). Audio is
   sent as `input_audio` and video as `video_url`.
-- `openai-responses` and `anthropic-messages`: never supported; the declaration
-  is ignored.
+- `openai-responses` enables each modality independently. Both default to off
+  without an explicit declaration or a verified capability probe.
+- `anthropic-messages` ignores audio and video declarations.
 
-The model capability check probes image input, WAV audio, and inline MP4 video
+The model capability check probes image input, WAV audio, and MP4 video
 independently. A saved result supplies the default for an unspecified
 `audio_input` or `video_input` setting when it conclusively supports or rejects
 that input. Explicit settings take precedence. A connection error leaves that
-input unverified. Hosted video is skipped during settings probes because
-uploading a video requires an owning Run.
+input unverified. Settings probes skip routes that require a Run to own an object storage upload.
 
 Sage selects recent Session attachments by model capability, configured request
 limits, and a 32 MB aggregate Base64 budget before loading payloads. A short
 notice represents unsupported attachments and attachments that exceed these
 limits. The Session keeps their original snapshots.
+
+### Responses audio and video inputs
+
+Enable each input only on routes that support it. For example, this model
+catalog entry enables both modalities.
+
+```yaml
+models:
+  primary:
+    provider: openai-responses
+    model: gpt-6.3-astra
+    capabilities:
+      multimodal: true
+      audio_input: true
+      video_input: true
+    request:
+      extra:
+        video_execution: client
+        max_request_bytes: 32000000
+        max_video_rounds: 8
+        max_video_frames: 450
+        max_video_frame_bytes: 16777216
+```
+
+All four built-in protocols consume `request.extra.max_request_bytes` locally.
+Omit it to use the protocol default. Responses counts the full JSON body on
+each request, including instructions, tools, history and encoded media. The
+example uses the compatible gateway default of 32,000,000 bytes. Sage keeps
+these budget settings out of the upstream API fields.
+
+The adapter sends media in user messages since the last assistant response,
+including follow-ups from `analyze_audio` and `analyze_video`. Call the tool
+again to inspect the file in a later turn. Remote media URLs are unsupported.
+Standalone audio uses a Base64 data URL in `input_audio.audio_url`. The settings
+probe uses a bundled WAV for transcription and an MP4 for recognizing the opening and
+closing colors in order. In server mode the probe uploads only the sample to the
+configured Files API, requests a one-hour expiry and attempts deletion on success,
+failure and cancellation. Client mode uses local decoding. The Sage v2 server
+image includes FFmpeg and FFprobe. Probe calls may incur provider charges.
+
+In client mode, `analyze_video` can bind a file in the local sandbox. Each
+read checks Run ownership, permissions and file identity. Sandbox file limits
+still apply, but the 12 MiB inline attachment cap does not apply to this path.
+Attach the file again if it changes. Standalone audio, server video and sandboxes
+without file binding retain the 12 MiB limit per inline attachment. Install
+ffmpeg and ffprobe on PATH. Both must support the `fd:` protocol for local
+binding. The original file stays local. Repeated reads of metadata, timestamped
+JPEGs and mono audio can disclose the entire contents.
+
+- Each read defaults to 450 frames and 16 MiB of encoded frame data. Each frame
+  can contain up to 8,294,400 pixels and each read up to 150,000,000 pixels.
+  A 30-minute overview at 0.1 fps uses 180 frames. Sage tries lower JPEG quality
+  before asking the model to reduce dimensions, fps or interval length.
+- A soundtrack read covers up to 1200 seconds. Clips up to 30 seconds use WAV.
+  Longer clips use AAC in M4A. For long videos, sample frames first and listen
+  to the soundtrack in separate intervals.
+- Requests set `store=false`. Each new segment replaces earlier media with
+  coverage notes. Metadata, encrypted reasoning and the model's written
+  observations remain. Details the model did not record may require another
+  read. Request instructions explain budgets and ask for timestamped notes.
+  Sage accumulates usage across rounds.
+- The default is eight model requests including the first and final answer,
+  configurable from 1 to 32, with at most 32 video calls. Client reads disable
+  parallel calls. The Agent still dispatches ordinary functions. A response
+  mixing a function and video calls fails explicitly.
+
+Client read recovery and verification
+
+- A transient failure after a segment uses the existing retry and deadline budgets.
+  The first retry halves frame count and encoded frame bytes per read and caps
+  audio at 60 seconds. Further retries use a quarter of the original frame
+  budgets and a 30-second cap. The next logical call starts with normal limits.
+- During recovery the model requests one frames-only or audio-only segment at
+  a time. Over-budget requests receive guidance to choose a smaller interval.
+  Only routes supporting independent audio inputs receive the soundtrack as
+  a separate `input_audio`. Other routes keep audio in the video read output.
+  Plan for `max_video_rounds`. Ten minutes in 60-second intervals takes ten
+  reads, or at least 12 rounds including a separate metadata read and the final
+  answer. The default eight rounds cannot guarantee complete coverage.
+- History and completion checks can use sampling ranges, frame counts and
+  bounded public observations. Delivery records alone cannot prove understanding.
+  Workspace video grants expire across Runs even if the previous Run ended with
+  a tool result. Invoke `analyze_video` again for fresh inspection.
+- Sage distinguishes generic `server_error` events from explicit overloads.
+  Diagnostics track `response_id` and available `request_id` values per HTTP
+  request. Missing response IDs never inherit the preceding response's ID.
+
+Omit `video_execution` or set it to `server` for
+[server-side video reads](https://developers.openai.com/api/docs/guides/tools-video-understanding).
+The same client uploads the video through the Files API with purpose `user_data`.
+The request includes `input_video_reference` and `video_read`, both with
+`execution=server`. Gateways must support multipart uploads, file expiration,
+deletion and streamed Responses video items. Requests with tools disabled omit
+video. Each distinct video is uploaded once per request. The adapter requests
+one-hour expiry and attempts deletion on completion, failure or cancellation.
+A replay uploads the Session attachment again. Diagnostic previews show placeholders.
 
 ### Chat Completions video URLs
 

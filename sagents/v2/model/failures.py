@@ -25,6 +25,7 @@ _CODES = {
     "model.capability_unsupported": Kind.UNSUPPORTED,
     "model.reasoning_effort_unsupported": Kind.UNSUPPORTED,
     "model.extra_body_conflict": Kind.INVALID_REQUEST,
+    "model.invalid_media": Kind.MEDIA,
     "model.media_mime_type_missing": Kind.MEDIA,
     "model.image_workspace_unavailable": Kind.MEDIA,
     "model.system_content_unsupported": Kind.UNSUPPORTED,

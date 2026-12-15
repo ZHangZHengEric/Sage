@@ -282,16 +282,21 @@ def provider_error(exc: Exception, *, response_started: bool = False, provider: 
         kind = K.RATE_LIMIT
     elif types & {"invalid_request_error", "invalid_argument"}:
         kind = K.INVALID_REQUEST
-    elif types & {
-        "server_error", "internal_server_error", "overloaded_error", "server_is_overloaded", "no_capacity", "api_error", "response_failed"}:
+    elif types & {"overloaded_error", "server_is_overloaded", "no_capacity"}:
         kind = K.OVERLOADED
+    elif types & {"server_error", "internal_server_error", "api_error", "response_failed"}:
+        kind = K.SERVER_ERROR
     elif status == 429:
         kind = K.RATE_LIMIT
     elif status in {400, 422}:
         kind = K.INVALID_REQUEST
     elif status in {501, 505}:
         kind = K.UNSUPPORTED
-    elif status in {500, 502, 503, 504, 529}:
+    elif status in {500, 502}:
+        kind = K.SERVER_ERROR
+    elif status == 504:
+        kind = K.TRANSPORT
+    elif status in {503, 529}:
         kind = K.OVERLOADED
     elif status in {408, 409, 425}:
         kind = K.TRANSPORT
@@ -318,15 +323,26 @@ def provider_error(exc: Exception, *, response_started: bool = False, provider: 
                 pass
         if retry_after is not None and (not math.isfinite(retry_after) or retry_after < 0):
             retry_after = None
-    retryable = kind in {K.TRANSPORT, K.STREAM, K.OVERLOADED, K.RATE_LIMIT}
+    retryable = kind in {K.TRANSPORT, K.STREAM, K.OVERLOADED, K.SERVER_ERROR, K.RATE_LIMIT}
     category = (ErrorCategory.PROVIDER_TRANSIENT if retryable else ErrorCategory.PROVIDER_PERMANENT)
     if kind == K.CONTEXT:
         category = ErrorCategory.VALIDATION
     code = "model.context_window_exceeded" if kind == K.CONTEXT else "model.request_too_large" if kind == K.PAYLOAD else (
         "model.provider_transient" if retryable else "model.provider_permanent")
+    request_id = headers.get("x-request-id") or headers.get("request-id")
+    if not request_id and (isinstance(exc, ProviderStreamFailure) or kind == K.SERVER_ERROR):
+        import re
+        # SDKs can raise from a top-level SSE error before yielding the event.
+        # Keep only the bounded support ID, never the raw provider description.
+        match = re.search(
+            r"(?i)\brequest[ _-]id[:= ]+(req_[a-z0-9_-]{6,100})\b",
+            str(payload.get("message") or exc),
+        )
+        if match:
+            request_id = match[1]
     failure = ModelFailure(kind=kind, phase="transport", provider=provider, http_status=status,
         native_code=native, response_started=response_started, retry_after_seconds=retry_after,
-        request_id=headers.get("x-request-id") or headers.get("request-id"))
+        request_id=request_id)
     return SageV2Error(annotate_error(RuntimeErrorInfo(code=code, category=category,
         message=f"Model request failed ({kind.value}).",
         retryable=retryable or kind == K.CONTEXT, safe_to_resume=True,
