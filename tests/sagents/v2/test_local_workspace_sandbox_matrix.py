@@ -1135,3 +1135,228 @@ async def test_create_only_grant_preserves_existing_workspace_image(tmp_path):
     with pytest.raises(FileExistsError):
         await handle.filesystem.write_bytes(path, b"replacement", intent=intent, grant=grant, overwrite=False)
     assert (tmp_path / relative).read_bytes() == b"abc"
+
+
+@pytest.mark.asyncio
+async def test_concurrent_quota_includes_other_runs_overwrites_and_deletes(tmp_path, monkeypatch):
+    from sagents.v2.runtime.execution.sandbox.plugins.local.support.resources import (
+        LocalResourceBoundary,
+    )
+
+    (tmp_path / "original").write_bytes(b"1234")
+    (tmp_path / "remove").write_bytes(b"xx")
+    issuer, first = await provision(tmp_path, max_total_bytes=10)
+    other_issuer, second = await provision(tmp_path, max_total_bytes=10)
+    scans = 0
+    measure = LocalResourceBoundary.disk_bytes
+
+    def count_scan(boundary):
+        nonlocal scans
+        scans += 1
+        return measure(boundary)
+
+    monkeypatch.setattr(LocalResourceBoundary, "disk_bytes", count_scan)
+
+    async def change(handle, operation, path, data=b""):
+        key = issuer if handle is first else other_issuer
+        intent, grant = authorization(key, handle, operation, path=path)
+        if operation == "delete":
+            return await handle.filesystem.delete(path, intent=intent, grant=grant)
+        return await handle.filesystem.write_bytes(path, data, intent=intent, grant=grant)
+
+    try:
+        results = await asyncio.gather(
+            change(first, "create", "one", b"1234"),
+            change(second, "write", "original", b"1"),
+            change(first, "delete", "remove"),
+            change(second, "create", "two", b"12345"),
+            change(first, "create", "overflow", b"!"),
+            return_exceptions=True,
+        )
+        assert not any(isinstance(r, BaseException) for r in results[:4]), results
+        assert isinstance(results[4], ValueError) and "max_total_bytes" in str(results[4])
+        assert scans == 4  # Each write checks current usage. Deletes need no scan.
+        assert (await first.status()).total_file_bytes == 10
+        assert not (tmp_path / "overflow").exists()
+
+        # Direct host/MCP edits need no sandbox notification.
+        (tmp_path / "two").unlink()
+        await change(first, "create", "three", b"12")
+        (tmp_path / "external").write_bytes(b"xyz")
+        with pytest.raises(ValueError, match="max_total_bytes"):
+            await change(second, "create", "four", b"x")
+    finally:
+        await first.destroy()
+        await second.destroy()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "before, after, allowed",
+    [(b"", b"12345", False), (b"1", b"12345", False), (b"12345", b"1", True)],
+    ids=["create", "grow-in-place", "shrink-in-place"],
+)
+async def test_queued_write_counts_external_changes(tmp_path, before, after, allowed):
+    external = tmp_path / "nested" / "host-file"
+    external.parent.mkdir()
+    if before:
+        external.write_bytes(before)
+    issuer, handle = await provision(tmp_path, max_total_bytes=10)
+
+    async def create(name, data):
+        intent, grant = authorization(issuer, handle, "create", path=name)
+        return await handle.filesystem.write_bytes(name, data, intent=intent, grant=grant)
+
+    async def first_writer():
+        await create("first", b"1234")
+        # The next waiter cannot resume until this task yields. Simulate a
+        # host edit outside the file API after the first write has settled.
+        external.write_bytes(after)
+
+    try:
+        first, second = await asyncio.gather(
+            first_writer(), create("second", b"123"), return_exceptions=True
+        )
+        assert first is None, first
+        if allowed:
+            assert not isinstance(second, BaseException), second
+            assert (tmp_path / "second").read_bytes() == b"123"
+        else:
+            assert isinstance(second, ValueError) and "max_total_bytes" in str(second)
+            assert not (tmp_path / "second").exists()
+        assert (await handle.status()).total_file_bytes == 4 + len(after) + (3 if allowed else 0)
+    finally:
+        await handle.destroy()
+
+
+@pytest.mark.asyncio
+async def test_cancelled_write_cannot_release_quota_before_worker_finishes(tmp_path, monkeypatch):
+    from threading import Event
+
+    from sagents.v2.runtime.execution.sandbox.plugins.local.support import files
+
+    issuer, handle = await provision(tmp_path, max_total_bytes=6)
+    started, release = Event(), Event()
+    write = files.write
+
+    def delayed(root, relative, data, **options):
+        if relative.name == "one":
+            started.set()
+            assert release.wait(5)
+        return write(root, relative, data, **options)
+
+    monkeypatch.setattr(files, "write", delayed)
+
+    async def create(path):
+        intent, grant = authorization(issuer, handle, "create", path=path)
+        await handle.filesystem.write_bytes(path, b"1234", intent=intent, grant=grant)
+
+    first = asyncio.create_task(create("one"))
+    second = None
+    try:
+        assert await asyncio.to_thread(started.wait, 3)
+        first.cancel()
+        second = asyncio.create_task(create("two"))
+        await asyncio.sleep(0)
+        assert not first.done()
+        release.set()
+        with pytest.raises(asyncio.CancelledError):
+            await first
+        with pytest.raises(ValueError, match="max_total_bytes"):
+            await second
+        assert not (tmp_path / "two").exists()
+    finally:
+        release.set()
+        await asyncio.gather(first, *([second] if second else []), return_exceptions=True)
+        await handle.destroy()
+
+
+@pytest.mark.asyncio
+async def test_partial_write_forces_recount_for_queued_writer(tmp_path, monkeypatch):
+    from sagents.v2.runtime.execution.sandbox.plugins.local.support import files
+
+    issuer, handle = await provision(tmp_path, max_total_bytes=6)
+    original = files.write
+
+    def partial_write(root, relative, data, **options):
+        if relative.name == "first":
+            original(root, relative, data[:3], **options)
+            raise OSError("partial write")
+        return original(root, relative, data, **options)
+
+    monkeypatch.setattr(files, "write", partial_write)
+
+    async def create(path):
+        intent, grant = authorization(issuer, handle, "create", path=path)
+        return await handle.filesystem.write_bytes(path, b"1234", intent=intent, grant=grant)
+
+    try:
+        first, second = await asyncio.gather(create("first"), create("second"), return_exceptions=True)
+        assert isinstance(first, OSError)
+        assert isinstance(second, ValueError) and "max_total_bytes" in str(second)
+        assert (tmp_path / "first").read_bytes() == b"123"
+        assert not (tmp_path / "second").exists()
+    finally:
+        await handle.destroy()
+
+
+@pytest.mark.asyncio
+@_SKIP_SANDBOX_PROCESS_IN_CI
+async def test_shell_changes_invalidate_queued_quota_checks(tmp_path, monkeypatch):
+    issuer, handle = await provision(tmp_path, max_total_bytes=6, allowed_executables=("sh",))
+    boundary = handle.filesystem.row.boundary
+    original = boundary.measure_disk_bytes
+    measured, resume = asyncio.Event(), asyncio.Event()
+
+    async def pause_first():
+        size = await original()
+        if not measured.is_set():
+            measured.set()
+            await resume.wait()
+        return size
+
+    monkeypatch.setattr(boundary, "measure_disk_bytes", pause_first)
+
+    async def create(path):
+        intent, grant = authorization(issuer, handle, "create", path=path)
+        return await handle.filesystem.write_bytes(path, b"12", intent=intent, grant=grant)
+
+    writes = asyncio.gather(create("first"), create("second"), return_exceptions=True)
+    try:
+        await asyncio.wait_for(measured.wait(), 5)
+        request = ProcessRequest(argv=("sh", "-c", "printf abc > from-shell"), cwd="/workspace")
+        intent, grant = authorization(
+            issuer, handle, "process.run", path=request.cwd, executable="sh", argv=request.argv
+        )
+        result = await handle.process.run(request, intent=intent, grant=grant)
+        assert result.exit_code == 0, result.stderr
+        resume.set()
+        first, second = await writes
+        assert not isinstance(first, BaseException)
+        assert isinstance(second, ValueError) and "max_total_bytes" in str(second)
+        assert (await handle.status()).total_file_bytes == 5
+    finally:
+        resume.set()
+        await writes
+        await handle.destroy()
+
+
+def test_workspace_usage_counts_only_regular_files_and_propagates_scan_errors(tmp_path, monkeypatch):
+    from sagents.v2.runtime.execution.sandbox.plugins.local.support.files import (
+        workspace_usage,
+    )
+
+    root = tmp_path / "root"
+    root.mkdir()
+    (root / "inside").write_bytes(b"abc")
+    (tmp_path / "outside").write_bytes(b"longer")
+    (root / "link").symlink_to(tmp_path / "outside")
+    (root / "loop").symlink_to(tmp_path)
+    assert workspace_usage(root) == (1, 3)
+
+    def failed_walk(*args, onerror, **kwargs):
+        onerror(PermissionError("unreadable subtree"))
+
+    monkeypatch.setattr(os, "fwalk", failed_walk)
+    with pytest.raises(PermissionError, match="unreadable subtree"):
+        workspace_usage(root)

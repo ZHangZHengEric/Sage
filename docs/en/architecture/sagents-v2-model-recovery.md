@@ -63,6 +63,8 @@ Auxiliary calls use a task-local scope and cannot share counters across independ
 
 Judge, tool-selection, and memory-query timeouts apply to each model request and enter the same bounded retry policy. Exhausted Run or recovery-episode deadlines still stop immediately. Memory queries validate their JSON contract at runtime, retaining fenced-JSON compatibility without requiring native provider schema support. Truncated structured output must regenerate a complete object instead of passing partial JSON to a business parser.
 
+Auxiliary calls check Run state and budgets before each dispatch and before accepting the final response. During streaming, each attempt polls every 200 ms on a monotonic clock. Incoming deltas do not postpone the next check. A pending read stays active across polls, including while waiting for the first event. Checks taking at least 250 ms emit `model.auxiliary.slow_control_check` with the Run ID, request ID, phase and elapsed time.
+
 Only successful completion of the outer semantic operation releases episode counters and deadlines. Nested summaries, JSON corrections, and unresolved main calls retain the same recovery budget. Completion is persisted before release; restart does not resurrect a closed deadline from an older checkpoint. Run-wide recovery counts are always retained.
 
 ## Persistence and User Experience

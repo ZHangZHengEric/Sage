@@ -130,19 +130,65 @@ def reported_context_limit_error(response, capabilities):
     return None
 
 
-async def _next_controlled_event(iterator, scope):
-    if scope.check is None:
-        return await anext(iterator)
-    pending = asyncio.create_task(anext(iterator))
-    try:
-        while not pending.done():
-            await asyncio.wait({pending}, timeout=.25)
-            await scope.check()
-        return pending.result()
-    finally:
-        if not pending.done():
+_CONTROL_POLL_SECONDS = 0.2
+_SLOW_CHECK_SECONDS = 0.25
+
+
+class _AuxiliaryStreamControl:
+    """Poll durable Run state and budgets on a per-attempt monotonic clock."""
+
+    def __init__(self, scope, request):
+        self.scope = scope
+        self.request = request
+        self.loop = asyncio.get_running_loop()
+        self.next_poll = self.loop.time()
+
+    async def check(self, phase):
+        if self.scope.check is None:
+            return
+        started = self.loop.time()
+        try:
+            await self.scope.check()
+        finally:
+            finished = self.loop.time()
+            # A slow store must not cause a burst of catch-up checks.
+            self.next_poll = finished + _CONTROL_POLL_SECONDS
+            if finished - started >= _SLOW_CHECK_SECONDS:
+                from sagents.v2.runtime.observability.logs import get_logger
+
+                get_logger(__name__).warning(
+                    "model.auxiliary.slow_control_check",
+                    "Slow auxiliary model Run state and budget check",
+                    run_id=self.request.run_id,
+                    request_id=self.request.request_id,
+                    attributes={"phase": phase, "elapsed_ms": round((finished - started) * 1000)},
+                )
+
+    async def read(self, iterator):
+        if self.scope.check is None:
+            return await anext(iterator)
+        pending = asyncio.create_task(anext(iterator))
+        try:
+            while not pending.done():
+                remaining = self.next_poll - self.loop.time()
+                if remaining > 0:
+                    await asyncio.wait({pending}, timeout=remaining)
+                if not pending.done():
+                    await self.check("waiting")
+            # Always revalidate at terminal boundaries, including a provider
+            # failure, before the caller can accept output or schedule recovery.
+            if pending.exception() is not None:
+                await self.check("stream_end")
+            event = pending.result()
+            if event.kind == ModelEventKind.COMPLETED:
+                await self.check("completed")
+            elif self.loop.time() >= self.next_poll:
+                await self.check("streaming")
+            return event
+        except BaseException:
             pending.cancel()
-        await asyncio.gather(pending, return_exceptions=True)
+            await asyncio.gather(pending, return_exceptions=True)
+            raise
 
 
 @scoped_recovery
@@ -173,8 +219,8 @@ async def collect_response(model, request, *, transient_retries=None, purpose=No
                     ModelMessage(role="user", content=(TextBlock(text=guidance),),
                         metadata={"inference_view_only": True, "runtime_continuation_guidance": True}))})
         while True:
-            if scope.check is not None:
-                await scope.check()
+            control = _AuxiliaryStreamControl(scope, request)
+            await control.check("dispatch")
             state = state.model_copy(update={
                 "deadline": state.deadline or scope.episode_deadlines.get(scope.step_key),
                 "episode_requests": max(state.episode_requests, scope.episode_counts.get(scope.step_key, 0)),
@@ -198,7 +244,7 @@ async def collect_response(model, request, *, transient_retries=None, purpose=No
                             while True:
                                 try:
                                     async with asyncio.timeout(idle_timeout_seconds):
-                                        event = await _next_controlled_event(iterator, scope)
+                                        event = await control.read(iterator)
                                 except StopAsyncIteration:
                                     break
                                 except TimeoutError as exc:

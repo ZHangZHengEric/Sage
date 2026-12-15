@@ -191,7 +191,115 @@ async def test_episode_deadline_is_not_retried_as_request_timeout(monkeypatch):
     assert provider.calls == 2
 
 
-async def test_cancel_during_auxiliary_call_never_retries():
+async def test_burst_checks_only_at_boundaries_and_preserves_each_event(monkeypatch):
+    from sagents.v2.model import recovery
+
+    # Keep this deterministic even on a heavily loaded test host.
+    monkeypatch.setattr(recovery, "_CONTROL_POLL_SECONDS", 60)
+    delta = ModelStreamEvent(kind=ModelEventKind.TEXT_DELTA, delta="x")
+    events = (delta,) * 655 + (response("x" * 655),)
+    provider = ScriptedModelProvider((ScriptedModelStep(events=events),))
+    received, checks = [], []
+
+    async def check():
+        checks.append(len(received))
+
+    with recovery_scope(RecoveryScope(check=check)):
+        result = await collect_response(provider, request(), on_event=received.append)
+    assert result.text == "x" * 655
+    assert tuple(received) == events
+    assert checks == [0, 655]
+
+
+@pytest.mark.parametrize("streaming", [False, True])
+async def test_auxiliary_control_poll_interrupts_quiet_and_busy_streams(streaming):
+    from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo
+
+    entered = asyncio.Event()
+    closed = asyncio.Event()
+    emitted = 0
+
+    class BusyOrQuiet:
+        async def stream(self, req):
+            nonlocal emitted
+            entered.set()
+            try:
+                if not streaming:
+                    await asyncio.Future()
+                while True:
+                    emitted += 1
+                    yield ModelStreamEvent(kind=ModelEventKind.TEXT_DELTA, delta="x")
+            finally:
+                closed.set()
+
+    async def check():
+        if entered.is_set():
+            raise SageV2Error(RuntimeErrorInfo(
+                code="model.recovery_cancelled", category=ErrorCategory.CANCELLED,
+                message="Run cancelled",
+            ))
+
+    with recovery_scope(RecoveryScope(check=check)), pytest.raises(SageV2Error) as caught:
+        await asyncio.wait_for(collect_response(BusyOrQuiet(), request()), timeout=2)
+    assert caught.value.info.code == "model.recovery_cancelled"
+    assert closed.is_set()
+    if streaming:
+        assert emitted > 1
+
+
+async def test_fast_completion_cannot_bypass_new_budget_failure():
+    from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo
+
+    exhausted = False
+    received = []
+
+    class LastEvent:
+        async def stream(self, req):
+            nonlocal exhausted
+            exhausted = True
+            yield response("too late")
+
+    async def check():
+        if exhausted:
+            raise SageV2Error(RuntimeErrorInfo(
+                code="budget.max_tokens", category=ErrorCategory.VALIDATION,
+                message="Shared budget exhausted",
+            ))
+
+    with recovery_scope(RecoveryScope(check=check)), pytest.raises(SageV2Error) as caught:
+        await collect_response(LastEvent(), request(), on_event=received.append)
+    assert caught.value.info.code == "budget.max_tokens"
+    assert not received
+
+
+async def test_slow_control_check_logs_only_timing_and_identifiers(monkeypatch):
+    from sagents.v2.model import recovery
+    from sagents.v2.runtime.observability import logs
+
+    records = []
+
+    class Sink:
+        def write(self, record):
+            records.append(record)
+
+    monkeypatch.setattr(recovery, "_SLOW_CHECK_SECONDS", 0)
+    monkeypatch.setattr(logs, "get_logger", lambda component: logs.StructuredLogger(Sink(), component))
+
+    async def check():
+        await asyncio.sleep(0)
+
+    with recovery_scope(RecoveryScope(check=check)):
+        await collect_response(model(("private response", "stop")), request())
+    assert [r.attributes["phase"] for r in records] == ["dispatch", "completed"]
+    for record in records:
+        assert record.event == "model.auxiliary.slow_control_check"
+        assert record.run_id == "run_1" and record.request_id == "request_1"
+        assert record.attributes["elapsed_ms"] >= 0
+        assert "private response" not in record.model_dump_json()
+
+
+@pytest.mark.parametrize("controlled", [False, True])
+async def test_cancel_during_auxiliary_call_never_retries(controlled):
     class Pending:
         calls = 0
         entered = asyncio.Event()
@@ -202,10 +310,14 @@ async def test_cancel_during_auxiliary_call_never_retries():
             await asyncio.sleep(10)
             yield response("unreachable")
 
+    async def check():
+        await asyncio.sleep(0)
+
     provider = Pending()
-    task = asyncio.create_task(
-        collect_response(provider, request(), request_timeout_seconds=1)
-    )
+    with recovery_scope(RecoveryScope(check=check if controlled else None)):
+        task = asyncio.create_task(
+            collect_response(provider, request(), request_timeout_seconds=1)
+        )
     await provider.entered.wait()
     task.cancel()
     with pytest.raises(asyncio.CancelledError):

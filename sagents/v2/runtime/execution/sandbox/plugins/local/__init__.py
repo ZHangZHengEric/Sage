@@ -26,10 +26,13 @@ from pathlib import Path
 from threading import Event
 from typing import TYPE_CHECKING
 
+from .support.accounting import WorkspaceAccounting, workspace_accounting
+
 if TYPE_CHECKING:
     from .support.resources import LocalResourceBoundary
 
-from sagents.v2.concurrency import bounded_to_thread
+from sagents.v2.concurrency import bounded_to_thread, settle_operation
+from sagents.v2.runtime.observability.logs import get_logger
 from sagents.v2.contracts.common import new_id, utc_now
 from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
 from sagents.v2.runtime.execution.sandbox.plugins._shared.read_only_shell import (
@@ -59,6 +62,9 @@ from sagents.v2.runtime.execution.sandbox.contracts import (
     SandboxState,
     TerminateMode,
 )
+
+
+_LOGGER = get_logger(__name__)
 
 
 # 只读模式下 git 段的加固：命令行 -c 覆盖仓库/全局配置里能启动外部程序的项，
@@ -137,7 +143,7 @@ class _LocalRow:
     recovery_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
     revision: int = 0
     attached_clients: int = 1
-    mutation_lock: asyncio.Lock = field(default_factory=asyncio.Lock)
+    accounting: WorkspaceAccounting = field(kw_only=True)
     process_slots: asyncio.Semaphore = field(
         default_factory=lambda: asyncio.Semaphore(1)
     )
@@ -200,7 +206,10 @@ class _LocalFileSystem:
         policy = self.row.spec.filesystem
         if policy.max_file_bytes is not None and len(content) > policy.max_file_bytes:
             raise ValueError("file exceeds max_file_bytes")
-        async with self.row.mutation_lock:
+        accounting = self.row.accounting
+        started = time.monotonic()
+        async with accounting.lock:
+            acquired = time.monotonic()
             self.provider._require_ready(self.row, operation=operation.value)
             if operation == FileOperation.CREATE and candidate.exists():
                 raise FileExistsError(path)
@@ -209,13 +218,17 @@ class _LocalFileSystem:
                 policy.max_total_bytes or self.row.spec.resources.disk_mb * 1024**2,
                 self.row.spec.resources.disk_mb * 1024**2,
             )
-            if total_limit is not None:
-                total = await self.row.boundary.measure_disk_bytes()
-                if total - previous_size + len(content) > total_limit:
-                    raise ValueError("workspace exceeds max_total_bytes")
-            from sagents.v2.runtime.execution.sandbox.plugins.local.support import files as local_files
+            check_started = time.monotonic()
+            total = await accounting.usage(self.row.boundary.measure_disk_bytes)
+            checked = time.monotonic()
+            delta = len(content) - previous_size
+            if total + delta > total_limit:
+                raise ValueError("workspace exceeds max_total_bytes")
+            from .support import files as local_files
 
-            content_hash = await asyncio.to_thread(
+            # Cancellation cannot stop a worker that has already truncated a file.
+            # Hold the lock until the worker settles so the next scan sees its changes.
+            content_hash = await settle_operation(asyncio.to_thread(
                 local_files.write,
                 self.row.root,
                 candidate.relative_to(self.row.root),
@@ -223,12 +236,24 @@ class _LocalFileSystem:
                 create=operation == FileOperation.CREATE,
                 uid=self.row.boundary.execution_uid,
                 gid=self.row.boundary.execution_gid,
-            )
+            ))
             self.row.revision += 1
             self.row.updated_at = utc_now()
             result = FileStat(
                 path=self.row.boundary.paths.wire_path(candidate), size=len(content),
                 is_file=True, is_directory=False, content_hash=content_hash,
+            )
+        finished = time.monotonic()
+        if finished - started >= 0.25:
+            _LOGGER.info(
+                event="sandbox.workspace.slow_write", message="Slow local workspace write",
+                run_id=self.row.ref.owner_run_id, tool_call_id=intent.tool_call_id,
+                attributes={
+                    "lock_wait_ms": round((acquired - started) * 1000),
+                    "quota_check_ms": round((checked - check_started) * 1000),
+                    "write_ms": round((finished - checked) * 1000),
+                    "size_bytes": len(content),
+                },
             )
         if callback := getattr(self, "on_workspace_change", None):
             callback(path)
@@ -238,13 +263,14 @@ class _LocalFileSystem:
         candidate = self.provider._authorize(
             self.row, FileOperation.DELETE, path, intent, grant
         )
-        async with self.row.mutation_lock:
+        accounting = self.row.accounting
+        async with accounting.lock:
             self.provider._require_ready(self.row, operation=FileOperation.DELETE.value)
-            from sagents.v2.runtime.execution.sandbox.plugins.local.support import files as local_files
+            from .support import files as local_files
 
-            await asyncio.to_thread(
+            await settle_operation(asyncio.to_thread(
                 local_files.delete, self.row.root, candidate.relative_to(self.row.root)
-            )
+            ))
             self.row.revision += 1
             self.row.updated_at = utc_now()
         if callback := getattr(self, "on_workspace_change", None):
@@ -477,7 +503,8 @@ class _LocalProcessRuntime:
         try:
             async with self.row.process_slots:
                 self.row.queued_tasks.discard(task)
-                yield
+                with self.row.accounting.process():
+                    yield
         finally:
             self.row.queued_tasks.discard(task)
 
@@ -980,6 +1007,7 @@ class LocalWorkspaceSandboxProvider:
             SandboxState.READY,
             now,
             now,
+            accounting=workspace_accounting(root),
             process_slots=asyncio.Semaphore(spec.process.max_processes),
         )
         boundary_options = dict(self._boundary_options)
@@ -1041,7 +1069,7 @@ class LocalWorkspaceSandboxProvider:
                 ref=parent.ref.model_copy(update={"owner_run_id": run_id}),
                 spec=parent.spec, root=parent.root, state=SandboxState.READY,
                 created_at=self._clock(), updated_at=self._clock(), revision=revision,
-                mutation_lock=resource.mutation_lock, process_slots=resource.process_slots,
+                accounting=resource.accounting, process_slots=resource.process_slots,
             )
             child.boundary = resource.boundary
             child.resource = resource

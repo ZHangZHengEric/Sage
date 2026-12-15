@@ -180,17 +180,27 @@ def workspace_entries(
     return results, False
 
 
+def _usage_scan_error(error):
+    # A concurrently removed directory is fine. Never grant space based on
+    # an unreadable subtree or a partially completed walk.
+    if not isinstance(error, FileNotFoundError):
+        raise error
+
+
 def workspace_usage(root):
     """Return regular file count and logical bytes without following file links."""
     count = size = 0
-    for path in root.rglob("*"):
-        try:
-            info = path.stat(follow_symlinks=False)
-        except FileNotFoundError:
-            continue
-        if stat.S_ISREG(info.st_mode):
-            count += 1
-            size += info.st_size
+    # Walk with directory descriptors. Relative stat avoids re-resolving a
+    # long absolute path for every file in a large workspace.
+    for _, _, names, directory in os.fwalk(root, follow_symlinks=False, onerror=_usage_scan_error):
+        for name in names:
+            try:
+                info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                count += 1
+                size += info.st_size
     return count, size
 
 

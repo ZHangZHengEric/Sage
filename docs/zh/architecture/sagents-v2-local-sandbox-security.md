@@ -35,6 +35,8 @@ CPU 100% 是一个逻辑核心配额，200% 是两个核心，不是累计 CPU �
 
 filesystem.max_file_bytes / max_total_bytes 是额外文件 API 限制，不代替内核配额；继承 RLIMIT_FSIZE 提供单文件限制。
 
+同一事件循环中，文件 API 对同一物理工作区的写入和删除共享一把锁。每次写入都在获得锁后重新扫描工作区，计入排队期间宿主或 MCP 对文件的修改。如果扫描期间有本地 Shell 进程启动或结束，沙箱会再扫描一次。其他进程仍可能在扫描或写入期间修改文件。成功写入耗时达到 250 毫秒时，`sandbox.workspace.slow_write` 记录等锁、检查配额和写入的毫秒数。
+
 ## 命令搜索路径
 
 本地沙箱插件接受 `command_path` 字符串，Desktop 在 `execution.sandbox` 配置顶层设置，例如 `"command_path": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"`。未设置时使用插件创建时的宿主 PATH；不会自动插入 Homebrew 路径。显式配置必须由非空绝对目录组成。
