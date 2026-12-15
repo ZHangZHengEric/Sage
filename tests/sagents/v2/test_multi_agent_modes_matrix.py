@@ -1442,3 +1442,104 @@ async def test_shared_delegation_limiter_enforces_tenant_budget():
     release.set()
     await asyncio.gather(*tasks)
     assert limiter._tenants == {}
+
+
+@pytest.mark.asyncio
+async def test_ten_children_make_progress_during_model_backoff_and_reacquire():
+    from sagents.v2.runtime.execution.ownership import model_retry_wait_scope
+
+    waiting = asyncio.Event()
+    resume = asyncio.Event()
+    occupied = asyncio.Event()
+    release = asyncio.Event()
+    resumed = []
+
+    class Executor(FakeChildExecutor):
+        async def run_child(self, descriptor, task, **kwargs):
+            if task.task_id in {"task_0", "task_1"}:
+                async with model_retry_wait_scope():
+                    if task.task_id == "task_1":
+                        waiting.set()
+                    await resume.wait()
+                resumed.append(task.task_id)
+            elif task.task_id in {"task_8", "task_9"}:
+                if task.task_id == "task_9":
+                    occupied.set()
+                await release.wait()
+            return await super().run_child(descriptor, task, **kwargs)
+
+    executor = Executor()
+    limiter = DelegationConcurrencyLimiter(max_concurrency=2, max_per_tenant=2)
+    team = MultiAgentCoordinator(
+        mode=AgentMode.TEAM, registry=AgentRegistry((MEMBER,)), executor=executor,
+        concurrency_limiter=limiter,
+    )
+    batch = asyncio.create_task(team.delegate(
+        DelegationBatch(tasks=tuple(task(i) for i in range(10))),
+        parent_run_id="parent", parent_session_id="session", context=CONTEXT,
+    ))
+    try:
+        await asyncio.wait_for(waiting.wait(), 2)
+        await asyncio.wait_for(occupied.wait(), 2)
+        resume.set()
+        await asyncio.sleep(0)
+        assert not resumed
+        release.set()
+        results = await asyncio.wait_for(batch, 2)
+        assert [r.task_id for r in results] == [f"task_{i}" for i in range(10)]
+        assert all(r.outcome == RunState.COMPLETED for r in results)
+        assert sorted(resumed) == ["task_0", "task_1"]
+        assert not limiter._tenants
+    finally:
+        batch.cancel()
+        await asyncio.gather(batch, return_exceptions=True)
+
+
+@pytest.mark.asyncio
+async def test_owner_validation_is_bounded_and_atomic_before_dispatch():
+    class Executor(FakeChildExecutor):
+        async def child_session_owner(self, sid, *, parent_session_id):
+            self.active += 1
+            self.peak = max(self.peak, self.active)
+            await asyncio.sleep(0)
+            self.active -= 1
+            return "other" if sid == "session_9" else "member"
+
+    executor = Executor()
+    team = MultiAgentCoordinator(
+        mode=AgentMode.TEAM, registry=AgentRegistry((MEMBER,)), executor=executor,
+    )
+    with pytest.raises(Exception, match="belongs to a different agent"):
+        await team.delegate(
+            DelegationBatch(tasks=tuple(task(i, session_id=f"session_{i}") for i in range(10))),
+            parent_run_id="parent", parent_session_id="session", context=CONTEXT,
+        )
+    assert executor.peak == 4
+    assert executor.active == 0 and not executor.calls
+
+
+@pytest.mark.asyncio
+async def test_cancel_parked_retry_does_not_wait_for_occupied_slot_or_leak_permits():
+    limiter = DelegationConcurrencyLimiter(max_concurrency=1, max_per_tenant=1)
+    parked = asyncio.Event()
+
+    async def retry():
+        async with limiter.slot("tenant"):
+            async with limiter.model_backoff():
+                parked.set()
+                await asyncio.Event().wait()
+
+    retry_task = asyncio.create_task(retry())
+    await asyncio.wait_for(parked.wait(), 2)
+    async with limiter.slot("tenant"):
+        async with limiter.model_backoff():
+            # All retry capacity is in use, so no third child can start.
+            assert limiter._parked == 1
+            assert limiter._global.locked()
+            retry_task.cancel()
+            done, _ = await asyncio.wait([retry_task], timeout=2)
+            assert retry_task in done and retry_task.cancelled()
+    assert not limiter._tenants and not limiter._parked
+    async with asyncio.timeout(2):
+        async with limiter.slot("tenant"):
+            assert limiter._global.locked()

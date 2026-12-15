@@ -35,6 +35,8 @@ The protocol defaults to hard limits. require_hard_limits=false permits sampled 
 
 filesystem.max_file_bytes / max_total_bytes are additional file-API limits, not substitutes for kernel quotas. Inherited RLIMIT_FSIZE supplies a per-file limit.
 
+File API writes and deletes in one event loop share a lock per physical workspace. Each write scans the workspace after acquiring the lock to count host and MCP edits made while it waited. If a local shell process starts or finishes during the scan, the provider scans once more. Other processes can still change files during a scan or write. Writes taking at least 250 ms emit `sandbox.workspace.slow_write` with lock wait, quota check and write times in milliseconds.
+
 ## Command search path
 
 The local sandbox plugin accepts a `command_path` string, configured at the top level of Desktop's `execution.sandbox` config, for example `"command_path": "/opt/homebrew/bin:/usr/local/bin:/usr/bin:/bin"`. When omitted, it uses the host PATH captured when the plugin is created; no Homebrew paths are inserted automatically. Explicit paths must contain non-empty absolute directories.

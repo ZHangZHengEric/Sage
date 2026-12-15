@@ -59,26 +59,46 @@ def open_media(root, relative, limit):
             yield stream
 
 
+def conflict():
+    from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
+
+    return SageV2Error(RuntimeErrorInfo(
+        code="sandbox.file_conflict", category=ErrorCategory.CONFLICT,
+        message="File changed since it was read. Read it again and reapply the edit.",
+        safe_to_resume=True, metadata={"side_effect_state": "not_applied"},
+    ))
+
+
 def read(root, relative, limit):
+    return read_versioned(root, relative, limit)[0]
+
+
+def read_versioned(root, relative, limit):
     with parent_fd(root, relative) as (parent, name):
         fd = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=parent)
         with os.fdopen(fd, "rb") as stream:
-            if _regular(stream.fileno()).st_size > limit:
+            info = _regular(stream.fileno())
+            if info.st_size > limit:
                 raise ValueError("file exceeds max_file_bytes")
             data = stream.read(limit + 1)
             if len(data) > limit:
                 raise ValueError("file exceeds max_file_bytes")
-            return data
+            stamp = version(info)
+            if stamp != version(os.fstat(stream.fileno())):
+                raise conflict()
+            return data, stamp
 
 
-def write(root, relative, content, *, create, uid=None, gid=None):
+def write(root, relative, content, *, create, uid=None, gid=None, expected=None):
     with parent_fd(root, relative, create=True, uid=uid, gid=gid) as (parent, name):
         flags = os.O_WRONLY | os.O_NOFOLLOW | os.O_NONBLOCK
         if create:
             flags |= os.O_CREAT | os.O_EXCL
         fd = os.open(name, flags, mode=0o600, dir_fd=parent)
         with os.fdopen(fd, "wb") as stream:
-            _regular(stream.fileno())
+            info = _regular(stream.fileno())
+            if expected is not None and version(info) != expected:
+                raise conflict()
             os.ftruncate(stream.fileno(), 0)
             stream.write(content)
             if uid is not None and os.geteuid() == 0:
@@ -86,9 +106,11 @@ def write(root, relative, content, *, create, uid=None, gid=None):
     return f"sha256:{hashlib.sha256(content).hexdigest()}"
 
 
-def delete(root, relative):
+def delete(root, relative, *, expected=None):
     with parent_fd(root, relative) as (parent, name):
         info = os.stat(name, dir_fd=parent, follow_symlinks=False)
+        if expected is not None and version(info) != expected:
+            raise conflict()
         if stat.S_ISDIR(info.st_mode):
             # Only an empty directory may be removed. This is descriptor-
             # relative and never follows symlinks or recursively deletes data.
@@ -180,17 +202,39 @@ def workspace_entries(
     return results, False
 
 
-def workspace_usage(root):
+def _usage_scan_error(error):
+    # A concurrently removed directory is fine. Never grant space based on
+    # an unreadable subtree or a partially completed walk.
+    if not isinstance(error, FileNotFoundError):
+        raise error
+
+
+def workspace_usage(root, *, exclude=None):
     """Return regular file count and logical bytes without following file links."""
     count = size = 0
-    for path in root.rglob("*"):
-        try:
-            info = path.stat(follow_symlinks=False)
-        except FileNotFoundError:
-            continue
-        if stat.S_ISREG(info.st_mode):
-            count += 1
-            size += info.st_size
+    # Walk with directory descriptors. Relative stat avoids re-resolving a
+    # long absolute path for every file in a large workspace.
+    # Match the parent and file by identity so case and Unicode aliases on
+    # macOS do not charge the old contents twice. Never follow symlinks.
+    excluded_parent = None
+    if exclude is not None:
+        with parent_fd(root, exclude.relative_to(root)) as (fd, _):
+            excluded_parent = os.fstat(fd)
+    for _, _, names, directory in os.fwalk(root, follow_symlinks=False, onerror=_usage_scan_error):
+        target = None
+        if excluded_parent is not None and os.path.samestat(excluded_parent, os.fstat(directory)):
+            target = os.stat(exclude.name, dir_fd=directory, follow_symlinks=False)
+            excluded_parent = None
+        for name in names:
+            try:
+                info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            if stat.S_ISREG(info.st_mode):
+                if target is not None and info.st_nlink == 1 and os.path.samestat(info, target):
+                    continue
+                count += 1
+                size += info.st_size
     return count, size
 
 

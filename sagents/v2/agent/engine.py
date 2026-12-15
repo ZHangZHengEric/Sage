@@ -2753,14 +2753,26 @@ class AgentLoopEngine:
         return run, state
 
     async def _wait_for_model_retry(self, run_id, delay, *, transient: bool) -> bool:
-        until = asyncio.get_running_loop().time() + delay
-        with model_retry_wait_scope():
-            while (remaining := until - asyncio.get_running_loop().time()) > 0:
+        if delay <= 0:
+            return False
+        from sagents.v2.runtime.observability.logs import get_logger
+
+        clock = asyncio.get_running_loop().time
+        started = clock()
+        until = started + delay
+        async with model_retry_wait_scope():
+            while (remaining := until - clock()) > 0:
                 await asyncio.sleep(min(0.1, remaining))
                 if (await self.runtime.get_run(run_id)).state != RunState.RUNNING:
                     return False
-                if transient and can_defer_run(run_id, model_retry=True):
+                if clock() < until and transient and can_defer_run(run_id, model_retry=True):
                     return True
+        elapsed = clock() - started
+        if elapsed >= 0.1:
+            get_logger(__name__).info(
+                "model.retry.wait", "Model backoff completed",
+                run_id=run_id, attributes={"delay_ms": round(delay * 1000), "elapsed_ms": round(elapsed * 1000)},
+            )
         return False
 
     async def _control_aware_model_events(self, stream, run, command, recovery_deadline=None) -> AsyncGenerator[tuple[ModelStreamEvent | None, RunSnapshot | None], None]:

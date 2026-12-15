@@ -216,6 +216,13 @@ async def test_delegation_task_only_then_own_history_survives_restart(
         store = FilesystemSessionStore(tmp_path / "store")
         runtime = HarnessRuntime(cast('SessionStore', store))
     second_executor = executor("followup answer")
+    assert await second_executor.authorized_child_session_owner(
+        cast(str, child.child_session_id), parent_session_id=parent.session_id, context=CONTEXT
+    ) == "reviewer"
+    with pytest.raises(RuntimeError, match="does not belong"):
+        await second_executor.authorized_child_session_owner(
+            cast(str, child.child_session_id), parent_session_id="unrelated", context=CONTEXT
+        )
     assert (
         await second_executor.child_session_owner(
             cast(str, child.child_session_id), parent_session_id=parent.session_id
