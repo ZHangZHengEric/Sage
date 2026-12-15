@@ -7,7 +7,7 @@ Durable ownership remains the Scheduler's lease/fence, never this local flag.
 
 from contextvars import ContextVar
 from dataclasses import dataclass
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 
 from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
 
@@ -28,18 +28,23 @@ _DELEGATION_BRANCHES: ContextVar[tuple[tuple[set[int], int], ...]] = ContextVar(
 )
 
 
+_YIELD_SLOT = ContextVar("sage_delegation_yield_slot", default=None)
+
+
 @contextmanager
-def delegation_branch_scope(active: set[int], index: int):
+def delegation_branch_scope(active: set[int], index: int, yield_slot=None):
+    slot_token = _YIELD_SLOT.set(yield_slot)
     token = _DELEGATION_BRANCHES.set((*_DELEGATION_BRANCHES.get(), (active, index)))
     try:
         yield
     finally:
+        _YIELD_SLOT.reset(slot_token)
         active.discard(index)
         _DELEGATION_BRANCHES.reset(token)
 
 
-@contextmanager
-def model_retry_wait_scope():
+@asynccontextmanager
+async def model_retry_wait_scope():
     """A branch in model backoff does not keep its sibling in the worker."""
     branches = _DELEGATION_BRANCHES.get()
     if not branches:
@@ -48,7 +53,12 @@ def model_retry_wait_scope():
     active, index = branches[-1]
     active.discard(index)
     try:
-        yield
+        yield_slot = _YIELD_SLOT.get()
+        if yield_slot is None:
+            yield
+        else:
+            async with yield_slot():
+                yield
     finally:
         active.add(index)
 

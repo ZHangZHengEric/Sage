@@ -44,6 +44,14 @@ class LocalExecutionPolicy(StrictModel):
             raise ValueError("workspace roots are assigned by Sage, not execution_policy")
         if self.filesystem.allow_symlinks:
             raise ValueError("local workspaces do not support symlink authorization")
+        # Only size an omitted local process policy. Explicit host limits,
+        # including single-process policies, are authorization ceilings.
+        if "process" not in self.model_fields_set:
+            slots = max(1, min(
+                4, int(self.resources.cpu_percent // 100),
+                self.resources.memory_mb // 1024, self.resources.max_processes // 8,
+            ))
+            object.__setattr__(self, "process", self.process.model_copy(update={"max_processes": slots}))
         if self.process.allow_background_jobs:
             raise ValueError("use managed Shell jobs instead of detached processes")
         # The process provider rejects writable launches when protected paths

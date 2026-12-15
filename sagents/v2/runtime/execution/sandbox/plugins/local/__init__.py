@@ -144,6 +144,7 @@ class _LocalRow:
     revision: int = 0
     attached_clients: int = 1
     accounting: WorkspaceAccounting = field(kw_only=True)
+    observed: dict[Path, str] = field(default_factory=dict)
     process_slots: asyncio.Semaphore = field(
         default_factory=lambda: asyncio.Semaphore(1)
     )
@@ -182,9 +183,13 @@ class _LocalFileSystem:
         )
 
     async def read_bytes(self, path, *, intent, grant):
-        candidate = self.provider._authorize(
-            self.row, FileOperation.READ, path, intent, grant
-        )
+        try:
+            candidate = self.provider._authorize(
+                self.row, FileOperation.READ, path, intent, grant
+            )
+        except FileNotFoundError:
+            self.row.observed.pop(self.provider._path(self.row, path), None)
+            raise
         from sagents.v2.runtime.execution.sandbox.plugins.local.support import files as local_files
 
         limit = min(
@@ -192,14 +197,22 @@ class _LocalFileSystem:
             or self.row.spec.resources.memory_mb * 1024**2,
             self.row.spec.resources.memory_mb * 1024**2,
         )
-        return await asyncio.to_thread(
-            local_files.read, self.row.root, candidate.relative_to(self.row.root), limit
+        relative = candidate.relative_to(self.row.root)
+        accounting = self.row.accounting
+        await accounting.wait_for_writer(accounting.path_key(relative))
+        self.provider._require_ready(self.row, operation=FileOperation.READ.value)
+        content, version = await asyncio.to_thread(
+            local_files.read_versioned, self.row.root, relative, limit
         )
+        self.row.observed[candidate] = version
+        return content
 
-    async def _apply_mutation(self, path, operation, *args, **kwargs):
-        # The caller holds the workspace lock. Settle both the worker and its
+    async def _apply_mutation(self, path, candidate, operation, *args, **kwargs):
+        # The caller holds the path reservation. Settle both the worker and its
         # successful change notification before propagating cancellation.
         result = await asyncio.to_thread(operation, *args, **kwargs)
+        if self.row.observed.get(candidate) == kwargs.get("expected"):
+            self.row.observed.pop(candidate, None)
         self.row.revision += 1
         self.row.updated_at = utc_now()
         if callback := getattr(self, "on_workspace_change", None):
@@ -217,36 +230,36 @@ class _LocalFileSystem:
         if policy.max_file_bytes is not None and len(content) > policy.max_file_bytes:
             raise ValueError("file exceeds max_file_bytes")
         accounting = self.row.accounting
+        from .support import files as local_files
+
+        expected = self.row.observed.get(candidate)
+        if expected is not None and operation == FileOperation.CREATE:
+            raise local_files.conflict()
+        total_limit = min(
+            policy.max_total_bytes or self.row.spec.resources.disk_mb * 1024**2,
+            self.row.spec.resources.disk_mb * 1024**2,
+        )
+        measure = self.row.boundary.measure_disk_bytes
+        if operation == FileOperation.WRITE:
+            measure = partial(measure, exclude=candidate)
+        relative = candidate.relative_to(self.row.root)
+        key = accounting.path_key(relative)
         started = time.monotonic()
-        async with accounting.lock:
-            acquired = time.monotonic()
+        async with accounting.reserve(
+            key, len(content), total_limit, measure,
+            file_limit=policy.max_file_bytes or self.index_file_limit,
+        ) as acquired:
+            checked = time.monotonic()
             self.provider._require_ready(self.row, operation=operation.value)
             if operation == FileOperation.CREATE and candidate.exists():
                 raise FileExistsError(path)
-            total_limit = min(
-                policy.max_total_bytes or self.row.spec.resources.disk_mb * 1024**2,
-                self.row.spec.resources.disk_mb * 1024**2,
-            )
-            check_started = time.monotonic()
-            # Count the other files directly. A shell may resize the target
-            # between a separate stat and either of the quota scans.
-            measure = self.row.boundary.measure_disk_bytes
-            if operation == FileOperation.WRITE:
-                measure = partial(measure, exclude=candidate)
-            other_bytes = await accounting.usage(measure)
-            checked = time.monotonic()
-            if other_bytes + len(content) > total_limit:
-                raise ValueError("workspace exceeds max_total_bytes")
-            from .support import files as local_files
-
-            # Cancellation cannot stop a worker that has already truncated a file.
-            # Hold the lock until the worker settles so the next scan sees its changes.
+            # The reservation belongs to the worker until its I/O settles.
             content_hash = await settle_operation(self._apply_mutation(
-                path, local_files.write,
+                path, candidate, local_files.write,
                 self.row.root,
                 candidate.relative_to(self.row.root),
                 bytes(content),
-                create=operation == FileOperation.CREATE,
+                expected=expected, create=operation == FileOperation.CREATE,
                 uid=self.row.boundary.execution_uid,
                 gid=self.row.boundary.execution_gid,
             ))
@@ -261,7 +274,7 @@ class _LocalFileSystem:
                 run_id=self.row.ref.owner_run_id, tool_call_id=intent.tool_call_id,
                 attributes={
                     "lock_wait_ms": round((acquired - started) * 1000),
-                    "quota_check_ms": round((checked - check_started) * 1000),
+                    "quota_check_ms": round((checked - acquired) * 1000),
                     "write_ms": round((finished - checked) * 1000),
                     "size_bytes": len(content),
                 },
@@ -273,12 +286,15 @@ class _LocalFileSystem:
             self.row, FileOperation.DELETE, path, intent, grant
         )
         accounting = self.row.accounting
+        expected = self.row.observed.get(candidate)
         async with accounting.lock:
+            await accounting.drain()
             self.provider._require_ready(self.row, operation=FileOperation.DELETE.value)
             from .support import files as local_files
 
             await settle_operation(self._apply_mutation(
-                path, local_files.delete, self.row.root, candidate.relative_to(self.row.root)
+                path, candidate, local_files.delete, self.row.root, candidate.relative_to(self.row.root),
+                expected=expected,
             ))
 
     async def stat(self, path, *, intent, grant):
@@ -506,7 +522,12 @@ class _LocalProcessRuntime:
         task = asyncio.current_task()
         self.row.queued_tasks.add(task)
         try:
+            queued = time.monotonic()
             async with self.row.process_slots:
+                wait = time.monotonic() - queued
+                if wait >= 0.1:
+                    _LOGGER.info("sandbox.process.wait", "Process waited for a shared slot",
+                        run_id=self.row.ref.owner_run_id, attributes={"wait_ms": round(wait * 1000)})
                 self.row.queued_tasks.discard(task)
                 with self.row.accounting.process():
                     yield
@@ -1173,6 +1194,7 @@ class LocalWorkspaceSandboxProvider:
             ):
                 return
             row.lease_terminated = True  # Fence this Run, including queued work.
+            row.observed.clear()
             tasks = tuple(row.active_tasks | row.queued_tasks)
             for task in tasks:
                 task.cancel()

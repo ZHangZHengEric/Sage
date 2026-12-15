@@ -3,10 +3,12 @@
 from __future__ import annotations
 
 import asyncio
+import time
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 
+from sagents.v2.runtime.observability.logs import get_logger
 from sagents.v2.runtime.execution.ownership import (
     delegation_branch_scope,
     is_lease_loss,
@@ -30,10 +32,14 @@ from sagents.v2.agent.multi_agent.contracts import (
 from sagents.v2.agent.multi_agent.registry import AgentRegistry
 
 
+_LOGGER = get_logger(__name__)
+
+
 @dataclass
 class _TenantLimiter:
     semaphore: asyncio.Semaphore
     users: int = 0
+    parked: int = 0
 
 
 @dataclass
@@ -49,6 +55,8 @@ class DelegationConcurrencyLimiter:
         if max_concurrency < 1 or max_per_tenant < 1:
             raise ValueError("delegation concurrency limits must be positive")
         self._global = asyncio.Semaphore(max_concurrency)
+        self._max_concurrency = max_concurrency
+        self._parked = 0
         self._max_per_tenant = max_per_tenant
         self._tenants: dict[str | None, _TenantLimiter] = {}
         self._lock = asyncio.Lock()
@@ -93,6 +101,27 @@ class DelegationConcurrencyLimiter:
             reservation.tenant.semaphore.release()
 
     @asynccontextmanager
+    async def model_backoff(self):
+        # Lend capacity for at most one extra wave. An upstream outage
+        # must not start an unbounded number of resident sleeping Runs.
+        reservation = self._reservation.get()
+        if (
+            reservation is None or not reservation.active
+            or self._parked >= self._max_concurrency
+            or reservation.tenant.parked >= self._max_per_tenant
+        ):
+            yield
+            return
+        self._parked += 1
+        reservation.tenant.parked += 1
+        try:
+            async with self.awaiting_children():
+                yield
+        finally:
+            reservation.tenant.parked -= 1
+            self._parked -= 1
+
+    @asynccontextmanager
     async def awaiting_children(self):
         # A Team waiting on descendants consumes no execution slot. Otherwise
         # a full batch of Teams can hold every permit their own children need.
@@ -101,10 +130,14 @@ class DelegationConcurrencyLimiter:
         if yielded:
             assert reservation is not None
             self._release(reservation)
+        cancelled = False
         try:
             yield
+        except asyncio.CancelledError:
+            cancelled = True
+            raise
         finally:
-            if yielded:
+            if yielded and not cancelled:
                 assert reservation is not None
                 await self._acquire(reservation)
 
@@ -166,15 +199,24 @@ class MultiAgentCoordinator:
             descriptors.append(await self.registry.get(task.agent_id))
 
         # Validate all durable Session ownership before any child is started.
-        owner_reader = getattr(self.executor, "child_session_owner", None)
+        authorized_reader = getattr(self.executor, "authorized_child_session_owner", None)
+        owner_reader = authorized_reader or getattr(self.executor, "child_session_owner", None)
         durable_owners: dict[str, str] = {}
         if owner_reader is not None:
-            for task in batch.tasks:
-                if task.child_session_id is not None:
-                    durable_owners[task.child_session_id] = await owner_reader(
-                        task.child_session_id,
-                        parent_session_id=parent_session_id,
-                    )
+            ids = [t.child_session_id for t in batch.tasks if t.child_session_id is not None]
+            options = {"context": context} if authorized_reader else {}
+            # Keep validation bounded, including for untrusted large batches.
+            # Settle every in-flight lookup before propagating a rejection.
+            for offset in range(0, len(ids), 4):
+                group = ids[offset:offset + 4]
+                owners = await asyncio.gather(*(
+                    owner_reader(sid, parent_session_id=parent_session_id, **options)
+                    for sid in group
+                ), return_exceptions=True)
+                for sid, owner in zip(group, owners, strict=True):
+                    if isinstance(owner, BaseException):
+                        raise owner
+                    durable_owners[sid] = owner
         async with self._session_lock:
             for task, descriptor in zip(batch.tasks, descriptors, strict=True):
                 if task.child_session_id is None:
@@ -187,11 +229,18 @@ class MultiAgentCoordinator:
                         "child session belongs to a different agent",
                     )
 
+        # Queued siblings still need this worker: do not defer the entire
+        # tree just because the currently admitted branches are in backoff.
         active = set(range(len(batch.tasks)))
 
         async def one(index, task, descriptor):
-            with delegation_branch_scope(active, index):
+            queued = time.monotonic()
+            with delegation_branch_scope(active, index, self._concurrency_limiter.model_backoff):
                 async with self._concurrency_limiter.slot(context.actor.tenant_id):
+                    wait = time.monotonic() - queued
+                    if wait >= 0.1:
+                        _LOGGER.info("team.slot.wait", "Child waited for delegation capacity",
+                            run_id=parent_run_id, attributes={"task_id": task.task_id, "wait_ms": round(wait * 1000)})
                     result = await self.executor.run_child(
                         descriptor,
                         task,
@@ -199,8 +248,8 @@ class MultiAgentCoordinator:
                         workspace_policy=self.workspace_policy,
                         context=context,
                     )
-            async with self._session_lock:
-                if result.child_session_id is not None:
+            if authorized_reader is None and result.child_session_id is not None:
+                async with self._session_lock:
                     self._session_owners[result.child_session_id] = descriptor.agent_id
             return result
 

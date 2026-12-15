@@ -549,3 +549,53 @@ async def test_explicit_resource_recovery_of_detached_child_preserves_active_par
     assert (await provider.inspect(parent.ref)).state == SandboxState.TERMINATED
     await provider.purge_terminated(parent.ref)
     assert not provider._rows
+
+
+@pytest.mark.asyncio
+async def test_ten_shared_runs_reject_stale_writes_and_allow_rebase(tmp_path):
+    (tmp_path / "shared").write_bytes(b"base")
+    _, issuer, parent = await provision(tmp_path)
+    children = [await parent.share(run_id=f"child_{i}", context=CONTEXT) for i in range(10)]
+
+    async def read(handle):
+        return await handle.filesystem.read_bytes(
+            "shared", **authorize(issuer, handle, "read", path="shared")
+        )
+
+    async def write(handle, value):
+        return await handle.filesystem.write_bytes(
+            "shared", value, **authorize(issuer, handle, "write", path="shared")
+        )
+
+    try:
+        values = await asyncio.gather(*(read(child) for child in children))
+        results = await asyncio.gather(*(
+            write(child, values[i] + str(i).encode()) for i, child in enumerate(children)
+        ), return_exceptions=True)
+        conflicts = [i for i, result in enumerate(results) if isinstance(result, SageV2Error)]
+        assert len(conflicts) == 9
+        for i in conflicts:
+            assert results[i].info.code == "sandbox.file_conflict"
+            assert results[i].info.metadata["side_effect_state"] == "not_applied"
+            child = children[i]
+            await write(child, await read(child) + str(i).encode())
+        assert sorted((await read(parent))[4:]) == sorted(b"0123456789")
+        (tmp_path / "shared").write_bytes(b"external")
+        with pytest.raises(SageV2Error, match="changed since"):
+            await parent.filesystem.delete(
+                "shared", **authorize(issuer, parent, "delete", path="shared")
+            )
+        assert (tmp_path / "shared").read_bytes() == b"external"
+    finally:
+        await asyncio.gather(*(child.close() for child in children))
+        await parent.close()
+
+
+def test_local_process_defaults_follow_resources_and_respect_host_ceiling():
+    from sagents.v2.runtime.execution.configuration import LocalExecutionPolicy
+
+    limits = ResourceLimits(cpu_percent=400, memory_mb=2048)
+    assert LocalExecutionPolicy().process.max_processes == 1
+    assert LocalExecutionPolicy(resources=limits).process.max_processes == 2
+    explicit = LocalExecutionPolicy(resources=limits, process=ProcessPolicy(max_processes=1))
+    assert explicit.process.max_processes == 1

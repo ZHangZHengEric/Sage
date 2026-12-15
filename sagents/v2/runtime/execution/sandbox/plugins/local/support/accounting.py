@@ -1,11 +1,13 @@
-"""Serialize file mutations and track shell activity per local workspace."""
+"""Reserve concurrent file mutations and track shell activity per local workspace."""
 
 from __future__ import annotations
 
 import asyncio
 from collections.abc import Awaitable, Callable
-from contextlib import contextmanager
+from contextlib import asynccontextmanager, contextmanager
 from pathlib import Path
+from time import monotonic
+from unicodedata import normalize
 from weakref import WeakValueDictionary
 
 
@@ -13,6 +15,54 @@ class WorkspaceAccounting:
     def __init__(self):
         self.lock = asyncio.Lock()
         self._shell_generation = 0
+        self._pending: dict[str, tuple[int, asyncio.Event]] = {}
+        self._headroom = 0
+
+    @staticmethod
+    def path_key(relative):
+        # Conservatively serialize spelling aliases on case-insensitive volumes.
+        return normalize("NFC", str(relative)).casefold()
+
+    async def wait_for_writer(self, key):
+        while pending := self._pending.get(key):
+            await pending[1].wait()
+
+    async def drain(self):
+        # Only called with the admission lock. Finishing a worker never
+        # requires that lock, even during cancellation.
+        for _, done in tuple(self._pending.values()):
+            await done.wait()
+
+    @asynccontextmanager
+    async def reserve(self, key, size, limit, measure, *, file_limit):
+        """Serialize quota decisions, but overlap independent file I/O."""
+        async with self.lock:
+            acquired = monotonic()
+            await self.wait_for_writer(key)
+            # Near quota, leave room for a full file of untracked host
+            # edits. Wait for preceding writes before taking a fresh scan.
+            if self._pending and (
+                min(limit, self._headroom) < size + file_limit or len(self._pending) >= 4
+            ):
+                await self.drain()
+            # A scan may see none, part or all of an in-flight write.
+            # Charge the full reservation, including if it finishes mid-scan.
+            reserved = sum(amount for amount, _ in self._pending.values())
+            used = await self.usage(measure)
+            if reserved and used + reserved + size > limit:
+                await self.drain()
+                used = await self.usage(measure)
+                reserved = 0
+            if used + reserved + size > limit:
+                raise ValueError("workspace exceeds max_total_bytes")
+            self._headroom = limit - used - reserved - size
+            done = asyncio.Event()
+            self._pending[key] = (size, done)
+        try:
+            yield acquired
+        finally:
+            del self._pending[key]
+            done.set()
 
     @contextmanager
     def process(self):

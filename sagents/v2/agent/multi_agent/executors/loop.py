@@ -478,6 +478,29 @@ class LoopChildRunExecutor:
             await self._release_run(run_id)
         return result
 
+    async def authorized_child_session_owner(
+        self, child_session_id: str, *, parent_session_id: str, context: RequestContext
+    ) -> str:
+        """Use the first admission, never the inherited workspace identity."""
+        from sagents.v2.runtime.session.access import AuthorizedSessionAccess
+
+        store = self.runtime.session_store
+        query = getattr(store, "authorized_run_metadata_page", None)
+        if query is None:
+            return await self.child_session_owner(child_session_id, parent_session_id=parent_session_id)
+        rows = await query((child_session_id,), context, limit=1)
+        if not rows or not rows[0].admitted_agent_id:
+            raise RuntimeError("child session has no authorized admission")
+        parent = rows[0].parent_session_id
+        seen = {child_session_id}
+        access = AuthorizedSessionAccess(store)
+        while parent != parent_session_id:
+            if parent is None or parent in seen:
+                raise RuntimeError("child session does not belong to the active parent session")
+            seen.add(parent)
+            parent = (await access.get_session(parent, context)).parent_session_id
+        return rows[0].admitted_agent_id
+
     async def child_session_owner(
         self, child_session_id: str, *, parent_session_id: str
     ) -> str:

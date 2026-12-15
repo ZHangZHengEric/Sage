@@ -1467,3 +1467,30 @@ async def test_overwrite_quota_handles_case_insensitive_paths(tmp_path):
         assert target.read_bytes() == b"abcd"
     finally:
         await handle.destroy()
+
+
+@pytest.mark.asyncio
+async def test_independent_file_workers_can_overlap_with_quota_reservations(tmp_path, monkeypatch):
+    from threading import Barrier
+    from sagents.v2.runtime.execution.sandbox.plugins.local.support import files
+
+    barrier = Barrier(2, timeout=3)
+    original = files.write
+
+    def synchronized(*args, **kwargs):
+        barrier.wait()
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(files, "write", synchronized)
+    issuer, handle = await provision(tmp_path)
+
+    async def create(path):
+        intent, grant = authorization(issuer, handle, "create", path=path)
+        await handle.filesystem.write_bytes(path, b"123", intent=intent, grant=grant)
+
+    try:
+        await asyncio.gather(create("one"), create("two"))
+        assert (await handle.status()).total_file_bytes == 6
+        assert not handle.filesystem.row.accounting._pending
+    finally:
+        await handle.destroy()
