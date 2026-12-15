@@ -1059,7 +1059,7 @@ async def get_run_files_version(thread_id: str, run_id: str, caller: CallerDep,
     # Admission may have advanced while bytes were being read.
     await access.current_run_workspace(
         service, tenant_id=caller.tenant_id, agent_id=caller.agent_id,
-        thread_id=thread_id, run_id=run_id,
+        thread_id=thread_id, run_id=run_id, expected_directory=directory,
     )
     return success(version)
 
@@ -1091,7 +1091,7 @@ async def download_run_files(thread_id: str, run_id: str, caller: CallerDep,
         # A newer run may have started while the archive was being built.
         await access.current_run_workspace(
             service, tenant_id=caller.tenant_id, agent_id=caller.agent_id,
-            thread_id=thread_id, run_id=run_id,
+            thread_id=thread_id, run_id=run_id, expected_directory=directory,
         )
     except BaseException:
         prepared[0].close()

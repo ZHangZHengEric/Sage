@@ -556,3 +556,47 @@ def test_file_conflict_records_code_and_request_identity(tmp_path, monkeypatch):
         ]
         assert all(r.attributes["path"] == path and r.attributes["agent_id"] == agent
                    and r.attributes["thread_id"] == "thread-a" and r.run_id == "run-a" for r in records)
+
+
+@pytest.mark.parametrize(("code", "attempts"), [
+    ("session.revision_conflict", 3), ("runtime.coordination_busy", 1),
+])
+def test_file_lookup_bounds_retries_and_records_failed_stage(tmp_path, monkeypatch, code, attempts):
+    from copy import copy
+    from types import SimpleNamespace
+    from app.v2.server.routers.deps import get_conversations
+    from sagents.v2.contracts.errors import ConflictError, ErrorCategory, RuntimeErrorInfo
+    from sagents.v2.runtime.observability.logs import StructuredLogger
+
+    host = make_host(tmp_path)
+    app = create_app(host)
+    with TestClient(app) as client:
+        setup_agent(client)
+        agent = client.headers["SAGE-AGENT-ID"]
+        assert _run(client, agent).status_code == 200
+        url = f"/api/agents/{agent}/runs/thread-a/run-a"
+        assert client.get(url, headers=_headers()).json()["data"]["state"] == "completed"
+        service = copy(host.conversations)
+        app.dependency_overrides[get_conversations] = lambda: service
+        calls, records = [], []
+
+        async def conflict(*args, **kwargs):
+            calls.append(args[1])
+            raise ConflictError(RuntimeErrorInfo(
+                code=code, category=ErrorCategory.CONFLICT, message="read failed",
+            ))
+
+        monkeypatch.setattr(service, "_find_client_run", conflict)
+        logger = StructuredLogger(SimpleNamespace(write=records.append), "test")
+        monkeypatch.setattr(conversations.access, "get_logger", lambda _: logger)
+        response = client.get(url + "/files", headers={**_headers(), "X-Request-ID": "files-retry"})
+        assert response.status_code == 409
+        assert response.json()["error_detail"] == code
+        assert calls == ["run-a"] * attempts
+        if attempts == 1:
+            assert not records
+        else:
+            assert [r.attributes["retrying"] for r in records] == [True, True, False]
+            assert all(r.request_id == "files-retry" and r.run_id == "run-a"
+                       and r.attributes["stage"] == "find_client_run"
+                       and "conflict:" in r.attributes["source"] for r in records)

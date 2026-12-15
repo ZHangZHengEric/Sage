@@ -1,5 +1,6 @@
 """Exercise both workspace fences against a cold Redis/MySQL reader and a live writer."""
 import asyncio
+from contextlib import asynccontextmanager
 from copy import copy
 from io import BytesIO
 from zipfile import ZipFile
@@ -22,8 +23,8 @@ from tests.sagents.v2 import test_distributed_redis_mysql_session_store as distr
 mysql_stores = distributed.stores
 
 
-@pytest.mark.parametrize("mysql_stores", [("mysql", "live")], indirect=True)
-async def test_large_admissions_and_concurrent_file_polls(tmp_path, mysql_stores, monkeypatch):
+@asynccontextmanager
+async def workspace_client(tmp_path, mysql_stores, *, command_size=0):
     writer, reader = mysql_stores
     writer.archive_batch_rows = 1
     sid = "project"
@@ -54,15 +55,23 @@ async def test_large_admissions_and_concurrent_file_polls(tmp_path, mysql_stores
                 idempotency_key=_external_run_key(sid, str(turn)),
                 config=RunConfig(metadata={
                     "server_v2.workspace_user_id": "tenant-a", "server_v2.external.run_id": str(turn),
-                    "server_v2.external.workspace_path": "site", "large_command": "x" * (2 << 20),
+                    "server_v2.external.workspace_path": "site", "large_command": "x" * command_size,
                 }),
             )
             return (await writer.create_run(command, context)).handle
 
+        yield client, f"/api/agents/{agent}/runs/{sid}", context, admit
+
+
+@pytest.mark.parametrize("mysql_stores", [("mysql", "live")], indirect=True)
+async def test_large_admissions_and_concurrent_file_polls(tmp_path, mysql_stores, monkeypatch):
+    writer, reader = mysql_stores
+    sid = "project"
+    async with workspace_client(tmp_path, mysql_stores, command_size=2 << 20) as (client, runs, context, admit):
         for turn in range(6):
             run = await admit(turn)
         await writer._archive_session(sid)
-        base = f"/api/agents/{agent}/runs/{sid}/5/files"
+        base = runs + "/5/files"
         files, version = await asyncio.gather(client.get(base), client.get(base + "/version"))
         assert files.status_code == version.status_code == 200
         with ZipFile(BytesIO(files.content)) as archive:
@@ -108,3 +117,92 @@ async def test_large_admissions_and_concurrent_file_polls(tmp_path, mysql_stores
         for response in responses:
             assert response.status_code == 409
             assert response.json()["error_detail"] == "stale_workspace"
+
+
+@pytest.mark.parametrize("mysql_stores", [("mysql", "fake"), ("mysql", "live")], indirect=True)
+@pytest.mark.parametrize(("replace_run", "inject_conflict"), [(False, False), (False, True), (True, True)])
+@pytest.mark.timeout(30)
+async def test_completed_download_crosses_archive_ack(tmp_path, mysql_stores, monkeypatch, replace_run, inject_conflict):
+    from app.v2.server.observability.context import get_request_id
+    from sagents.v2.contracts.errors import ConflictError, ErrorCategory, RuntimeErrorInfo
+
+    writer, reader = mysql_stores
+    monkeypatch.setenv("SAGE_V2_REDIS_ARCHIVE_BASE_REFERENCES", "1")
+    if isinstance(writer._archive, distributed.Archive):
+        monkeypatch.setattr(writer._archive, "_fetch_execution_session_for_install",
+                            writer._archive._fetch_session, raising=False)
+    async with workspace_client(tmp_path, mysql_stores) as (client, runs, context, admit):
+        run = await admit(1)
+        revision = run.run_revision
+        for before, after in [(RunState.QUEUED, RunState.RUNNING), (RunState.RUNNING, RunState.COMPLETED)]:
+            result = await writer.commit_run(
+                run_id=run.run_id, expected_revision=revision, expected_states={before},
+                new_state=after, drafts=(), context=context, idempotency_key=after.value,
+            )
+            revision = result.run.revision
+        assert (await writer.get_run(run.run_id)).state == RunState.COMPLETED
+
+        # Pause after capture, outside the mutation guard. All HTTP requests
+        # must be in flight when the archive switches the Redis baseline.
+        captured, proceed, ready, release = (asyncio.Event() for _ in range(4))
+        snapshot = writer._write_archive_snapshot
+        latest = reader.latest_authorized_session_command
+        requests = {"zip": "", "zip2": "", "version": "/version"}
+        calls = {}
+        fence = 2 if replace_run else 1
+
+        async def pause_snapshot(*args):
+            captured.set()
+            await proceed.wait()
+            await snapshot(*args)
+
+        async def race(*args):
+            command = await latest(*args)
+            request = get_request_id()
+            calls[request] = calls.get(request, 0) + 1
+            if calls[request] == fence:
+                if sum(count == fence for count in calls.values()) == len(requests):
+                    ready.set()
+                await release.wait()
+                if not inject_conflict:
+                    return command
+                # Force the transient read failure deterministically. The
+                # archive, admission, re-read and both HTTP fences are real.
+                raise ConflictError(RuntimeErrorInfo(
+                    code="session.revision_conflict", category=ErrorCategory.CONFLICT,
+                    message="Session changed during history read",
+                ))
+            return command
+
+        monkeypatch.setattr(writer, "_write_archive_snapshot", pause_snapshot)
+        monkeypatch.setattr(reader, "latest_authorized_session_command", race)
+        archive = asyncio.create_task(writer._archive_session(run.session_id))
+        await asyncio.wait_for(captured.wait(), 5)
+        polls = asyncio.gather(*(
+            client.get(runs + "/1/files" + suffix, headers={"X-Request-ID": name})
+            for name, suffix in requests.items()
+        ))
+        try:
+            await asyncio.wait_for(ready.wait(), 5)
+            proceed.set()
+            await archive
+            assert await writer._redis.hget(writer._session_key(run.session_id), "base_archive")
+            if replace_run:
+                await admit(2)
+        finally:
+            proceed.set()
+            release.set()
+            await archive
+            files, second, version = await polls
+        assert calls == dict.fromkeys(requests, 3 if inject_conflict else 2)
+        if replace_run:
+            for response in (files, second, version):
+                assert response.status_code == 409
+                assert response.json()["error_detail"] == "stale_workspace"
+                assert b"project bytes" not in response.content
+        else:
+            assert files.status_code == second.status_code == version.status_code == 200
+            for response in (files, second):
+                with ZipFile(BytesIO(response.content)) as downloaded:
+                    assert downloaded.read("site/index.txt") == b"project bytes"
+            assert version.json()["data"]["bytes"] == len(b"project bytes")

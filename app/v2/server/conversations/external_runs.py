@@ -5,16 +5,19 @@ This service resolves persisted Agent, tenant, thread and run bindings.
 
 from __future__ import annotations
 
+import asyncio
 import re
 from collections.abc import AsyncIterator
 from contextlib import aclosing
 
 from app.v2.server.conversations.agui.sse import events_with_heartbeats, format_sse
+from app.v2.server.observability.logging import get_logger
 from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
 from sagents.v2.contracts.events import RunEventData, RuntimeEvent, ToolEventData
 from sagents.v2.contracts.run_state import EventCursor, RunSnapshot, RunState, TERMINAL_RUN_STATES
 
 
+_WORKSPACE_READ_ATTEMPTS = 3
 _RECOVERY_PAGE_SIZE = 256
 _RECENT_TOOL_EVENTS = 100
 _RECOVERY_STOP_STATES = TERMINAL_RUN_STATES | {RunState.SUSPENDED}
@@ -221,32 +224,67 @@ async def reply_run(service, *, tenant_id: str, agent_id: str, thread_id: str,
     return internal_thread
 
 
+def _conflict_source(error: SageV2Error) -> str | None:
+    """Identify the failing read without logging session data or stack locals."""
+    trace = error.__traceback__
+    if trace is None:
+        return None
+    while trace.tb_next:
+        trace = trace.tb_next
+    return f"{trace.tb_frame.f_code.co_qualname}:{trace.tb_lineno}"
+
+
 async def current_run_workspace(service, *, tenant_id: str, agent_id: str,
-                                thread_id: str, run_id: str) -> str:
+                                thread_id: str, run_id: str, expected_directory: str | None = None) -> str:
     """Return the bound relative path only while this run is latest."""
     if not all(isinstance(value, str) and value.strip() for value in
                (tenant_id, agent_id, thread_id, run_id)):
         raise _error("invalid_identity", ErrorCategory.VALIDATION,
                      "tenant, Agent, thread and run are required")
-    owner, internal_thread = await service._scope(tenant_id, agent_id, thread_id)
-    context = service.context_for(owner)
-    access = service.session_access
-    found = await service._find_client_run(internal_thread, run_id, context, external=True)
-    if found is None:
-        raise _error("result_not_found", ErrorCategory.VALIDATION, "Run not found")
-    _, command = found
-    _require_run_binding(command, agent_id, tenant_id)
-    latest = await access.latest_session_start_command(internal_thread, context)
+    # Redis archive acknowledgement can replace the base between reads.
+    # Retry the complete authorization check, never the ZIP/hash operation.
+    # Both fences (before and after reading files) use this same path.
+    attempt = 0
+    while True:
+        attempt += 1
+        stage = "scope"
+        try:
+            owner, internal_thread = await service._scope(tenant_id, agent_id, thread_id)
+            context = service.context_for(owner)
+            stage = "find_client_run"
+            found = await service._find_client_run(internal_thread, run_id, context, external=True)
+            if found is None:
+                raise _error("result_not_found", ErrorCategory.VALIDATION, "Run not found")
+            _, command = found
+            _require_run_binding(command, agent_id, tenant_id)
+            stage = "latest_session_start_command"
+            latest = await service.session_access.latest_session_start_command(internal_thread, context)
+            break
+        except SageV2Error as exc:
+            if exc.info.code != "session.revision_conflict":
+                raise
+            get_logger(__name__).info(
+                "workspace.revision_conflict", "Workspace authorization read lost its session revision",
+                run_id=run_id, thread_id=thread_id, agent_id=agent_id, stage=stage,
+                source=_conflict_source(exc), check="before" if expected_directory is None else "after",
+                attempt=attempt, retrying=attempt < _WORKSPACE_READ_ATTEMPTS, error_code=exc.info.code,
+            )
+            if attempt == _WORKSPACE_READ_ATTEMPTS:
+                raise
+        await asyncio.sleep(0.01 * attempt)
     if latest is None or latest.idempotency_key != command.idempotency_key:
         raise _error("stale_workspace", ErrorCategory.CONFLICT,
                      "Workspace has a newer Run")
     from app.v2.server.storage.external_workspaces import workspace_parts
     path = command.config.metadata.get("server_v2.external.workspace_path")
     try:
-        return "/".join(workspace_parts(path))
+        directory = "/".join(workspace_parts(path))
     except ValueError as exc:
         raise _error("workspace_missing", ErrorCategory.VALIDATION,
                      "Run has no bound workspace directory") from exc
+    if expected_directory is not None and directory != expected_directory:
+        raise _error("stale_workspace", ErrorCategory.CONFLICT, "Workspace binding changed")
+    return directory
 
 
 async def run_metrics(service, *, tenant_id: str, agent_id: str,
