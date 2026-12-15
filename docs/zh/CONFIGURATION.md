@@ -74,14 +74,6 @@ models:
 12 MiB，保证默认上限下单个附件能完整发送。处理后仍超限时，Sage 会在发送前返回
 `model.request_too_large`。文字、工具和所有媒体都计入请求体预算。
 
-## Responses 子会话状态
-
-`openai-responses` 默认将 `managed_sessions` 作为一条 `developer` 消息放在
-请求末尾。子任务状态变化时，前面的团队定义、Skill 和历史消息仍可复用缓存。
-该调整仅作用于发出的请求，不会往会话历史或摘要里追加状态。网关不支持末尾
-`developer` 消息时，可设置 `models.<binding>.request.extra.managed_sessions_at_tail`
-为 `false`，保留原来的系统消息布局。该选项由 Sage 本地处理。
-
 ## 音频与视频输入
 
 `analyze_audio` 和 `analyze_video` 只对能接收对应输入的模型可见。可在

@@ -271,7 +271,6 @@ def create_registered_model_provider(
             **image_limits,
             reasoning_effort=route.request.reasoning_effort,
             store=bool(extra.pop("store", False)),
-            managed_sessions_at_tail=extra.pop("managed_sessions_at_tail", True),
             video_execution=extra.pop("video_execution", "server"),
             **{
                 key: extra.pop(key)

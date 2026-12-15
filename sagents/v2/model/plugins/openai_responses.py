@@ -111,7 +111,6 @@ class OpenAIResponsesConfig(StrictModel):
     max_inline_image_bytes: int = Field(default=OPENAI_INLINE_IMAGE_BYTES, gt=0, le=OPENAI_MAX_REQUEST_BYTES)
     max_inline_image_edge: int = Field(default=OPENAI_INLINE_IMAGE_EDGE, gt=0, le=65_535)
     store: bool = False
-    managed_sessions_at_tail: bool = True
     video_execution: Literal["client", "server"] = "server"
     max_video_rounds: int = Field(default=8, ge=1, le=32)
     max_video_frames: int = Field(default=DEFAULT_MAX_FRAMES, ge=1, le=16384)
@@ -302,12 +301,12 @@ class OpenAIResponsesModelProvider:
 
     def diagnostic_request(self, request: ModelRequest) -> dict[str, Any]:
         """Preview SDK arguments without uploading files. Video IDs are placeholders."""
-        payload, _, _ = self._prepare_request(request)
+        payload, _ = self._prepare_request(request)
         return payload
 
     def _prepare_request(
         self, request: ModelRequest,
-    ) -> tuple[dict[str, Any], ResponsesMedia, bool]:
+    ) -> tuple[dict[str, Any], ResponsesMedia]:
         self._validate_request(request)
         media = ResponsesMedia(
             self.config.capabilities, tools_disabled=request.tool_choice == "none",
@@ -316,14 +315,9 @@ class OpenAIResponsesModelProvider:
             max_frames=self.config.max_video_frames,
             frame_bytes=min(self.config.max_video_frame_bytes, openai_request_limit(self.config)),
         )
-        messages, has_session_tail = (
-            self._move_managed_sessions(request.messages)
-            if self.config.managed_sessions_at_tail
-            else (request.messages, False)
-        )
         payload: dict[str, Any] = {
             "model": self.config.model,
-            "input": self._input_items(messages, media),
+            "input": self._input_items(request.messages, media),
             "stream": True,
             "store": self.config.store,
         }
@@ -393,10 +387,10 @@ class OpenAIResponsesModelProvider:
                     payload["instructions"] = f"{instructions}\n\n{payload['instructions']}"
             if extra_body:
                 payload["extra_body"] = extra_body
-        return payload, media, has_session_tail
+        return payload, media
 
     async def _stream(self, request: ModelRequest) -> AsyncIterator[ModelStreamEvent]:
-        payload, media, has_session_tail = self._prepare_request(request)
+        payload, media = self._prepare_request(request)
         original_sources = {}
         request_bytes = 0
         upstream = None
@@ -535,19 +529,14 @@ class OpenAIResponsesModelProvider:
                             safe_to_resume=True,
                         ))
                     media.remember_observations(output)
-                    # Keep the snapshot after the complete video call/result
-                    # pair on every client-side continuation, exactly once.
-                    items = payload["input"]
-                    prior = media.compact_history(items[:-1] if has_session_tail else items, output)
-                    tail = items[-1:] if has_session_tail else []
-                    payload["input"] = [*prior, *output, *tail]
+                    prior = media.compact_history(payload["input"], output)
+                    payload["input"] = [*prior, *output]
                     limit = openai_request_limit(self.config)
                     request_bytes = openai_request_bytes(payload)
                     if request_bytes >= limit:
                         raise request_too_large(request_bytes, limit)
                     results = await media.fulfill(output, limit - request_bytes)
-                    insert_at = len(payload["input"]) - len(tail)
-                    payload["input"][insert_at:insert_at] = results
+                    payload["input"].extend(results)
                     request_bytes = openai_request_bytes(payload)
                     if request_bytes > limit:
                         raise request_too_large(request_bytes, limit)
@@ -873,36 +862,6 @@ class OpenAIResponsesModelProvider:
                 safe_to_resume=True,
             )
         )
-
-    @staticmethod
-    def _move_managed_sessions(
-        messages: tuple[ModelMessage, ...],
-    ) -> tuple[tuple[ModelMessage, ...], bool]:
-        """Project only the assembler's system segment, after all step suffixes."""
-        for index, message in enumerate(messages):
-            if message.role != "system" or len(message.content) != 1:
-                continue
-            span = message.metadata.get("managed_sessions_span")
-            block = message.content[0]
-            if not isinstance(block, TextBlock) or not isinstance(span, (tuple, list)) or len(span) != 2:
-                continue
-            start, end = span
-            text = block.text
-            if not (isinstance(start, int) and isinstance(end, int) and 0 <= start < end <= len(text)):
-                continue
-            snapshot = text[start:end]
-            if not (snapshot.startswith("<managed_sessions>") and snapshot.endswith("</managed_sessions>")):
-                continue
-            # The assembler joins segments with a single newline.
-            remaining = (text[:start] + text[end:].removeprefix("\n")).rstrip("\n")
-            projected = list(messages)
-            if remaining:
-                projected[index] = message.model_copy(update={"content": (TextBlock(text=remaining),)})
-            else:
-                del projected[index]
-            projected.append(ModelMessage(role="developer", content=(TextBlock(text=snapshot),)))
-            return tuple(projected), True
-        return messages, False
 
     @classmethod
     def _input_items(

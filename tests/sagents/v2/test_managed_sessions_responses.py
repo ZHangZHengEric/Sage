@@ -1,6 +1,5 @@
 """Responses-only, request-local placement of the delegated session snapshot."""
 
-import json
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -77,60 +76,17 @@ async def request(state=None, *, with_tools=False):
 
 
 @pytest.mark.asyncio
-async def test_only_snapshot_changes_after_first_delegation_and_status_updates():
-    provider = model()
-    base = provider.diagnostic_request(await request(with_tools=True))["input"]
-    assert [i["type"] for i in base[-2:]] == ["function_call", "function_call_output"]
-    assert all(item.get("role") != "developer" for item in base)
-    assert "<managed_sessions>example</managed_sessions>" in str(base)
-    assert "<managed_sessions>user</managed_sessions>" in str(base)
-    for state in ("queued", "completed"):
-        req = await request(state, with_tools=True)
-        before = req.model_dump_json()
-        items = provider.diagnostic_request(req)["input"]
-        assert items[:-1] == base
-        assert items[-1]["role"] == "developer"
-        snapshot = items[-1]["content"][0]["text"]
-        assert json.loads(snapshot.splitlines()[-2]) == [
-            {
-                "agent_id": "writer",
-                "session_id": "child_1",
-                "state": state,
-                "task": "整理剧本",
-            }
-        ]
-        assert provider.diagnostic_request(req)["input"] == items
-        assert req.model_dump_json() == before
+async def test_managed_sessions_remain_in_system_with_tool_results():
+    payload = model().diagnostic_request(await request("running", with_tools=True))
+    items = payload["input"]
+    assert [i["type"] for i in items[-2:]] == ["function_call", "function_call_output"]
+    assert all(i.get("role") != "developer" for i in items)
+    assert "child_1" in str([item for item in items if item.get("role") == "system"])
+    assert "<managed_sessions>user</managed_sessions>" in str(items)
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "protocol,field",
-    [
-        ("openai-chat-completions", "messages"),
-        ("anthropic-messages", "system"),
-        ("gemini-generate-content", "systemInstruction"),
-        ("openai-responses", "input"),
-    ],
-)
-async def test_other_routes_and_disabled_responses_keep_original_system(
-    protocol, field
-):
-    req = await request("running")
-    options = (
-        {"managed_sessions_at_tail": False} if protocol == "openai-responses" else {}
-    )
-    payload = model(protocol, **options).diagnostic_request(req)
-    system = payload[field]
-    if field in {"input", "messages"}:
-        system = [item for item in system if item["role"] == "system"]
-    assert "child_1" in str(system)
-    assert "managed_sessions_at_tail" not in str(payload)
-    assert "managed_sessions_span" not in str(payload)
-
-
-@pytest.mark.asyncio
-async def test_video_continuation_keeps_snapshot_once_after_result():
+async def test_video_continuation_preserves_system_snapshot():
     from tests.sagents.v2.test_openai_responses_media import (
         META,
         VIDEO,
@@ -156,7 +112,7 @@ async def test_video_continuation_keeps_snapshot_once_after_result():
     first, second = [
         call.kwargs["input"] for call in client.responses.create.call_args_list
     ]
-    assert first[-1]["role"] == "developer"
-    assert second[-1] == first[-1]
-    assert second.count(first[-1]) == 1
-    assert second[-2]["type"] == "video_metadata_call_output"
+    system = [item for item in first if item.get("role") == "system"]
+    assert "child_1" in str(system)
+    assert [item for item in second if item.get("role") == "system"] == system
+    assert second[-1]["type"] == "video_metadata_call_output"

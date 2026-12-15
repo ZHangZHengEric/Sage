@@ -79,15 +79,6 @@ the body fits. `analyze_audio` and `analyze_video` accept files up to 12 MiB, so
 one attachment fits the default limit. If it still exceeds the byte budget, Sage reports `model.request_too_large`
 before sending it. The budget includes text, tools, and all media in the request.
 
-## Responses child session status
-
-By default, `openai-responses` sends `managed_sessions` as a final `developer`
-message. This keeps the roster, Skills and history prefix stable across child
-status changes. The snapshot is request-only and adds no history or summary
-entries. For endpoints that reject trailing developer messages, set
-`models.<binding>.request.extra.managed_sessions_at_tail` to `false` to keep the
-snapshot in the system message. Sage consumes this option locally.
-
 ## Audio and video input
 
 `analyze_audio` and `analyze_video` are visible only to models that accept the
