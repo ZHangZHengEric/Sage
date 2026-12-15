@@ -540,6 +540,12 @@ class RedisDistributedScheduler:
             self._claim_wakeup.set()
         return restored
 
+    async def probe_writable(self) -> None:
+        # A single expiring, non-queue key only on recovery. PING and TIME
+        # still succeed when Redis refuses mutations after a failed snapshot.
+        redis = await self._client()
+        await redis.set(self.key_prefix + ":write-probe", "1", ex=10)
+
     async def claim(self, worker_id, *, lease_duration, policy=None, wait_timeout=None):
         if lease_duration.total_seconds() <= 0:
             raise ValueError("lease_duration must be positive")

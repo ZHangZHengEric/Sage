@@ -367,3 +367,49 @@ def test_openapi_documents_response_models(client: TestClient):
     assert "200" in login["responses"]
     agent = spec["paths"]["/api/agent"]["post"]["responses"]["200"]
     assert "text/event-stream" in agent["content"]
+
+
+def test_health_tracks_real_claim_outage_and_recovery(client, service, monkeypatch):
+    import threading
+    import time
+
+    from redis.exceptions import ResponseError
+
+    dispatcher = service.application.service("execution.dispatcher")
+    scheduler = dispatcher.scheduler
+    claim = scheduler.claim
+    restored = threading.Event()
+
+    async def rejecting(*args, **kwargs):
+        if not restored.is_set():
+            raise ResponseError("MISCONF private-redis-host")
+        return await claim(*args, **kwargs)
+
+    def wait_for_state(state):
+        deadline = time.monotonic() + 6
+        while time.monotonic() < deadline:
+            response = client.get("/readyz")
+            if response.json()["scheduler"]["state"] == state:
+                return response
+            time.sleep(0.05)
+        pytest.fail(f"did not reach scheduler state {state}")
+
+    assert client.get("/readyz").status_code == 200
+    monkeypatch.setattr(scheduler, "claim", rejecting)
+    try:
+        response = wait_for_state("retrying")
+        assert response.status_code == 503
+        assert response.json()["scheduler"]["claim_reason"] == "redis_write_rejected"
+        assert "private-redis-host" not in response.text
+        assert client.get("/livez").status_code == 200
+        metrics = client.get("/metrics").text
+        assert 'scheduler_state{state="retrying"} 1.0' in metrics
+        assert "private-redis-host" not in metrics
+    finally:
+        restored.set()
+    response = wait_for_state("ready")
+    assert response.status_code == 200
+    assert response.json()["scheduler"]["claim_recoveries"] >= 1
+    metrics = client.get("/metrics").text
+    assert 'scheduler_state{state="retrying"} 0.0' in metrics
+    assert 'scheduler_state{state="ready"} 1.0' in metrics

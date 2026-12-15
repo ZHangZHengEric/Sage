@@ -247,6 +247,14 @@ The inventory below follows the registered router source. Jaeger routes depend o
 
 Host infrastructure also exposes `GET /livez`, `GET /readyz`, and `GET /metrics` outside OpenAPI. Readiness probes the host database and application state.
 
+`/livez` checks process responsiveness. `/readyz` returns 503 when the dispatcher is unavailable or the database check fails.
+In the response, `scheduler.state` reports `retrying` during retries and `failed` for claim errors requiring intervention.
+`claim_reason`, `claim_attempt` and `retry_delay_seconds` describe the current claim failure and backoff. The delay doubles from 0.1 seconds up to 5 seconds.
+`renew_retrying` and `recovery_retrying` identify lease renewal and reconciliation failures.
+After a Redis claim error, retries write a probe key with a ten-second TTL. Check readiness, the `scheduler.claim.recovered` log event and the `scheduler_claim_recoveries` metric after recovery.
+The `scheduler_state` metric on `/metrics` has a `state` label. Metric names include the service namespace prefix.
+If an external tool started and its outcome is unknown, reconcile the external result before resuming the suspended Run to avoid duplicate calls.
+
 Success and error JSON carry `request_id`; the server also returns `X-Request-ID`. Streaming responses follow AG-UI event framing.
 
 [Router source](https://github.com/ZHangZHengEric/Sage/blob/main/app/v2/server/routers/) · [Server setup](../applications/WEB.md)

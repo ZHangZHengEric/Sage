@@ -247,6 +247,14 @@ Agent API Key 可选择所绑定 Agent 的任一租户工作区。调用方后�
 
 宿主基础设施还提供 `GET /livez`、`GET /readyz` 和 `GET /metrics`，这些不展示在 OpenAPI 中。就绪检查会探测宿主数据库和应用状态。
 
+`/livez` 只确认进程可响应。`/readyz` 在调度器不可用或数据库检查失败时返回 503。
+查看响应中的 `scheduler.state`，`retrying` 表示正在重试，`failed` 表示领取遇到需要人工处理的错误。
+`claim_reason`、`claim_attempt` 和 `retry_delay_seconds` 说明当前领取故障和退避时间。退避从 0.1 秒开始，每次翻倍，上限 5 秒。
+`renew_retrying` 和 `recovery_retrying` 分别标识租约续期和后台核对异常。
+Redis 领取异常后会在重试时写入一个 10 秒过期的探测键。恢复后检查 `scheduler.claim.recovered` 日志、`scheduler_claim_recoveries` 指标和就绪状态。
+`/metrics` 的 `scheduler_state` 使用 `state` 标签，指标名称带服务命名空间前缀。
+若外部工具已开始执行但结果未知，请核对外部结果后再恢复挂起的 Run，避免重复调用。
+
 成功与失败的 JSON 都包含 `request_id`，服务端同时返回 `X-Request-ID`。流式响应使用 AG-UI 事件格式。
 
 [路由源码](https://github.com/ZHangZHengEric/Sage/blob/main/app/v2/server/routers/) · [服务端启动](../applications/WEB.md)

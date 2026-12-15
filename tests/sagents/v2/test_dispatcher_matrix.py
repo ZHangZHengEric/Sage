@@ -574,8 +574,8 @@ async def test_shutdown_records_a_typed_terminal_failure_instead_of_requeueing()
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("recovery_fails", [False, True])
-async def test_cancelled_execution_recovers_started_tool_instead_of_worker_shutdown(recovery_fails):
+@pytest.mark.parametrize("fault", ["cancel", "recovery_failed", "stalled_renewal", "store_disconnect"])
+async def test_cancelled_execution_recovers_started_tool_instead_of_worker_shutdown(fault, monkeypatch):
     from sagents.v2.agent.engine import AgentLoopEngine
     from sagents.v2.agent.policy.plugins.tool_policy import DefaultToolPolicy
     from sagents.v2.agent.policy.tool_policy import ApprovalStrategy
@@ -597,9 +597,11 @@ async def test_cancelled_execution_recovers_started_tool_instead_of_worker_shutd
     )
 
     dispatched = asyncio.Event()
+    writes = []
+    recovery_calls = []
 
     async def hang(call, context):
-        del call, context
+        writes.append(call.tool_call_id)
         dispatched.set()
         await asyncio.Event().wait()
 
@@ -615,6 +617,15 @@ async def test_cancelled_execution_recovers_started_tool_instead_of_worker_shutd
         side_effect_level=SideEffectLevel.WRITE,
     )
     scheduler = InMemoryScheduler()
+    if fault == "stalled_renewal":
+        renew = scheduler.renew
+
+        async def lose_first_heartbeat(lease, **kwargs):
+            if lease.work.attempt == 1:
+                await asyncio.Event().wait()
+            return await renew(lease, **kwargs)
+
+        monkeypatch.setattr(scheduler, "renew", lose_first_heartbeat)
     store = EphemeralSessionStore()
     fenced = LeaseFencedSessionStore(store, scheduler)
     runtime = HarnessRuntime(cast('SessionStore', fenced))
@@ -660,7 +671,10 @@ async def test_cancelled_execution_recovers_started_tool_instead_of_worker_shutd
             return await loop.resume(run_id, context)
 
         async def recover_interrupted(self, run_id, context):
-            if recovery_fails:
+            recovery_calls.append(run_id)
+            if fault == "store_disconnect" and len(recovery_calls) == 1:
+                raise ConnectionResetError("lost storage while reconciling the tool")
+            if fault == "recovery_failed":
                 raise RuntimeError("recovery interrupted before tool reconciliation")
             return await loop.recover_interrupted(run_id, context)
 
@@ -671,6 +685,8 @@ async def test_cancelled_execution_recovers_started_tool_instead_of_worker_shutd
         scheduler,
         max_concurrent_runs=1,
         lease_scope_factory=fenced.lease_scope,
+        lease_seconds=0.4 if fault == "stalled_renewal" else 30,
+        distributed_claims=fault == "store_disconnect",
     )
     agent = SAgent._from_composition(runtime=runtime, driver_factory=lambda run_id: LoopDriver())
     agent.attach_dispatcher(dispatcher)
@@ -686,13 +702,16 @@ async def test_cancelled_execution_recovers_started_tool_instead_of_worker_shutd
     )
     await asyncio.wait_for(dispatched.wait(), timeout=1)
 
-    execution = agent._tasks[stream.handle.run_id]
-    execution.cancel()
+    if fault != "stalled_renewal":
+        agent._tasks[stream.handle.run_id].cancel()
     result = await asyncio.wait_for(stream.wait(), timeout=2)
 
     events = await runtime.session_store.read_events(result.run_id)
-    assert any(event.type == "tool.call.started" for event in events)
-    if recovery_fails:
+    if fault == "store_disconnect":
+        assert len(recovery_calls) == 2
+    assert len(writes) == 1
+    assert sum(event.type == "tool.call.started" for event in events) == 1
+    if fault == "recovery_failed":
         assert result.state == RunState.FAILED
         failed = await runtime.get_run_result(result.run_id)
         assert failed.error is not None

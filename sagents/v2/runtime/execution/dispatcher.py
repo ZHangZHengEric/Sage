@@ -13,7 +13,9 @@ from contextlib import AbstractAsyncContextManager
 from types import TracebackType
 
 from sagents.v2.runtime.contracts import RuntimePort
-from sagents.v2.runtime.distributed.redis_coordination import is_redis_transport_error
+from sagents.v2.runtime.execution.scheduler.retry import (
+    infrastructure_failure, retry_delay, scheduler_retry_reason,
+)
 from sagents.v2.runtime.session.contracts import DispatchableRun, SessionStore
 
 if TYPE_CHECKING:
@@ -131,7 +133,10 @@ class LocalWorkerDispatcher:
         self._submissions_inflight = 0
         self._closed = False
         self._claim_error: Exception | None = None
-        self._claim_retrying = False
+        self._claim_retries: dict[int, tuple[int, str]] = {}
+        self._renew_retries: set[str] = set()
+        self._claim_recoveries = 0
+        self._claim_failures = 0
         quota: SchedulerQuotaGroup | None = getattr(scheduler, "quota_group", None)
         if quota is not None and quota.live_concurrency is True:
             # The shared queue enforces the latest limit even for a claim
@@ -145,10 +150,34 @@ class LocalWorkerDispatcher:
         return (
             not self._closed
             and self._claim_error is None
-            and not self._claim_retrying
+            and not self._claim_retries
+            and not self._renew_retries
             and not self._recovery_retrying
             and any(not worker.done() for worker in self._workers)
         )
+
+    def scheduler_health(self) -> dict[str, str | int | float]:
+        """Safe for unauthenticated health checks. No exception text or Run identities."""
+        if self._closed:
+            state = "closed"
+        elif self._claim_error is not None:
+            state = "failed"
+        elif self._claim_retries or self._renew_retries or self._recovery_retrying:
+            state = "retrying"
+        else:
+            state = "ready" if self.ready else "stopped"
+        attempt, reason = max(self._claim_retries.values(), default=(0, ""))
+        return {
+            "state": state,
+            "claim_reason": reason,
+            "claim_attempt": attempt,
+            "retry_delay_seconds": retry_delay(attempt) if attempt else 0,
+            "claim_failures": self._claim_failures,
+            "claim_recoveries": self._claim_recoveries,
+            "renew_retrying": len(self._renew_retries),
+            "recovery_retrying": int(self._recovery_retrying),
+            "workers": sum(not worker.done() for worker in self._workers),
+        }
 
     def _apply_quota_concurrency(self, quota: SchedulerQuotaGroup) -> None:
         self.max_concurrent_runs = quota.max_active
@@ -187,11 +216,22 @@ class LocalWorkerDispatcher:
         if self._claim_error is not None:
             raise self._claim_error
         if recover:
-            await self._restore_dispatchable_work()
+            try:
+                await self._restore_dispatchable_work()
+            except Exception as exc:
+                if self._recovery_agent is None or not (is_lease_loss(exc) or scheduler_retry_reason(exc)):
+                    raise
+                # Retry the full startup scan, including interrupted Runs.
+                self._recovery_retrying = True
+                _LOGGER.warning("scheduler.recovery.start_retry", "Initial recovery scan will retry",
+                                error_type=type(exc).__name__)
         self._fill_worker_pool()
         if self._recovery_task is None and self._recovery_agent is not None:
             self._recovery_task = asyncio.create_task(
-                self._reconcile_pending(initial_delay=self._recovery_interval_seconds if recover else 0),
+                self._reconcile_pending(
+                    initial_delay=0.1 if self._recovery_retrying else (self._recovery_interval_seconds if recover else 0),
+                    startup=self._recovery_retrying,
+                ),
                 name="sage-dispatch-recovery"
             )
 
@@ -201,7 +241,7 @@ class LocalWorkerDispatcher:
             if not self._closed and any(not worker.done() for worker in self._workers):
                 await self._restore_dispatchable_work()
 
-    async def _reconcile_pending(self, *, initial_delay: float) -> None:
+    async def _reconcile_pending(self, *, initial_delay: float, startup: bool = False) -> None:
         # Recovery has its own task. A long Run on worker zero cannot prevent
         # reconciliation, and a failed scan cannot stop healthy workers.
         delay = initial_delay
@@ -209,7 +249,10 @@ class LocalWorkerDispatcher:
         while True:
             await asyncio.sleep(delay)
             try:
-                await self._restore_dispatchable_work(queued_only=not self.distributed_claims, reconcile=True)
+                await self._restore_dispatchable_work(
+                    queued_only=not startup and not self.distributed_claims, reconcile=True,
+                )
+                startup = False
                 agent = self._recovery_agent
                 submit_delivery = getattr(agent, "submit_background_delivery", None)
                 if agent is not None and callable(submit_delivery) and hasattr(agent.runtime.session_store, "list_background_delivery_sessions"):
@@ -221,6 +264,8 @@ class LocalWorkerDispatcher:
                 retry = min(retry * 2, self._recovery_interval_seconds)
                 _LOGGER.exception("scheduler.recovery.scan_failed", "Run recovery scan failed", exc)
             else:
+                if self._recovery_retrying:
+                    _LOGGER.info("scheduler.recovery.recovered", "Run reconciliation resumed")
                 self._recovery_retrying = False
                 delay = self._recovery_interval_seconds
                 retry = 0.1
@@ -463,9 +508,15 @@ class LocalWorkerDispatcher:
 
     async def _claim_next(self, index: int) -> WorkerLease | None:
         worker_id = f"local-{index}"
-        retry_delay = 0.1
+        attempt = 0
         while self._claim_error is None and index < self.max_concurrent_runs:
             try:
+                if attempt:
+                    # An empty poll may only read Redis. Confirm writes work
+                    # before claiming, never between acquiring and using a lease.
+                    probe = getattr(self.scheduler, "probe_writable", None)
+                    if probe is not None:
+                        await probe()
                 lease = await self.scheduler.claim(
                     worker_id,
                     lease_duration=self.lease_duration,
@@ -475,15 +526,16 @@ class LocalWorkerDispatcher:
                 if lease is None:
                     await self._settle_deferred_controls()
             except Exception as exc:
-                transient = isinstance(exc, (OSError, TimeoutError)) or (
-                    isinstance(exc, SageV2Error)
-                    and exc.info.retryable
-                    and exc.info.code != "scheduler.persistence_failed"
-                ) or is_redis_transport_error(exc)
-                if not transient:
+                # A Redis queue-update guard can expire before EXEC. At this
+                # boundary no lease was returned. Restart the claim with a new
+                # guard, never renew or reuse a rejected ownership token.
+                reason = "claim_fence" if is_lease_loss(exc) else scheduler_retry_reason(exc)
+                self._claim_failures += 1
+                if not reason:
                     # A dead worker must not leave accepted callers waiting
                     # forever when the scheduler requires operator recovery.
                     self._claim_error = exc
+                    self._claim_retries.clear()
                     for requests in (self._requests, self._cleanup_requests):
                         for key, request in tuple(requests.items()):
                             if request.claimed:
@@ -497,19 +549,28 @@ class LocalWorkerDispatcher:
                         exc,
                     )
                     return None
-                self._claim_retrying = True
+                attempt += 1
+                delay = retry_delay(attempt)
+                self._claim_retries[index] = (attempt, reason)
                 _LOGGER.warning(
-                    "scheduler.claim.retry",
-                    "scheduler claim failed; retrying",
-                    retry_delay_seconds=retry_delay,
+                    "scheduler.claim.retry", "scheduler claim failed; retrying",
+                    retry_delay_seconds=delay, attempt=attempt, reason=reason,
                     error_type=type(exc).__name__,
                 )
-                await asyncio.sleep(retry_delay)
-                retry_delay = min(retry_delay * 2, 5.0)
+                await asyncio.sleep(delay)
                 continue
-            self._claim_retrying = False
+            if self._claim_retries.pop(index, None) and not self._claim_retries:
+                self._claim_recoveries += 1
+                _LOGGER.info("scheduler.claim.recovered", "Scheduler claims resumed", attempts=attempt)
             return lease
+        self._claim_retries.pop(index, None)
         return None
+
+    def _needs_fresh_lease(self, error: BaseException) -> bool:
+        # Retry through durable Run recovery, never by replaying a driver call.
+        return is_lease_loss(error) or (
+            self.distributed_claims and infrastructure_failure(error) is not None
+        )
 
     async def _worker(self, index: int) -> None:
         while self._claim_error is None and index < self.max_concurrent_runs:
@@ -626,7 +687,7 @@ class LocalWorkerDispatcher:
                                         raise self._renewal_error(renewer)
                                     snapshot = execution.result()
                                 except Exception as exc:
-                                    if ownership.revoked or is_lease_loss(exc):
+                                    if ownership.revoked or self._needs_fresh_lease(exc):
                                         raise
                                     if await self._defer_recovery_error(lease, request, exc):
                                         requeued = True
@@ -682,11 +743,25 @@ class LocalWorkerDispatcher:
                     RunState.CANCELLED: LeaseReleaseReason.CANCELLED,
                     RunState.SUSPENDED: LeaseReleaseReason.SUSPENDED,
                 }.get(snapshot.state, LeaseReleaseReason.FAILED)
-                await self._release_lease(
-                    lease,
-                    reason,
-                    requeue=snapshot.state == RunState.RESUMING,
-                )
+                try:
+                    await self._release_lease(
+                        lease,
+                        reason,
+                        requeue=snapshot.state == RunState.RESUMING,
+                    )
+                except Exception as exc:
+                    if not (self.distributed_claims and scheduler_retry_reason(exc)
+                            and getattr(request.agent, "runtime", None) is not None):
+                        raise
+                    # The release may have committed. Do not issue a second,
+                    # conflicting release. Settle from the durable snapshot on
+                    # an idle poll or let the next fenced owner reconcile it.
+                    self._mark_recovered(request)
+                    request.claimed = False
+                    requeued = True
+                    _LOGGER.warning("scheduler.release.uncertain", "Awaiting durable Run reconciliation",
+                                    error_type=type(exc).__name__, run_id=lease.work.run_id)
+                    continue
                 self._discard_request(lease.work.run_id, request)
                 if not request.result.done():
                     request.result.set_result(snapshot)
@@ -745,7 +820,8 @@ class LocalWorkerDispatcher:
                         )
                     raise
                 except BaseException as exc:
-                    if ownership.revoked or is_lease_loss(exc):
+                    if ownership.revoked or self._needs_fresh_lease(exc):
+                        revoke_ownership()
                         requeued = await self._requeue_lost_lease(lease, request, exc)
                     else:
                         try:
@@ -759,7 +835,7 @@ class LocalWorkerDispatcher:
                 if self._closed:
                     raise
             except Exception as exc:
-                if ownership.revoked or is_lease_loss(exc):
+                if ownership.revoked or self._needs_fresh_lease(exc):
                     revoke_ownership()
                     if execution is not None and not execution.done():
                         execution.cancel()
@@ -902,11 +978,23 @@ class LocalWorkerDispatcher:
             return False
         self._mark_recovered(request)
         request.claimed = False
+        # A reachable queue with an unavailable Run store must not spin on
+        # the same item. Only requeue the existing fenced lease.
+        due = None
+        if self._supports_deferred_work and infrastructure_failure(error):
+            due = utc_now() + timedelta(seconds=retry_delay(lease.work.attempt))
         try:
             await self._release_lease(
-                lease, LeaseReleaseReason.WORKER_SHUTDOWN, requeue=True
+                lease, LeaseReleaseReason.WORKER_SHUTDOWN, requeue=True, available_at=due
             )
         except Exception as exc:
+            if self.distributed_claims and scheduler_retry_reason(exc):
+                # Release may have committed. Never submit a second copy:
+                # the current item will be reclaimed on expiry, or the durable
+                # terminal state will settle the waiter on an idle poll.
+                _LOGGER.warning("scheduler.release.uncertain", "Awaiting fenced lease recovery",
+                                error_type=type(exc).__name__, run_id=lease.work.run_id)
+                return True
             if not is_lease_loss(exc):
                 # Keep durable Run state recoverable even if the Scheduler needs
                 # operator repair; never strand its in-process caller or worker.
@@ -920,7 +1008,7 @@ class LocalWorkerDispatcher:
             run_id=lease.work.run_id,
             lease_id=lease.lease_id,
             fencing_token=lease.fencing_token,
-            diagnostic=str(error),
+            error_type=type(error).__name__,
         )
         return True
 
@@ -1234,7 +1322,7 @@ class LocalWorkerDispatcher:
                 snapshot = await recover(run_id, request.context)
             except Exception as exc:
                 require_execution_ownership()
-                if is_lease_loss(exc):
+                if self._needs_fresh_lease(exc):
                     raise
                 _LOGGER.exception(
                     "scheduler.worker.recovery_failed",
@@ -1286,30 +1374,39 @@ class LocalWorkerDispatcher:
         return renewer.exception() or RuntimeError("scheduler lease renewer stopped")
 
     async def _renew(self, lease: WorkerLease) -> None:
-        delay = max(min(self.lease_duration.total_seconds() / 3, 10.0), 0.05)
+        interval = min(self.lease_duration.total_seconds() / 3, 10.0)
         current = lease
-        while True:
-            await asyncio.sleep(delay)
-            try:
-                current = await self.scheduler.renew(
-                    current, lease_duration=self.lease_duration
-                )
-            except Exception as exc:
-                transient = isinstance(exc, (OSError, TimeoutError)) or (
-                    isinstance(exc, SageV2Error)
-                    and exc.info.retryable
-                    and not is_lease_loss(exc)
-                )
-                if transient and utc_now() < current.expires_at:
-                    _LOGGER.warning(
-                        "scheduler.renew.retry",
-                        "lease renewal temporarily failed",
-                        run_id=lease.work.run_id,
-                        diagnostic=str(exc),
-                    )
-                    continue
-                revoke_ownership()
-                raise
+        attempt = 0
+        delay = interval
+        try:
+            while True:
+                remaining = (current.expires_at - utc_now()).total_seconds()
+                if remaining <= 0:
+                    revoke_ownership()
+                    raise TimeoutError("scheduler renewal deadline expired")
+                try:
+                    async with asyncio.timeout(remaining):
+                        await asyncio.sleep(delay)
+                        current = await self.scheduler.renew(current, lease_duration=self.lease_duration)
+                except Exception as exc:
+                    remaining = (current.expires_at - utc_now()).total_seconds()
+                    if remaining <= 0 or not scheduler_retry_reason(exc):
+                        revoke_ownership()
+                        raise
+                    attempt += 1
+                    self._renew_retries.add(lease.lease_id)
+                    delay = min(retry_delay(attempt), interval)
+                    _LOGGER.warning("scheduler.renew.retry", "Lease renewal temporarily failed",
+                                    run_id=lease.work.run_id, attempt=attempt,
+                                    retry_delay_seconds=delay, error_type=type(exc).__name__)
+                else:
+                    if attempt:
+                        self._renew_retries.discard(lease.lease_id)
+                        _LOGGER.info("scheduler.renew.recovered", "Lease renewal resumed", attempts=attempt)
+                    attempt = 0
+                    delay = interval
+        finally:
+            self._renew_retries.discard(lease.lease_id)
 
     @staticmethod
     def _consume_detached_result(result: asyncio.Future[RunSnapshot]) -> None:
