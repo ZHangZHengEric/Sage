@@ -197,8 +197,9 @@ hosted MCP server at `https://agent.tinyfish.ai/mcp` over Streamable HTTP and
 shows how a search hit becomes a fetch result. It calls only `search` and
 `fetch_content`, by name, as a fixed read-only demo: one search on a public
 documentation query limited to `docs.python.org`, then a fetch of the first
-result's URL. An empty search ends the run without a fetch, and a failed fetch
-exits with an error. It needs a TinyFish API key in `TINYFISH_API_KEY`, sent as
+result whose URL is HTTPS on exactly `docs.python.org`. An empty search, or one
+with no result on that host, ends the run without a fetch; a failed fetch or a
+page with no text exits with an error. It needs a TinyFish API key in `TINYFISH_API_KEY`, sent as
 `X-API-Key`, and identifies itself with the client name `sage`. Usage limits and
 charges are on https://docs.tinyfish.ai. It is also an explicit host-side call
 demo and does not change the built-in provider list, default search behavior, or

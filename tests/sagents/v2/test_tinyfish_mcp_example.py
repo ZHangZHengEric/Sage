@@ -155,27 +155,101 @@ async def test_empty_search_results_do_not_fetch(monkeypatch, capsys):
     _assert_cleaned_up(state)
 
 
+OUT_OF_SCOPE = [
+    "http://docs.python.org/3/library/asyncio-task.html",
+    "https://docs.python.org.example.com/3/library/asyncio-task.html",
+    "https://discuss.python.org/t/taskgroup/1",
+    "https://user@docs.python.org/3/library/asyncio-task.html",
+    "https://docs.python.org:8443/3/library/asyncio-task.html",
+    "https://[docs.python.org/3/",
+    "ftp://docs.python.org/3/",
+]
+
+
+def _hits(*urls):
+    return _text({"results": [{"title": "t", "url": url} for url in urls]})
+
+
+@pytest.mark.parametrize("url", OUT_OF_SCOPE)
+def test_out_of_scope_urls_are_rejected(url):
+    assert not example.in_scope(url)
+
+
+def test_exact_host_over_https_is_accepted():
+    assert example.in_scope(TOP_URL)
+    assert example.in_scope("https://docs.python.org:443/3/")
+
+
 @pytest.mark.asyncio
-async def test_results_without_http_urls_do_not_fetch(monkeypatch):
-    state = _install(monkeypatch, search=_text({"results": [{"title": "x", "url": "ftp://x"}]}))
+async def test_out_of_scope_hits_are_skipped_before_the_valid_one(monkeypatch):
+    state = _install(monkeypatch, search=_hits(*OUT_OF_SCOPE, TOP_URL))
+    page = await example.run(SECRET)
+    assert page["final_url"] == TOP_URL
+    calls = _messages(state, "tools/call")
+    assert [c["name"] for c in calls] == ["search", "fetch_content"]
+    assert calls[1]["arguments"]["urls"] == [TOP_URL]
+    _assert_cleaned_up(state)
+
+
+@pytest.mark.asyncio
+async def test_no_hit_on_the_allowed_host_does_not_fetch(monkeypatch, capsys):
+    state = _install(monkeypatch, search=_hits(*OUT_OF_SCOPE))
     assert await example.run(SECRET) is None
     assert _called(state) == ["search"]
+    out = capsys.readouterr().out
+    assert "no result on https://docs.python.org, so nothing is fetched" in out
+    for url in OUT_OF_SCOPE:
+        assert url not in out
     _assert_cleaned_up(state)
+
+
+def _page(**fields):
+    page = {"url": TOP_URL, "final_url": TOP_URL, "title": "Coroutines and Tasks", **fields}
+    return _text({"results": [{k: v for k, v in page.items() if v is not ...}], "errors": []})
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize(("fetch", "match"), [
     (_tool_error("FETCH_FAILED fixture"), "fetch_content failed: FETCH_FAILED fixture"),
-    (_text(FETCH_URL_ERROR), f"could not read {TOP_URL}: bot_blocked"),
+    (_text(FETCH_URL_ERROR), f"fetch_content could not read {TOP_URL}$"),
     (_text({"results": [], "errors": []}), "returned no page"),
     ({"content": [{"type": "text", "text": "not json"}], "isError": False}, "not a JSON object"),
+    (_page(text=...), "returned no page text"),
+    (_page(text=""), "returned no page text"),
+    (_page(text="  \n\t "), "returned no page text"),
+    (_page(text=42), "returned no page text"),
 ])
 async def test_fetch_failure_raises_without_the_key(monkeypatch, capsys, fetch, match):
     state = _install(monkeypatch, fetch=fetch)
     with pytest.raises(RuntimeError, match=match) as excinfo:
         await example.run(SECRET)
     assert _called(state) == ["search", "fetch_content"]
+    assert "bot_blocked" not in str(excinfo.value)
     _assert_no_secret(capsys, str(excinfo.value), repr(excinfo.value))
+    _assert_cleaned_up(state)
+
+
+RAW = "raw-provider-data-marker"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(("search", "fetch"), [
+    (_text({"results": RAW}), None),
+    (_text({"results": [RAW]}), None),
+    (_text({"results": [{"url": TOP_URL}, RAW]}), None),
+    (None, _text({"results": [], "errors": [RAW]})),
+    (None, _text({"results": [], "errors": RAW})),
+    (None, _text({"results": [RAW], "errors": []})),
+    (None, _text({"results": {"text": RAW}, "errors": []})),
+])
+async def test_malformed_entries_give_one_safe_message(monkeypatch, capsys, search, fetch):
+    state = _install(monkeypatch, search=search, fetch=fetch)
+    with pytest.raises(RuntimeError) as excinfo:
+        await example.run(SECRET)
+    assert str(excinfo.value) == example.MALFORMED_REPLY
+    captured = capsys.readouterr()
+    for text in (captured.out, captured.err, str(excinfo.value), repr(excinfo.value)):
+        assert RAW not in text and SECRET not in text
     _assert_cleaned_up(state)
 
 

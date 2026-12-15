@@ -14,6 +14,7 @@ import os
 import sys
 from contextlib import asynccontextmanager
 from typing import Any, cast
+from urllib.parse import urlsplit
 from uuid import uuid4
 
 from mcp import ClientSession
@@ -42,7 +43,9 @@ FETCH_TOOL = "mcp_tinyfish_fetch_content"
 # The fixed demo: public documentation, restricted to one public domain.
 QUERY = "Python asyncio TaskGroup documentation"
 INCLUDE_DOMAINS = "docs.python.org"
+FETCH_HOST = "docs.python.org"
 PREVIEW_CHARS = 500
+MALFORMED_REPLY = "TinyFish returned a reply in an unexpected shape"
 
 
 @asynccontextmanager
@@ -94,11 +97,39 @@ def _payload(result: ToolExecutionResult) -> dict[str, Any]:
     raise RuntimeError("TinyFish returned a result that is not a JSON object")
 
 
-def first_hit_url(search: dict[str, Any]) -> str | None:
-    """The first http(s) result URL, or None when the search found nothing."""
-    for hit in search.get("results") or ():
-        url = hit.get("url") if isinstance(hit, dict) else None
-        if isinstance(url, str) and url.startswith(("https://", "http://")):
+def _objects(payload: dict[str, Any], key: str) -> list[dict[str, Any]]:
+    """A list of JSON objects under ``key``; anything else stops the run with a fixed message."""
+    value = payload.get(key)
+    if value is None:
+        return []
+    if not isinstance(value, list) or not all(isinstance(item, dict) for item in value):
+        raise RuntimeError(MALFORMED_REPLY)
+    return value
+
+
+def in_scope(url: object) -> bool:
+    """Only HTTPS URLs on exactly FETCH_HOST, without user info or another port, may be fetched."""
+    if not isinstance(url, str):
+        return False
+    try:
+        parts = urlsplit(url)
+        port = parts.port
+    except ValueError:
+        return False
+    return (
+        parts.scheme == "https"
+        and parts.hostname == FETCH_HOST
+        and parts.username is None
+        and parts.password is None
+        and port in (None, 443)
+    )
+
+
+def first_hit_url(results: list[dict[str, Any]]) -> str | None:
+    """The first result URL that may be fetched, or None when no result is on FETCH_HOST."""
+    for hit in results:
+        url = hit.get("url")
+        if in_scope(url):
             return url
     return None
 
@@ -130,24 +161,29 @@ async def run(api_key: str | None, query: str = QUERY) -> dict[str, Any] | None:
                 raise RuntimeError(f"TinyFish MCP did not advertise {name}")
 
         search = await call(SEARCH_TOOL, {"query": query, "include_domains": INCLUDE_DOMAINS})
-        url = first_hit_url(search)
-        if url is None:
+        results = _objects(search, "results")
+        if not results:
             print("search: no results, so nothing is fetched")
             return None
-        print(f"search: {len(search.get('results') or ())} results, top hit {url}")
+        # include_domains is only a hint to the search; the fetch target is checked here.
+        url = first_hit_url(results)
+        if url is None:
+            print(f"search: no result on https://{FETCH_HOST}, so nothing is fetched")
+            return None
+        print(f"search: {len(results)} results, top hit {url}")
 
         fetched = await call(FETCH_TOOL, {"urls": [url], "format": "markdown"})
-        for failure in fetched.get("errors") or ():
-            raise RuntimeError(
-                f"fetch_content could not read {failure.get('url', url)}: "
-                f"{failure.get('error', 'unknown error')}"
-            )
-        pages = fetched.get("results") or ()
+        if _objects(fetched, "errors"):
+            raise RuntimeError(f"fetch_content could not read {url}")
+        pages = _objects(fetched, "results")
         if not pages:
             raise RuntimeError(f"fetch_content returned no page for {url}")
         page = pages[0]
-        text = str(page.get("text") or "")
-        print(f"fetch: {page.get('title', '')!s} ({page.get('final_url') or url}), {len(text)} chars")
+        text = page.get("text")
+        if not isinstance(text, str) or not text.strip():
+            raise RuntimeError(f"fetch_content returned no page text for {url}")
+        title = page.get("title") if isinstance(page.get("title"), str) else ""
+        print(f"fetch: {title} ({url}), {len(text)} chars")
         print(text[:PREVIEW_CHARS])
         return page
     finally:
