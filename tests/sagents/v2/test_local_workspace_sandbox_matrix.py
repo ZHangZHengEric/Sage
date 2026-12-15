@@ -1150,10 +1150,10 @@ async def test_concurrent_quota_includes_other_runs_overwrites_and_deletes(tmp_p
     scans = 0
     measure = LocalResourceBoundary.disk_bytes
 
-    def count_scan(boundary):
+    def count_scan(boundary, **kwargs):
         nonlocal scans
         scans += 1
-        return measure(boundary)
+        return measure(boundary, **kwargs)
 
     monkeypatch.setattr(LocalResourceBoundary, "disk_bytes", count_scan)
 
@@ -1360,3 +1360,110 @@ def test_workspace_usage_counts_only_regular_files_and_propagates_scan_errors(tm
     monkeypatch.setattr(os, "fwalk", failed_walk)
     with pytest.raises(PermissionError, match="unreadable subtree"):
         workspace_usage(root)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("before, after, replacement, allowed", [
+    (b"1234", b"1", b"123456", False),
+    (b"1", b"1234", b"1234", True),
+])
+async def test_overwrite_quota_uses_same_scan_after_shell_resize(
+    tmp_path, monkeypatch, before, after, replacement, allowed,
+):
+    target = tmp_path / "nested" / "a"
+    target.parent.mkdir()
+    target.write_bytes(before)
+    (tmp_path / "a").write_bytes(b"12")
+    issuer, handle = await provision(tmp_path, max_total_bytes=6)
+    fs = handle.filesystem
+    measure = fs.row.boundary.measure_disk_bytes
+    scans = 0
+
+    async def resize(*args, **kwargs):
+        nonlocal scans
+        scans += 1
+        size = await measure(*args, **kwargs)
+        if scans == 1:
+            with fs.row.accounting.process():
+                target.write_bytes(after)
+        return size
+
+    monkeypatch.setattr(fs.row.boundary, "measure_disk_bytes", resize)
+    try:
+        intent, grant = authorization(issuer, handle, "write", path="nested/a")
+        write = fs.write_bytes("nested/a", replacement, intent=intent, grant=grant)
+        if allowed:
+            await write
+        else:
+            with pytest.raises(ValueError, match="max_total_bytes"):
+                await write
+        assert scans == 2
+        assert target.read_bytes() == (replacement if allowed else after)
+        assert (await handle.status()).total_file_bytes <= 6
+    finally:
+        await handle.destroy()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("operation", ["write", "delete"])
+@pytest.mark.parametrize("success", [True, False])
+async def test_cancelled_mutation_reports_actual_outcome(tmp_path, monkeypatch, operation, success):
+    from threading import Event
+    from sagents.v2.runtime.execution.sandbox.plugins.local.support import files
+
+    target = tmp_path / "a"
+    target.write_bytes(b"old")
+    issuer, handle = await provision(tmp_path)
+    fs = handle.filesystem
+    initial = fs.row.revision
+    changes = []
+    fs.on_workspace_change = changes.append
+    started, resume = Event(), Event()
+    original = getattr(files, operation)
+
+    def delayed(*args, **kwargs):
+        started.set()
+        assert resume.wait(5)
+        if not success:
+            raise OSError("worker failed")
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(files, operation, delayed)
+    intent, grant = authorization(issuer, handle, operation, path="a")
+    mutation = (fs.delete("a", intent=intent, grant=grant) if operation == "delete"
+                else fs.write_bytes("a", b"new", intent=intent, grant=grant))
+    task = asyncio.create_task(mutation)
+    try:
+        assert await asyncio.to_thread(started.wait, 3)
+        task.cancel()
+        await asyncio.sleep(0)
+        assert not task.done()
+        resume.set()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert fs.row.revision == initial + int(success)
+        assert changes == (["a"] if success else [])
+        if success and operation == "delete":
+            assert not target.exists()
+        else:
+            assert target.read_bytes() == (b"new" if success else b"old")
+    finally:
+        resume.set()
+        await asyncio.gather(task, return_exceptions=True)
+        await handle.destroy()
+
+
+@pytest.mark.asyncio
+async def test_overwrite_quota_handles_case_insensitive_paths(tmp_path):
+    target = tmp_path / "Nested" / "File"
+    target.parent.mkdir()
+    target.write_bytes(b"1234")
+    if not (tmp_path / "nested" / "file").exists():
+        pytest.skip("requires a case-insensitive filesystem")
+    issuer, handle = await provision(tmp_path, max_total_bytes=4)
+    try:
+        intent, grant = authorization(issuer, handle, "write", path="nested/file")
+        await handle.filesystem.write_bytes("nested/file", b"abcd", intent=intent, grant=grant)
+        assert target.read_bytes() == b"abcd"
+    finally:
+        await handle.destroy()

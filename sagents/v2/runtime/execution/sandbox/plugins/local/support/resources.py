@@ -997,11 +997,12 @@ class LocalResourceBoundary:
         if used > limit:
             raise RuntimeError(f"workspace disk usage {used} exceeds limit {limit} bytes")
 
-    def disk_bytes(self):
-        return workspace_usage(self.row.root)[1]
+    def disk_bytes(self, *, exclude=None):
+        return workspace_usage(self.row.root, exclude=exclude)[1]
 
-    async def measure_disk_bytes(self):
-        return await bounded_to_thread("workspace-usage", self.disk_bytes)
+    async def measure_disk_bytes(self, *, exclude=None):
+        measure = self.disk_bytes if exclude is None else lambda: self.disk_bytes(exclude=exclude)
+        return await bounded_to_thread("workspace-usage", measure)
 
     def _check_hardlinks(self):
         for path in self.row.root.rglob("*"):

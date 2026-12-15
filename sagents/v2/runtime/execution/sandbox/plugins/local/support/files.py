@@ -187,18 +187,30 @@ def _usage_scan_error(error):
         raise error
 
 
-def workspace_usage(root):
+def workspace_usage(root, *, exclude=None):
     """Return regular file count and logical bytes without following file links."""
     count = size = 0
     # Walk with directory descriptors. Relative stat avoids re-resolving a
     # long absolute path for every file in a large workspace.
+    # Match the parent and file by identity so case and Unicode aliases on
+    # macOS do not charge the old contents twice. Never follow symlinks.
+    excluded_parent = None
+    if exclude is not None:
+        with parent_fd(root, exclude.relative_to(root)) as (fd, _):
+            excluded_parent = os.fstat(fd)
     for _, _, names, directory in os.fwalk(root, follow_symlinks=False, onerror=_usage_scan_error):
+        target = None
+        if excluded_parent is not None and os.path.samestat(excluded_parent, os.fstat(directory)):
+            target = os.stat(exclude.name, dir_fd=directory, follow_symlinks=False)
+            excluded_parent = None
         for name in names:
             try:
                 info = os.stat(name, dir_fd=directory, follow_symlinks=False)
             except FileNotFoundError:
                 continue
             if stat.S_ISREG(info.st_mode):
+                if target is not None and info.st_nlink == 1 and os.path.samestat(info, target):
+                    continue
                 count += 1
                 size += info.st_size
     return count, size

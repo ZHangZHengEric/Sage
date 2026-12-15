@@ -196,6 +196,16 @@ class _LocalFileSystem:
             local_files.read, self.row.root, candidate.relative_to(self.row.root), limit
         )
 
+    async def _apply_mutation(self, path, operation, *args, **kwargs):
+        # The caller holds the workspace lock. Settle both the worker and its
+        # successful change notification before propagating cancellation.
+        result = await asyncio.to_thread(operation, *args, **kwargs)
+        self.row.revision += 1
+        self.row.updated_at = utc_now()
+        if callback := getattr(self, "on_workspace_change", None):
+            callback(path)
+        return result
+
     async def write_bytes(self, path, content, *, intent, grant, overwrite=True):
         create_only = not overwrite and intent.operation == FileOperation.CREATE.value
         exists = not create_only and self.provider._path(self.row, path).exists()
@@ -213,23 +223,26 @@ class _LocalFileSystem:
             self.provider._require_ready(self.row, operation=operation.value)
             if operation == FileOperation.CREATE and candidate.exists():
                 raise FileExistsError(path)
-            previous_size = candidate.stat().st_size if candidate.is_file() else 0
             total_limit = min(
                 policy.max_total_bytes or self.row.spec.resources.disk_mb * 1024**2,
                 self.row.spec.resources.disk_mb * 1024**2,
             )
             check_started = time.monotonic()
-            total = await accounting.usage(self.row.boundary.measure_disk_bytes)
+            # Count the other files directly. A shell may resize the target
+            # between a separate stat and either of the quota scans.
+            measure = self.row.boundary.measure_disk_bytes
+            if operation == FileOperation.WRITE:
+                measure = partial(measure, exclude=candidate)
+            other_bytes = await accounting.usage(measure)
             checked = time.monotonic()
-            delta = len(content) - previous_size
-            if total + delta > total_limit:
+            if other_bytes + len(content) > total_limit:
                 raise ValueError("workspace exceeds max_total_bytes")
             from .support import files as local_files
 
             # Cancellation cannot stop a worker that has already truncated a file.
             # Hold the lock until the worker settles so the next scan sees its changes.
-            content_hash = await settle_operation(asyncio.to_thread(
-                local_files.write,
+            content_hash = await settle_operation(self._apply_mutation(
+                path, local_files.write,
                 self.row.root,
                 candidate.relative_to(self.row.root),
                 bytes(content),
@@ -237,8 +250,6 @@ class _LocalFileSystem:
                 uid=self.row.boundary.execution_uid,
                 gid=self.row.boundary.execution_gid,
             ))
-            self.row.revision += 1
-            self.row.updated_at = utc_now()
             result = FileStat(
                 path=self.row.boundary.paths.wire_path(candidate), size=len(content),
                 is_file=True, is_directory=False, content_hash=content_hash,
@@ -255,8 +266,6 @@ class _LocalFileSystem:
                     "size_bytes": len(content),
                 },
             )
-        if callback := getattr(self, "on_workspace_change", None):
-            callback(path)
         return result
 
     async def delete(self, path, *, intent, grant):
@@ -268,13 +277,9 @@ class _LocalFileSystem:
             self.provider._require_ready(self.row, operation=FileOperation.DELETE.value)
             from .support import files as local_files
 
-            await settle_operation(asyncio.to_thread(
-                local_files.delete, self.row.root, candidate.relative_to(self.row.root)
+            await settle_operation(self._apply_mutation(
+                path, local_files.delete, self.row.root, candidate.relative_to(self.row.root)
             ))
-            self.row.revision += 1
-            self.row.updated_at = utc_now()
-        if callback := getattr(self, "on_workspace_change", None):
-            callback(path)
 
     async def stat(self, path, *, intent, grant):
         candidate = self.provider._authorize(
