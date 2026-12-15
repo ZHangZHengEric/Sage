@@ -15,7 +15,7 @@ RUN sed -i 's@deb.debian.org@mirrors.tuna.tsinghua.edu.cn@g' \
 # Runtime tools for local sandbox execution and MCP subprocesses.
 RUN apt-get update && apt-get install -y --no-install-recommends \
     ca-certificates curl git bubblewrap util-linux build-essential fonts-dejavu-core fonts-liberation fonts-noto-cjk fontconfig \
-    poppler-utils poppler-data libreoffice-writer libreoffice-calc libreoffice-impress libreofficekit-dev \
+    ffmpeg poppler-utils poppler-data libreoffice-writer libreoffice-calc libreoffice-impress libreofficekit-dev \
     && rm -rf /var/lib/apt/lists/*
 
 # Keep the Debian registry and print defaults in the read-only sandbox runtime.
@@ -80,6 +80,10 @@ ENV PLAYWRIGHT_SKIP_BROWSER_DOWNLOAD=1 \
     npm_config_update_notifier=false
 
 COPY . .
+# Debian's ffmpeg package supplies both binaries. Exercise the same seekable
+# descriptor transport used for sandbox video reads, without any network.
+RUN ffprobe -v error -protocol_whitelist fd -show_entries stream=codec_type -of csv=p=0 fd: < sagents/v2/model/probe_media/video.mp4 | grep -qx video \
+    && ffmpeg -nostdin -v error -xerror -protocol_whitelist fd -i fd: -map 0:v:0 -frames:v 1 -f null - < sagents/v2/model/probe_media/video.mp4
 # Dependencies from the same project metadata are already cached above.
 RUN python -m pip install --no-cache-dir --no-deps --no-build-isolation '.[server,postgres,otel,s3-video]'
 

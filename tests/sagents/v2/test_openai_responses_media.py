@@ -442,7 +442,9 @@ READ = {
 }
 
 
-async def test_client_reads_locally_and_replays_complete_outputs(tmp_path):
+@pytest.mark.parametrize("workspace", [False, True])
+async def test_client_reads_locally_and_replays_complete_outputs(tmp_path, workspace):
+    from contextlib import AsyncExitStack
     import base64
     import io
     import subprocess
@@ -475,12 +477,6 @@ async def test_client_reads_locally_and_replays_complete_outputs(tmp_path):
             str(path),
         ],
         check=True,
-    )
-    video = VIDEO.model_copy(
-        update={
-            "uri": "data:video/mp4;base64,"
-            + base64.b64encode(path.read_bytes()).decode()
-        }
     )
     encrypted = {
         "type": "reasoning",
@@ -569,21 +565,60 @@ async def test_client_reads_locally_and_replays_complete_outputs(tmp_path):
             headers={"content-type": "text/event-stream"},
         )
 
-    async with AsyncOpenAI(
-        api_key="test",
-        base_url="https://example.invalid/v1",
-        max_retries=0,
-        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handle)),
-    ) as client:
-        tool = ModelToolDefinition(
-            name="echo", description="Echo", input_schema={"type": "object"}
-        )
-        events = [
-            e
-            async for e in local_provider(client).stream(
-                request(video, video, tools=(tool,))
+    async with AsyncExitStack() as stack:
+        if workspace:
+            from sagents.v2.runtime.artifact.plugins.ephemeral import (
+                InMemoryArtifactStore,
             )
-        ]
+            from sagents.v2.runtime.artifact.workspace_images import (
+                bind_image_workspace,
+            )
+            from sagents.v2.runtime.artifact.workspace_video import bind_workspace_video
+            from tests.sagents.v2.test_local_workspace_sandbox_matrix import provision
+
+            issuer, sandbox = await provision(
+                tmp_path,
+                process_enabled=False,
+                max_total_bytes=1_000_000,
+                max_file_bytes=500_000,
+            )
+            stack.push_async_callback(sandbox.destroy)
+            runtime = SimpleNamespace(
+                sandbox=sandbox,
+                grant_issuer=issuer,
+                artifact_store=InMemoryArtifactStore(),
+                virtual_path=sandbox.filesystem.normalize_path,
+            )
+            invocation = SimpleNamespace(
+                call=SimpleNamespace(owner_run_id="run_1", tool_call_id="call_1")
+            )
+            uri, size = await bind_workspace_video(
+                runtime, invocation, path.name, "video/mp4"
+            )
+            stack.enter_context(bind_image_workspace(runtime))
+        else:
+            uri = (
+                "data:video/mp4;base64," + base64.b64encode(path.read_bytes()).decode()
+            )
+            size = path.stat().st_size
+        video = VIDEO.model_copy(update={"uri": uri, "size": size})
+        async with AsyncOpenAI(
+            api_key="test",
+            base_url="https://example.invalid/v1",
+            max_retries=0,
+            http_client=httpx.AsyncClient(transport=httpx.MockTransport(handle)),
+        ) as client:
+            tool = ModelToolDefinition(
+                name="echo", description="Echo", input_schema={"type": "object"}
+            )
+            events = [
+                e
+                async for e in local_provider(client).stream(
+                    request(video, video, tools=(tool,)).model_copy(
+                        update={"run_id": "run_1"}
+                    )
+                )
+            ]
     assert len(rounds) == 3
     response = events[-1].response
     assert response.text == "Done." and [c.name for c in response.tool_calls] == [
@@ -1149,3 +1184,122 @@ def test_historical_reference_without_assistant_boundary_is_never_opened():
         wire = model.diagnostic_request(request(TEXT, history=(older,)))
         assert "input_video_reference" not in json.dumps(wire)
         assert "tools" not in wire and "Reattach" in json.dumps(wire)
+
+
+@pytest.mark.parametrize(
+    ("video_reply", "expected"),
+    [
+        ("blue, yellow", "supported"),
+        ("yellow, blue", "unsupported"),
+        ("input_video_reference is not supported", "unsupported"),
+        ("video_read is not supported", "unsupported"),
+        ("upload denied", "error"),
+        ("audio rejected", "supported"),
+    ],
+)
+async def test_responses_settings_probe_uses_real_media_and_cleans_upload(
+    video_reply, expected
+):
+    import base64
+    from importlib.resources import files
+    from sagents.v2.model.capability_contracts import ModelCapabilityProbeRequest
+
+    samples = files("sagents.v2.model").joinpath("probe_media")
+    calls = []
+
+    async def handle(req):
+        if req.url.path == "/v1/files":
+            assert req.method == "POST"
+            assert samples.joinpath("video.mp4").read_bytes() in req.content
+            assert b"3600" in req.content and b"user_data" in req.content
+            calls.append("upload")
+            if video_reply == "upload denied":
+                return httpx.Response(403, json={"error": {"message": video_reply}})
+            return httpx.Response(200, json={"id": "file-probe", "object": "file"})
+        if req.method == "DELETE":
+            assert req.url.path == "/v1/files/file-probe"
+            calls.append("delete")
+            return httpx.Response(200, json={"id": "file-probe", "deleted": True})
+
+        assert req.url.path == "/v1/responses"
+        body = json.loads(req.content)
+        answer = "OK"
+        for item in body["input"]:
+            for part in item.get("content", []):
+                if part["type"] == "input_audio":
+                    uri = part["audio_url"]
+                    assert uri.startswith("data:audio/wav;base64,")
+                    assert (
+                        base64.b64decode(uri.split(",")[1])
+                        == samples.joinpath("audio.wav").read_bytes()
+                    )
+                    calls.append("audio")
+                    if video_reply == "audio rejected":
+                        return httpx.Response(
+                            422,
+                            json={
+                                "error": {
+                                    "message": "input_audio is not supported private-detail"
+                                }
+                            },
+                        )
+                    answer = "maple lantern"
+                elif part["type"] == "input_video_reference":
+                    assert (
+                        part["file_id"] == "file-probe"
+                        and part["execution"] == "server"
+                    )
+                    assert VIDEO_TOOL in body["tools"]
+                    calls.append("video")
+                    if "not supported" in video_reply:
+                        return httpx.Response(
+                            400, json={"error": {"message": video_reply}}
+                        )
+                    answer = (
+                        "blue yellow"
+                        if video_reply == "audio rejected"
+                        else video_reply
+                    )
+        event = terminal()
+        event["response"]["output"][0]["content"][0]["text"] = answer
+        return httpx.Response(
+            200,
+            text=f"data: {json.dumps(event)}\n\n",
+            headers={"content-type": "text/event-stream"},
+        )
+
+    async with AsyncOpenAI(
+        api_key="test",
+        base_url="https://example.invalid/v1",
+        max_retries=0,
+        http_client=httpx.AsyncClient(transport=httpx.MockTransport(handle)),
+    ) as client:
+        profile = await provider(client, audio=None, video=None).probe_capabilities(
+            ModelCapabilityProbeRequest(
+                model_binding="primary",
+                route_fingerprint="sha256:route",
+                max_output_tokens=128,
+                reasoning_efforts=(),
+            )
+        )
+
+    assert profile.supports("audio_input") is (video_reply != "audio rejected")
+    assert "private-detail" not in profile.model_dump_json()
+    assert profile.outcome("video_input").status.value == expected, profile.outcome(
+        "video_input"
+    ).model_dump_json()
+    assert calls.count("audio") == 1
+    assert [item for item in calls if item != "audio"] == (
+        ["upload"] if video_reply == "upload denied" else ["upload", "video", "delete"]
+    )
+    saved = create_registered_model_provider(
+        ModelRoute(
+            provider="openai-responses", model="fixture", capability_profile=profile
+        ),
+        client=object(),
+    )
+    caps = await saved.capabilities("primary")
+    assert caps.supports_audio_input is (video_reply != "audio rejected")
+    assert caps.supports_video_input is (expected == "supported")
+    if expected == "error":
+        assert profile.media_support("video_input") is None

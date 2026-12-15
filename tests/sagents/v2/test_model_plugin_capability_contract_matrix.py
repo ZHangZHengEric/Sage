@@ -76,10 +76,14 @@ class _SemanticProbeMixin:
                 media = payload["contents"][-1]["parts"][-1]["inlineData"]
                 assert media["mimeType"] == expected_mime and media["data"]
             elif "input" in payload and isinstance(last_block, FileBlock):
-                assert payload["input"][-1]["content"][-1] == {
-                    "type": "input_video_reference", "execution": "client", "video_id": "clip_1",
-                }
-                assert payload["tools"][-1] == {"type": "video_read", "execution": "client"}
+                execution = self.config.video_execution
+                ref = {"type": "input_video_reference", "execution": execution}
+                if execution == "client":
+                    ref["video_id"] = "clip_1"
+                else:
+                    ref["file_id"] = "<pending-upload-1>"
+                assert payload["input"][-1]["content"][-1] == ref
+                assert payload["tools"][-1] == {"type": "video_read", "execution": execution}
             elif "input" in payload:
                 assert payload["input"][-1]["content"][-1] == {
                     "type": "input_audio", "audio_url": last_block.uri,
@@ -240,10 +244,7 @@ async def test_every_builtin_model_plugin_returns_owned_versioned_profile(
     assert profile.protocol == protocol
     for modality in ("audio_input", "video_input"):
         outcome = profile.outcome(modality)
-        if protocol in {"gemini-generate-content", "openai-chat-completions"} or (
-            protocol == "openai-responses"
-            and (modality == "audio_input" or provider.config.video_execution == "client")
-        ):
+        if protocol in {"gemini-generate-content", "openai-chat-completions", "openai-responses"}:
             assert outcome.status == ModelCapabilityProbeStatus.SUPPORTED
         else:
             assert outcome.status == ModelCapabilityProbeStatus.SKIPPED

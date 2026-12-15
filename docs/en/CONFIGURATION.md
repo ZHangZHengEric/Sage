@@ -93,12 +93,11 @@ matching input. Declare it with `audio_input` and `video_input` under
   without an explicit declaration or a verified capability probe.
 - `anthropic-messages` ignores audio and video declarations.
 
-The model capability check probes image input, WAV audio, and inline MP4 video
+The model capability check probes image input, WAV audio, and MP4 video
 independently. A saved result supplies the default for an unspecified
 `audio_input` or `video_input` setting when it conclusively supports or rejects
 that input. Explicit settings take precedence. A connection error leaves that
-input unverified. Hosted video is skipped during settings probes because
-uploading a video requires an owning Run.
+input unverified. Settings probes skip routes that require a Run to own an object storage upload.
 
 Sage selects recent Session attachments by model capability, configured request
 limits, and a 32 MB aggregate Base64 budget before loading payloads. A short
@@ -138,7 +137,11 @@ The adapter sends media in user messages since the last assistant response,
 including follow-ups from `analyze_audio` and `analyze_video`. Call the tool
 again to inspect the file in a later turn. Remote media URLs are unsupported.
 Standalone audio uses a Base64 data URL in `input_audio.audio_url`. The settings
-probe uses a bundled WAV and skips hosted video. Set `video_input` explicitly.
+probe uses a bundled WAV for transcription and an MP4 for recognizing the opening and
+closing colors in order. In server mode the probe uploads only the sample to the
+configured Files API, requests a one-hour expiry and attempts deletion on success,
+failure and cancellation. Client mode uses local decoding. The Sage v2 server
+image includes FFmpeg and FFprobe. Probe calls may incur provider charges.
 
 In client mode, `analyze_video` can bind a file in the local sandbox. Each
 read checks Run ownership, permissions and file identity. Sandbox file limits

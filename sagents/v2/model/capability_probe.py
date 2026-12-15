@@ -930,11 +930,23 @@ async def _request(
             completed = await collect_response(provider, request, purpose="capability_probe")
     except SageV2Error as exc:
         diagnostic = _compact_probe_error(exc.info.message, name=name)
+        probe_status = _probe_error_status(name, exc.info.message, exc.info.provider_code)
+        if name in MEDIA_PROBES and exc.info.provider_code in {"400", "422"}:
+            # The wire adapter sanitizes error text. Only use a structured
+            # SDK rejection for classification, never copy it into the profile.
+            cause = exc.__cause__
+            for _ in range(8):
+                if not isinstance(cause, SageV2Error):
+                    break
+                cause = cause.__cause__
+            body = getattr(cause, "body", None)
+            if isinstance(body, Mapping):
+                detail = body.get("error", body)
+                if isinstance(detail, Mapping) and isinstance(detail.get("message"), str):
+                    probe_status = _probe_error_status(name, detail["message"], exc.info.provider_code)
         return None, ModelCapabilityProbeOutcome(
             name=name,
-            status=_probe_error_status(
-                name, exc.info.message, exc.info.provider_code
-            ),
+            status=probe_status,
             error=exc.info.message,
             error_code=exc.info.code,
             error_category=exc.info.category.value,
@@ -971,7 +983,7 @@ def _probe_error_status(
     if name == "audio_input":
         request_shape = r"(?:input_audio|audio(?:[ _]+inputs?)?)"
     elif name == "video_input":
-        request_shape = r"(?:video_url|video(?:[ _]+inputs?)?)"
+        request_shape = r"(?:input_video_reference|video_read|video_url|video(?:[ _]+inputs?)?)"
     elif name in {"structured_output", "json_object"}:
         request_shape = r"(?:response_format(?:\s+type)?|json_schema|json_object)"
     else:
