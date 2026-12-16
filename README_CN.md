@@ -268,7 +268,11 @@ flowchart TB
 <details>
 <summary>📰 最新动态</summary>
 
-- **2026-10-13** — [Streaming UI：让回答直接成为原生交互界面](docs/zh/applications/STREAMING_UI.md) — 了解 Desktop 2.1 的流式生成、本地计算、过程稿收纳和可编辑 PPTX 导出。
+- **2026-12-14** — [查看 MCP 实战示例](docs/zh/MCP_SERVERS.md)
+- **2026-12-01** — [按需接入结构化记忆（SDK / Server）](docs/zh/memory/semantic.md)
+- **2026-11-27** — [离线复算 RSI 历史结果](docs/zh/applications/RSI.md#离线复现)
+
+[更多资料与教程（英文） →](knowledge/README.md)
 
 </details>
 
