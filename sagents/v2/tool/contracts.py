@@ -6,7 +6,7 @@ from contextvars import ContextVar
 from enum import Enum
 from typing import Any, Literal
 
-from pydantic import Field
+from pydantic import Field, PrivateAttr
 
 from sagents.v2.contracts.common import Identifier, StrictModel, ToolName
 from sagents.v2.contracts.errors import RuntimeErrorInfo
@@ -67,6 +67,8 @@ class ToolCancellationState(str, Enum):
 
 
 class ToolDefinition(StrictModel):
+    _defer_loading: bool = PrivateAttr(default=False)
+
     name: ToolName
     description: str
     input_schema: dict[str, Any]
@@ -89,6 +91,16 @@ class ToolDefinition(StrictModel):
     required_scopes: tuple[Identifier, ...] = ()
     # Hidden from the model when the bound model cannot accept these inputs.
     required_model_inputs: tuple[Literal["audio", "video"], ...] = ()
+
+    @property
+    def defer_loading(self) -> bool:
+        return self._defer_loading
+
+    def with_deferred_loading(self, enabled: bool = True) -> ToolDefinition:
+        # Visibility is a Run projection hint, not an execution/approval contract.
+        definition = self.model_copy()
+        definition._defer_loading = enabled
+        return definition
 
 
 class ToolCall(StrictModel):

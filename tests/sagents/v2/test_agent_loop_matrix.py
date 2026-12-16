@@ -954,6 +954,58 @@ async def test_large_catalog_is_bounded_and_expansion_changes_the_next_request()
     assert result.state == RunState.COMPLETED
 
 
+@pytest.mark.parametrize("worker_restart", [False, True])
+async def test_invalid_deferred_call_exposes_schema_without_replaying_siblings(worker_restart):
+    expand = ToolDefinition(name="tool_expand_tools", description="expand", input_schema={})
+    target = READ_TOOL.with_deferred_loading()
+    sibling = target.model_copy(update={"name": "other_read"})
+    calls = (
+        tool_call(arguments={"wrong_key": "answer"}),
+        ModelToolCall(tool_call_id="valid", name=sibling.name, arguments={"key": "other"}),
+    )
+    model = ScriptedModelProvider((
+        ScriptedModelStep(events=(completed(calls=calls),)),
+        ScriptedModelStep(events=(completed(calls=(
+            ModelToolCall(tool_call_id="corrected", name=target.name, arguments={"key": "answer"}),
+        )),)),
+        ScriptedModelStep(events=(completed(),)),
+    ))
+    runtime, handle, loop, executor = await setup_loop(
+        model, tools=(expand, target, sibling),
+        handlers={target.name: tool_handler, sibling.name: tool_handler},
+    )
+    if worker_restart:
+        class ProcessLost(BaseException):
+            pass
+
+        commit_result = loop._commit_tool_result
+
+        async def crash_after_failure(*args, **kwargs):
+            run, result = await commit_result(*args, **kwargs)
+            if result.error is not None:
+                raise ProcessLost()
+            return run, result
+
+        loop._commit_tool_result = crash_after_failure
+        with pytest.raises(ProcessLost):
+            await loop.execute(handle.run_id, CONTEXT)
+        loop = AgentLoopEngine(
+            runtime=runtime, model=cast(ModelProvider, model),
+            tool_catalog=loop.tool_catalog, tool_executor=executor,
+        )
+        result = await loop.recover_interrupted(handle.run_id, CONTEXT)
+    else:
+        result = await loop.execute(handle.run_id, CONTEXT)
+
+    assert result is not None and result.state == RunState.COMPLETED
+    assert [tool.name for tool in model.requests[0].tools] == [expand.name]
+    assert {tool.name for tool in model.requests[1].tools} == {expand.name, target.name}
+    assert model.requests[1].metadata["tool_selection"]["expanded_tools"] == (target.name,)
+    assert [call.tool_call_id for call in executor.calls] == ["valid", "corrected"]
+    events = await runtime.session_store.read_events(handle.run_id)
+    assert [event.data.tool_call_id for event in events if event.type == "tool.call.failed"] == ["call_1"]
+
+
 @pytest.mark.asyncio
 async def test_plan_invocation_keeps_the_agent_tool_catalog_visible():
     def assert_all_tools_visible(request):

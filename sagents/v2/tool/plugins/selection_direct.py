@@ -1,4 +1,4 @@
-"""Official Tool-selection plugin: expose every policy-allowed Tool."""
+"""Official Tool-selection plugin: expose eager Tools without a count limit."""
 
 from __future__ import annotations
 
@@ -10,12 +10,12 @@ from sagents.v2.tool.selection import (
 
 
 class DirectToolSelectionPolicy(ToolSelectionState):
-    """Expose every policy-allowed Tool; the count limit is not applicable."""
+    """Expose every eager Tool; deferred definitions require explicit expansion."""
 
     plugin_id = "sage.tool-selection.direct"
     name = "Show all Tools"
     description = (
-        "Sends every policy-allowed Tool to the model. Best for small catalogs."
+        "Sends every eager policy-allowed Tool to the model; deferred Tools are expanded explicitly."
     )
 
     def __init__(self, config: dict | None = None) -> None:

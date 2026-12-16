@@ -43,13 +43,14 @@ class LLMToolSelectionPolicy(ToolSelectionState):
     @scoped_recovery
     async def prepare(self, context: ToolSelectionPrepareContext) -> None:
         self._remember_catalog(context.run_id, context.tools)
-        if not context.tools:
+        tools = tuple(tool for tool in context.tools if not tool.defer_loading)
+        if not tools:
             self._selected_by_run[context.run_id] = ()
             self._prepared_strategy_by_run[context.run_id] = "llm"
             return
-        if len(context.tools) <= self.config.max_visible_tools:
+        if len(tools) <= self.config.max_visible_tools:
             self._selected_by_run[context.run_id] = tuple(
-                tool.name for tool in context.tools
+                tool.name for tool in tools
             )
             self._prepared_strategy_by_run[context.run_id] = (
                 "direct.catalog_within_limit"
@@ -101,7 +102,7 @@ class LLMToolSelectionPolicy(ToolSelectionState):
                                                 ).keys()
                                             ),
                                         }
-                                        for tool in context.tools
+                                        for tool in tools
                                     ],
                                     ensure_ascii=False,
                                     separators=(",", ":"),
@@ -117,7 +118,7 @@ class LLMToolSelectionPolicy(ToolSelectionState):
             metadata={"purpose": "tool_selection", "output_validation_schema": {
                 "type": "object", "required": ["tools"],
                 "properties": {"tools": {"type": "array", "items": {
-                    "type": "string", "enum": [tool.name for tool in context.tools]}}},
+                    "type": "string", "enum": [tool.name for tool in tools]}}},
             }},
         )
         response = None
@@ -136,7 +137,7 @@ class LLMToolSelectionPolicy(ToolSelectionState):
             await stream.aclose()
         try:
             names = _parse_llm_tool_names(
-                response.text if response else "", context.tools
+                response.text if response else "", tools
             )
         except (TypeError, ValueError):
             names = None

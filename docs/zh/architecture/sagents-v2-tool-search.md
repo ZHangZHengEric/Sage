@@ -62,3 +62,9 @@ agent = AgentDefinition(
 直接构造 Loop 的宿主可组合 `ToolDiscoveryProvider(policy, catalog_reader)`、`CompositeToolCatalog` 和 `CompositeToolExecutor`。自定义请求构造器需在上下文组装后调用 `select_for_context`，并将直接名单放入 `ToolSelectionRequest.direct_tools`。
 
 索引每 Run 延迟构建、目录变化失效、结束释放。宿主仍持有完整工具目录；减少的是无关定义进入模型的开销。原 llm/direct/recent/lexical 的选择与展开行为保持。
+
+## 其他选择策略的延迟加载
+
+使用 `direct`、`recent`、`lexical` 或 `llm` 时，可通过 `@tool(defer_loading=True)` 或 `definition.with_deferred_loading()` 标记工具，并在当前 Run 提供 `tool_expand_tools`。模型起初只能看到工具名和简介，可调用 `tool_expand_tools` 获取完整参数定义。
+
+直接调用时，参数合法的请求仍按原有授权和执行流程处理。若工具尚未展开且参数校验失败，运行时保留原始错误，并在当前 Run 的工具数量限制内为下一步展开参数定义，供模型修正。中断恢复会还原展开状态，已完成的调用不会重复执行。`search` 策略继续按搜索结果决定可见性。

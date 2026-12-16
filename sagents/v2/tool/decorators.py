@@ -33,6 +33,7 @@ def tool(
     plan_safe: bool = False,
     required_scopes: tuple[str, ...] = (),
     required_model_inputs: tuple[Literal["audio", "video"], ...] = (),
+    defer_loading: bool = False,
 ) -> Callable[[Callable[..., Any]], Callable[..., Any]]:
     """Attach a complete ToolDefinition to one implementation method.
 
@@ -58,6 +59,8 @@ def tool(
             required_scopes=required_scopes,
             required_model_inputs=required_model_inputs,
         )
+        if defer_loading:
+            definition = definition.with_deferred_loading()
 
         @wraps(function)
         async def wrapped(*args: Any, **kwargs: Any) -> Any:

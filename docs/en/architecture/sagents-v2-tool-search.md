@@ -53,3 +53,9 @@ Search accepts a nonempty query up to 1024 characters and a limit from 1–16, d
 `create_loop` uses the compiled Agent's direct list and authorized catalog. Lower-level `create_engine` and `AgentLoopEngine` accept `direct_tools`; custom builders pass that list through `ToolSelectionRequest` and call `select_for_context` after preparing messages. Direct hosts may compose `ToolDiscoveryProvider` with the existing composite catalog/executor and must enforce catalog authorization.
 
 Recovery uses canonical result Items and existing checkpoints. The local index is lazy, invalidated by catalog changes and released with the Run. Existing llm/direct/recent/lexical selection and expansion behavior is unchanged.
+
+## Deferred schemas with other selection policies
+
+With `direct`, `recent`, `lexical` or `llm`, mark a tool with `@tool(defer_loading=True)` or `definition.with_deferred_loading()` and include `tool_expand_tools` in the run. The model initially sees the tool name and a short description. It can request the full schema with `tool_expand_tools`.
+
+A valid direct call still goes through the usual policy and execution checks. If argument validation fails before expansion, the runtime preserves the error and requests the schema for the next step within the run's tool limits. The model can correct the call. Recovery restores the expansion without replaying settled calls. The `search` policy continues to use its own discovery results.

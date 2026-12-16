@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
 from sagents.v2.tool.contracts import ToolDefinition
 from sagents.v2.tool.plugins._shared.selection import (
     DEFAULT_ALWAYS_VISIBLE_TOOLS,
@@ -100,7 +101,8 @@ class ToolSelectionState:
         *,
         preferred_first: bool = False,
     ) -> tuple[ToolDefinition, ...]:
-        by_name = {tool.name: tool for tool in request.tools}
+        expanded = self._expanded_by_run.get(request.run_id, set())
+        by_name = {tool.name: tool for tool in request.tools if not tool.defer_loading or tool.name in expanded}
         required = tuple(
             name for name in self._required_names(request.run_id) if name in by_name
         )
@@ -111,7 +113,7 @@ class ToolSelectionState:
         )
         fallback = tuple(
             tool.name
-            for tool in request.tools
+            for tool in by_name.values()
             if tool.name not in required and tool.name not in preferred
         )
         ordered = (
@@ -127,7 +129,13 @@ class ToolSelectionState:
         selected: tuple[ToolDefinition, ...],
         strategy: str,
     ) -> ToolSelectionResult:
+        expanded = self._expanded_by_run.get(request.run_id, set())
+        selected = tuple(tool for tool in selected if not tool.defer_loading or tool.name in expanded)
         selected_names = {tool.name for tool in selected}
+        if (any(tool.defer_loading and tool.name not in selected_names for tool in request.tools)
+                and "tool_expand_tools" not in selected_names):
+            raise SageV2Error(RuntimeErrorInfo(code="tool_selection.expansion_required", category=ErrorCategory.VALIDATION,
+                message="Deferred tools require the tool_expand_tools entrypoint in this Run."))
         hidden_index: list[tuple[str, str]] = []
         index_characters = 0
         for tool in request.tools:

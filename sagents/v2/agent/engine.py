@@ -107,6 +107,7 @@ from sagents.v2.tool.arguments import apply_system_context_overrides
 from sagents.v2.tool.provider import ToolCatalog, ToolExecutor
 from sagents.v2.tool.plugins.selection_recent import RecentToolSelectionPolicy
 from sagents.v2.tool.selection import (
+    ToolSearchPolicy,
     ToolSelectionPolicy,
     ToolSelectionPrepareContext,
 )
@@ -829,8 +830,8 @@ class AgentLoopEngine:
                 self.tool_selection_policy.restore_expanded_tools(
                     run_id, state.expanded_tool_names
                 )
-                # Results can land after the model-response checkpoint. Restore
-                # expansion from authoritative successful calls, not fresh defaults.
+                # Results can land after the model-response checkpoint, including
+                # validation failures that exposed a deferred schema for repair.
                 proposals = {
                     e.data.operation_id: e.data
                     for e in events
@@ -838,6 +839,15 @@ class AgentLoopEngine:
                     and isinstance(e.data, ToolEventData)
                 }
                 for event in events:
+                    if (
+                        event.run_sequence > checkpoint.run_sequence
+                        and event.type == "tool.call.failed"
+                        and isinstance(event.data, ToolEventData)
+                        and event.data.error is not None
+                    ):
+                        await self._expand_for_validation_error(
+                            run_id, event.data.tool_name, event.data.error
+                        )
                     if (
                         event.type in {"tool.call.succeeded", "tool.call.reconciled"}
                         and isinstance(event.data, ToolEventData)
@@ -3492,6 +3502,28 @@ class AgentLoopEngine:
                 execution.cancel()
                 await asyncio.gather(execution, return_exceptions=True)
 
+    async def _expand_for_validation_error(
+        self, run_id: str, name: str, error: RuntimeErrorInfo,
+        definition: ToolDefinition | None = None,
+    ) -> None:
+        policy = self.tool_selection_policy
+        if (error.code not in {"tool.arguments_invalid", "tool.input_schema_invalid"}
+                or isinstance(policy, ToolSearchPolicy)
+                or name in policy.expanded_tools(run_id)):
+            return
+        # Restored receipts can precede policy preparation in a fresh worker.
+        available_names = None
+        if definition is None:
+            try:
+                definition = await self.tool_catalog.get_tool(name, run_id=run_id)
+            except SageV2Error as exc:
+                if exc.info.code == "tool.not_found":
+                    return
+                raise
+            available_names = (definition.name,)
+        if definition.defer_loading:
+            policy.expand_tools(run_id=run_id, names=(name,), available_names=available_names)
+
     def _apply_tool_expansion(self, call, result) -> None:
         if result.error is None and call.tool_name == "tool_expand_tools":
             requested_names = call.arguments.get("tool_names")
@@ -3951,6 +3983,9 @@ class AgentLoopEngine:
             # Localization only owns the host/UI summary. The receipt marker
             # controls side-effect certainty, not whether content is retained.
             result = result.model_copy(update={"error": localized})
+            await self._expand_for_validation_error(
+                run.run_id, call.tool_name, localized, definition
+            )
         self._apply_tool_expansion(call, result)
         if state is not None and result.metadata.get("delegation_deferred_until"):
             return await self._defer_delegation(run, call, state, result, context, step_id), None

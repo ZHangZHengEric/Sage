@@ -215,6 +215,19 @@ async def test_llm_policy_skips_model_when_the_catalog_fits_the_visible_limit():
 
 
 @pytest.mark.asyncio
+async def test_llm_policy_does_not_rank_explicitly_deferred_tools():
+    hidden = tuple(definition(f"deferred_{i}", "Expand explicitly").with_deferred_loading() for i in range(30))
+    tools = (*TOOLS, *hidden)
+    policy = LLMToolSelectionPolicy({"max_visible_tools": len(TOOLS)})
+    await policy.prepare(ToolSelectionPrepareContext(
+        run_id="run_1", tools=tools, model=cast("ModelProvider", UnexpectedModel()),
+    ))
+    result = policy.select(ToolSelectionRequest(run_id="run_1", tools=tools))
+    assert {tool.name for tool in result.tools} == {tool.name for tool in TOOLS}
+    assert {name for name, _ in result.hidden_tool_index} == {tool.name for tool in hidden}
+
+
+@pytest.mark.asyncio
 async def test_llm_policy_rejects_a_nonempty_list_of_unknown_tools():
     model = ScriptedModelProvider(
         (ScriptedModelStep(events=(completed_json('{"tools":["missing"]}'),)),) * 3
