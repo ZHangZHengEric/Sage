@@ -268,12 +268,9 @@ Your application owns the UI, authentication, and credentials. Built-in runtime 
 <details>
 <summary>📰 Latest updates</summary>
 
-- **2026-10-13** — [Streaming UI: from an answer to a native interactive interface](docs/en/applications/STREAMING_UI.md) — Live generation, local calculations, Process Panel revisions, and editable PPTX export in Desktop 2.1.
-- **2026-10-12** — [MCP tools are visible, but calls fail: a five-step diagnostic](knowledge/tutorials/mcp-visible-calls-fail.md)
-- **2026-10-12** — RSI: multi-round Agent package optimization, suite audits, semantic review, Desktop progress, and Agent-level version history. See the workflow guide for the current evaluation protocol. [Python API](sagents/v2/optimization/README.md) · [Desktop guide](app/v2/desktop/README.md#rsi-与-agent-版本)
-- **2026-10-11** — [OpenRouter free models: selection and limits](knowledge/resources/openrouter-free-models.md)
-- **2026-10-11** — [MCP engineering resources: protocols, SDKs, testing, and security](knowledge/resources/mcp-engineering-resources.md)
-- **2026-10-11** — [A read-only MCP smoke test through Sage](knowledge/tutorials/mcp-smoke-test.md)
+- **2026-12-14** — [Explore the MCP examples](docs/en/MCP_SERVERS.md)
+- **2026-12-01** — [Use opt-in structured memory in the SDK or Server](docs/en/memory/semantic.md)
+- **2026-11-27** — [Recompute the archived RSI results offline](docs/en/applications/RSI.md#offline-reproducibility)
 
 [More agent resources and tutorials →](knowledge/README.md)
 
