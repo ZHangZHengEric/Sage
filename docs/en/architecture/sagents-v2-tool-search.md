@@ -44,6 +44,8 @@ Bind `selection` to `runtime.capabilities["tool.selection-policy"]`. Configure t
 
 ## Search and context
 
+An exact tool name returns only that tool, even when it is already visible. Keyword searches rank matches missing from the current model request first. Visible matches fill any remaining slots. Each group is ordered by descending BM25 score, with ties broken by tool name.
+
 Search accepts a nonempty query up to 1024 characters and a limit from 1–16, default 8. Results contain names and short descriptions; full schemas are supplied through the next request's tools. Visibility follows paired successful search results in the actual model context and disappears when those results leave the window or are summarized. It is not a permanent Run-wide activation set.
 
 ## SDK integration

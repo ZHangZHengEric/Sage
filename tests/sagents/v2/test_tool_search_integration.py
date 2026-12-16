@@ -31,6 +31,30 @@ class ContextWithoutSearch(DefaultContextAssembler):
 
 
 @pytest.mark.asyncio
+async def test_repeated_search_loads_new_matches_before_direct_and_previously_found_tools():
+    def search(call_id):
+        return ScriptedModelStep(events=(completed(calls=(ModelToolCall(
+            tool_call_id=call_id, name="tool_search", arguments={"query": "schedule", "limit": 1},
+        ),)),))
+
+    direct = TARGET.model_copy(update={"name": "schedule_check"})
+    other = TARGET.model_copy(update={"name": "schedule_list"})
+    model = ScriptedModelProvider((search("first"), search("second"), ScriptedModelStep(events=(completed("done"),))))
+    runtime, handle, original, executor = await setup_loop(model, tools=(direct, TARGET, other))
+    loop = AgentCompositionFactory(runtime).create_engine(
+        model=model, tool_catalog=original.tool_catalog, tool_executor=executor,
+        context_assembler=original.context_assembler, tool_selection_policy=SearchToolSelectionPolicy(),
+        direct_tools=(direct.name,),
+    )
+    assert (await loop.execute(handle.run_id, CONTEXT)).state == RunState.COMPLETED
+    assert [{tool.name for tool in request.tools} for request in model.requests] == [
+        {"tool_search", direct.name},
+        {"tool_search", direct.name, TARGET.name},
+        {"tool_search", direct.name, TARGET.name, other.name},
+    ]
+
+
+@pytest.mark.asyncio
 async def test_factory_search_loads_only_granted_tools_and_final_context_can_drop_them():
     def initial(request):
         assert [tool.name for tool in request.tools] == ["tool_search"]

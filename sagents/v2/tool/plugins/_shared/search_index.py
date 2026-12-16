@@ -35,6 +35,7 @@ class ToolSearchIndex:
     def __init__(self, tools: tuple[ToolDefinition, ...], signature: str) -> None:
         self.signature = signature
         self.tools = tools
+        self.by_name = {tool.name: tool for tool in tools}
         self.names = tuple(_terms(tool.name.replace("_", " ")) for tool in tools)
         self.documents = tuple(
             names + _terms(tool.description) + _terms(schema_text(tool.input_schema))
@@ -49,7 +50,12 @@ class ToolSearchIndex:
             for document in self.documents
         )
 
-    def search(self, query: str, limit: int) -> tuple[tuple[ToolDefinition, ...], bool]:
+    def search(
+        self, query: str, limit: int, visible: frozenset[str],
+    ) -> tuple[tuple[ToolDefinition, ...], bool]:
+        exact = self.by_name.get(query)
+        if exact is not None:
+            return (exact,), False
         query_terms = _terms(query)
         scores = []
         for tool, document, names, length in zip(
@@ -64,12 +70,12 @@ class ToolSearchIndex:
                         score += 2.5 * count
             if score > 0:
                 scores.append((score, tool))
-        scores.sort(key=lambda value: (-value[0], value[1].name))
+        scores.sort(key=lambda hit: (hit[1].name in visible, -hit[0], hit[1].name))
         return tuple(tool for _, tool in scores[:limit]), len(scores) > limit
 
 
-def search_catalog(tools, cached, query, limit):
+def search_catalog(tools, cached, query, limit, visible):
     signature = catalog_signature(tools)
     index = cached if cached is not None and cached.signature == signature else ToolSearchIndex(tools, signature)
-    matches, truncated = index.search(query, limit)
+    matches, truncated = index.search(query, limit, visible)
     return index, matches, truncated

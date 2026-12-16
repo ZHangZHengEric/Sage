@@ -5,6 +5,7 @@ Implementations live one-per-file under ``tool/plugins/selection_*.py``.
 
 from __future__ import annotations
 
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import Any, Protocol, runtime_checkable
 
@@ -103,12 +104,17 @@ class ToolSelectionPolicy(Protocol):
     def release_run(self, run_id: str) -> None: ...
 
 
+# The model request that produced this call also defines visibility on replay.
+search_visible_tools: ContextVar[frozenset[str]] = ContextVar("search_visible_tools", default=frozenset())
+
+
 @dataclass(frozen=True)
 class ToolSearchRequest:
     run_id: str
     tools: tuple[ToolDefinition, ...]
     query: str
     limit: int = 8
+    visible_tools: frozenset[str] = frozenset()
 
 
 @dataclass(frozen=True)

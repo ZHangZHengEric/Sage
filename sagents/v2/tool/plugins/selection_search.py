@@ -94,6 +94,7 @@ class SearchToolSelectionPolicy:
         async with lock:
             index, matches, truncated = await asyncio.to_thread(
                 search_catalog, candidates, self._indexes.get(request.run_id), query, request.limit,
+                request.visible_tools,
             )
             self._indexes[request.run_id] = index
         return ToolSearchResult(tools=matches, truncated=truncated)

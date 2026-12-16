@@ -8,7 +8,7 @@ from sagents.v2.contracts.items import JsonBlock
 from sagents.v2.tool.contracts import ToolDefinition, ToolExecutionResult
 from sagents.v2.tool.decorated import DecoratedToolProvider, ToolInvocation
 from sagents.v2.tool.decorators import tool
-from sagents.v2.tool.selection import ToolSearchPolicy, ToolSearchRequest
+from sagents.v2.tool.selection import ToolSearchPolicy, ToolSearchRequest, search_visible_tools
 
 CatalogReader = Callable[[str], Awaitable[tuple[ToolDefinition, ...]]]
 
@@ -37,6 +37,7 @@ class _DiscoveryTools:
         catalog = await self.catalog_reader(call.owner_run_id)
         result = await self.policy.search(ToolSearchRequest(
             run_id=call.owner_run_id, tools=catalog, query=query, limit=limit,
+            visible_tools=search_visible_tools.get(),
         ))
         return ToolExecutionResult(
             tool_call_id=call.tool_call_id, operation_id=call.operation_id,

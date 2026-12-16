@@ -72,6 +72,41 @@ def test_unrelated_or_unpaired_search_metadata_does_not_load_tools(messages):
 
 
 @pytest.mark.asyncio
+async def test_search_prioritizes_hidden_matches_before_limiting_and_reuses_the_index():
+    policy = SearchToolSelectionPolicy()
+    direct = definition("file_read", "read a file")
+    found = definition("file_write", "write a file")
+    hidden = definition("archive", "store a file")
+    request = ToolSearchRequest(
+        run_id="run_1", tools=(found, direct, hidden), query="file", limit=1,
+        visible_tools=frozenset({direct.name, found.name}),
+    )
+    result = await policy.search(request)
+    assert result.tools == (hidden,) and result.truncated
+    index = policy._indexes[request.run_id]
+    full = await policy.search(replace(request, limit=3))
+    assert full.tools == (hidden, direct, found) and not full.truncated
+    # Once the search result leaves the window, file_write is undiscovered again.
+    reduced = await policy.search(replace(request, visible_tools=frozenset({direct.name})))
+    assert reduced.tools == (found,)
+    assert policy._indexes[request.run_id] is index
+
+
+@pytest.mark.asyncio
+async def test_exact_name_returns_only_the_authorized_match_even_when_visible():
+    policy = SearchToolSelectionPolicy()
+    target = definition("file_read", "read a file")
+    related = definition("file_inspect", "uses file_read")
+    request = ToolSearchRequest(
+        run_id="run_1", tools=(target, related), query="file_read",
+        visible_tools=frozenset({target.name}),
+    )
+    exact = await policy.search(request)
+    assert exact.tools == (target,) and not exact.truncated
+    assert (await policy.search(replace(request, tools=(related,)))).tools == (related,)
+
+
+@pytest.mark.asyncio
 async def test_search_ranks_metadata_and_reuses_index_until_catalog_changes():
     policy = SearchToolSelectionPolicy()
     request = ToolSearchRequest(run_id="run_1", tools=TOOLS, query="scheduled automation", limit=1)

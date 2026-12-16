@@ -3386,7 +3386,15 @@ class AgentLoopEngine:
                 await restore_history_search(
                     with_session_context(command, run.session_id), state.messages, run_id=run.run_id
                 )
-        if call.tool_name in {"analyze_audio", "analyze_video"}:
+        if call.tool_name == "tool_search" and state is not None:
+            from sagents.v2.tool.selection import search_visible_tools
+
+            visibility_token = search_visible_tools.set(frozenset(state.pending_response_tool_names))
+            try:
+                execution = asyncio.create_task(self.tool_executor.execute(call, context))
+            finally:
+                search_visible_tools.reset(visibility_token)
+        elif call.tool_name in {"analyze_audio", "analyze_video"}:
             from sagents.v2.tool.contracts import (
                 remote_audio_input,
                 workspace_video_input,
