@@ -209,6 +209,69 @@ async def test_sqlite_session_memory_is_incremental_scoped_and_excludable(tmp_pa
 
 
 @pytest.mark.asyncio
+async def test_empty_history_skips_sync_and_preserves_later_recall(tmp_path, monkeypatch):
+    provider = SqliteBm25SessionMemoryProvider(tmp_path)
+    service = SessionMemoryService(provider)
+    message = ModelMessage(role="user", content=(TextBlock(text="nebula"),), metadata={"source_item_id": "item"})
+
+    async def anchor(run_id, *, terminal):
+        assert not terminal
+        return "session", "created", 0, 0
+
+    async def unexpected():
+        pytest.fail("empty prefix read the archive")
+
+    async def observe(historical):
+        await service.observe_deferred_projection(
+            "run", ContextProjection(messages=(), source_message_count=1, historical_messages=historical),
+            session_id="session", source_messages=(message,), load_omitted=unexpected,
+            serial_history=(SimpleNamespace(memory_anchor=anchor), ()),
+        )
+
+    query = dict(run_id="run", session_id="session", text="nebula", limit=1)
+    with monkeypatch.context() as patch:
+        patch.setattr(provider, "_connect", lambda: pytest.fail("empty history accessed SQLite"))
+        await observe(())
+        assert await service.recall(**query) == ()
+    # A later context reduction makes the very same message searchable.
+    await observe((message,))
+    assert [hit.record.record_id for hit in await service.recall(**query)] == ["item"]
+
+
+@pytest.mark.asyncio
+async def test_sqlite_upgrade_realigns_fts_ids_and_keeps_sessions_isolated(tmp_path):
+    import sqlite3
+
+    records = [SessionMemoryRecord(session_id=sid, record_id="same", role="user", content=text, position=0)
+               for sid, text in (("one", "nebula"), ("two", "saturn"))]
+    with closing(sqlite3.connect(tmp_path / "session-memory.sqlite3")) as db, db:
+        db.execute("""CREATE TABLE session_memory_text_records(
+            session_id TEXT, record_id TEXT, payload_json TEXT, search_text TEXT, position INTEGER,
+            PRIMARY KEY(session_id, record_id))""")
+        db.execute("""CREATE VIRTUAL TABLE session_memory_text_fts
+            USING fts5(session_id UNINDEXED, record_id UNINDEXED, search_text)""")
+        for i, record in enumerate(records):
+            db.execute("INSERT INTO session_memory_text_records VALUES(?,?,?,?,0)",
+                       (record.session_id, record.record_id, record.model_dump_json(), record.content))
+            db.execute("INSERT INTO session_memory_text_fts(rowid,session_id,record_id,search_text) VALUES(?,?,?,?)",
+                       (2 - i, record.session_id, record.record_id, record.content))
+
+    provider = SqliteBm25SessionMemoryProvider(tmp_path)
+    query = SessionMemoryQuery(session_id="one", run_id="run", text="nebula")
+    assert [hit.record for hit in await provider.recall(query)] == records[:1]
+    await provider.sync((records[0].model_copy(update={"content": "jupiter"}),))
+    assert not await provider.recall(query)
+    await provider.forget_session("one")
+    reopened = SqliteBm25SessionMemoryProvider(tmp_path)
+    with closing(reopened._connect()) as db:
+        assert [tuple(row) for row in db.execute(
+            "SELECT session_id, search_text FROM session_memory_text_fts"
+        )] == [("two", "saturn")]
+    other = query.model_copy(update={"session_id": "two", "text": "saturn"})
+    assert [hit.record for hit in await reopened.recall(other)] == records[1:]
+
+
+@pytest.mark.asyncio
 async def test_sqlite_concurrent_writers_keep_single_search_row(tmp_path):
     providers = [SqliteBm25SessionMemoryProvider(tmp_path) for _ in range(2)]
     record = SessionMemoryRecord(
@@ -856,3 +919,27 @@ async def test_wal_writer_reused_and_pending_batch_drained_on_close(tmp_path):
     assert await job
     assert provider._writer is None and not provider._flushes
     assert SqliteBm25SessionMemoryProvider(tmp_path).progress("sid", "created", 15)[1] == 15
+
+
+@pytest.mark.asyncio
+async def test_repeated_keys_keep_fts_rowid_across_vacuum_and_metadata_changes(tmp_path):
+    provider = SqliteBm25SessionMemoryProvider(tmp_path)
+    first = SessionMemoryRecord(session_id="one", record_id="same", role="user", content="old", position=0)
+    last = first.model_copy(update={"content": "new"})
+    await provider.sync((first.model_copy(update={"session_id": "other"}), first, last))
+    await provider.forget_session("other")
+    with closing(provider._connect()) as db:
+        rowid, = db.execute("SELECT fts_id FROM session_memory_text_records").fetchone()
+        db.execute("VACUUM")
+        with db:
+            moved = last.model_copy(update={"position": 7})
+            provider._write_records(db, (moved, moved))
+            assert db.total_changes == 1
+    final = moved.model_copy(update={"content": "nebula"})
+    await provider.sync((final,))
+    with closing(provider._connect()) as db:
+        assert [tuple(row) for row in db.execute(
+            "SELECT rowid, search_text FROM session_memory_text_fts"
+        )] == [(rowid, "nebula")]
+    query = SessionMemoryQuery(session_id="one", run_id="run", text="nebula")
+    assert [hit.record for hit in await provider.recall(query)] == [final]

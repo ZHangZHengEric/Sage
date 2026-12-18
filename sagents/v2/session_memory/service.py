@@ -173,6 +173,9 @@ class SessionMemoryService:
             if anchor is None or anchor[0] != sid:
                 return None
             _, created, base, end = anchor
+            if not terminal and not end:
+                # A known empty prefix needs neither a cursor nor archive replay.
+                return None, 0
             for through in dict.fromkeys((base, end)):
                 progress = await provider.index_io(lambda: provider.progress(sid, created, through))
                 if progress is None:
@@ -379,6 +382,8 @@ class SessionMemoryService:
                     logging.getLogger(__name__).warning("Session index catch-up failed for %s", run_id, exc_info=True)
             if prefix is not None:
                 offset = count = prefix[1]
+                if not count:
+                    prefix = None
             elif self.stream_omitted_memory and iter_omitted is not None:
                 stored_history = _StoredHistoricalIds(())
                 async with aclosing(iter_omitted()) as pages:
@@ -399,6 +404,10 @@ class SessionMemoryService:
                     projection = projection.model_copy(update={
                         "historical_messages": (*omitted, *projection.historical_messages),
                     })
+            if not count and not projection.historical_messages:
+                # Only visible messages remain. Keep the deferred projection for
+                # terminal indexing and do not advance the indexed prefix.
+                return ()
             await self.observe_projection(
                 run_id, projection, session_id=session_id, source_offset=offset,
                 source_messages=(*omitted, *source_messages), stored_history=stored_history, prefix=prefix,

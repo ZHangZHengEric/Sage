@@ -12,6 +12,7 @@ from pathlib import Path
 from weakref import finalize
 
 from sagents.v2.concurrency import bounded_to_thread
+from sagents.v2.runtime.observability.timing import measure_framework_phase
 
 from sagents.v2.session_memory.contracts import (
     SessionMemoryCapabilities,
@@ -124,17 +125,24 @@ class SqliteBm25SessionMemoryProvider:
     def _initialize(self) -> None:
         with closing(self._connect()) as connection, connection:
             connection.execute("PRAGMA journal_mode = WAL")
-            # The prior derived index may contain serialized tool arguments.
-            # Rebuild text records from canonical messages as they are observed.
+            # Old FTS rowids were assigned independently. Rebuild this derived
+            # index atomically from the text records, retaining published cursors.
+            connection.execute("BEGIN IMMEDIATE")
+            columns = {row["name"] for row in connection.execute("PRAGMA table_info(session_memory_text_records)")}
+            upgrade = bool(columns) and "fts_id" not in columns
+            if upgrade:
+                connection.execute("ALTER TABLE session_memory_text_records RENAME TO old_text_records")
+                connection.execute("DROP TABLE IF EXISTS session_memory_text_fts")
             connection.execute(
                 """
                 CREATE TABLE IF NOT EXISTS session_memory_text_records (
+                    fts_id INTEGER PRIMARY KEY,
                     session_id TEXT NOT NULL,
                     record_id TEXT NOT NULL,
                     payload_json TEXT NOT NULL,
                     search_text TEXT NOT NULL,
                     position INTEGER NOT NULL,
-                    PRIMARY KEY(session_id, record_id)
+                    UNIQUE(session_id, record_id)
                 )
                 """
             )
@@ -150,6 +158,17 @@ class SqliteBm25SessionMemoryProvider:
                 """
             )
 
+            if upgrade:
+                connection.execute("""
+                    INSERT INTO session_memory_text_records(session_id, record_id, payload_json, search_text, position)
+                    SELECT session_id, record_id, payload_json, search_text, position FROM old_text_records
+                """)
+                connection.execute("""
+                    INSERT INTO session_memory_text_fts(rowid, session_id, record_id, search_text)
+                    SELECT fts_id, session_id, record_id, search_text FROM session_memory_text_records
+                """)
+                connection.execute("DROP TABLE old_text_records")
+            connection.commit()
             connection.executescript("""
                 CREATE TABLE IF NOT EXISTS session_memory_progress (
                     session_id TEXT PRIMARY KEY, created TEXT NOT NULL, epoch TEXT NOT NULL,
@@ -299,53 +318,47 @@ class SqliteBm25SessionMemoryProvider:
         return await self._recall(query, prefix=prefix, call=call)
 
     def _sync(self, records: Iterable[SessionMemoryRecord]) -> None:
-        with closing(self._connect()) as connection, connection:
-            # The primary-key lookup also decides whether an FTS row exists.
-            # Serialize that decision with writers from other provider instances.
-            connection.execute("BEGIN IMMEDIATE")
-            self._write_records(connection, records)
+        with closing(self._connect()) as connection:
+            with measure_framework_phase("session_memory_sqlite_begin"):
+                connection.execute("BEGIN IMMEDIATE")
+            with measure_framework_phase("session_memory_sqlite_write"):
+                self._write_records(connection, records)
+            with measure_framework_phase("session_memory_sqlite_commit"):
+                connection.commit()
 
     def _write_records(self, connection, records):
+        # The caller owns a write transaction, including the rowid lookup.
         for record in records:
+            key = (record.session_id, record.record_id)
             payload = record.model_dump_json()
             current = connection.execute(
-                "SELECT payload_json, search_text FROM session_memory_text_records "
-                "WHERE session_id = ? AND record_id = ?",
-                (record.session_id, record.record_id),
+                "SELECT fts_id, payload_json, search_text FROM session_memory_text_records "
+                "WHERE session_id = ? AND record_id = ?", key,
             ).fetchone()
             if current is not None and current["payload_json"] == payload:
                 continue
             search_text = " ".join(self._tokenize(record.content))
-            connection.execute(
-                """
-                INSERT INTO session_memory_text_records(
-                    session_id, record_id, payload_json, search_text, position
-                ) VALUES (?, ?, ?, ?, ?)
-                ON CONFLICT(session_id, record_id) DO UPDATE SET
-                    payload_json = excluded.payload_json,
-                    search_text = excluded.search_text,
-                    position = excluded.position
-                """,
-                (
-                    record.session_id,
-                    record.record_id,
-                    payload,
-                    search_text,
-                    record.position,
-                ),
-            )
-            if current is not None:
+            if current is None:
+                fts_id = connection.execute(
+                    "INSERT INTO session_memory_text_records "
+                    "(session_id, record_id, payload_json, search_text, position) VALUES (?, ?, ?, ?, ?)",
+                    (*key, payload, search_text, record.position),
+                ).lastrowid
+            else:
+                fts_id = current["fts_id"]
+                connection.execute(
+                    "UPDATE session_memory_text_records SET payload_json = ?, search_text = ?, "
+                    "position = ? WHERE fts_id = ?",
+                    (payload, search_text, record.position, fts_id),
+                )
                 if current["search_text"] == search_text:
                     continue
-                connection.execute(
-                    "DELETE FROM session_memory_text_fts WHERE session_id = ? AND record_id = ?",
-                    (record.session_id, record.record_id),
-                )
             connection.execute(
-                "INSERT INTO session_memory_text_fts(session_id, record_id, search_text) "
-                "VALUES (?, ?, ?)",
-                (record.session_id, record.record_id, search_text),
+                "INSERT OR REPLACE INTO session_memory_text_fts "
+                "(rowid, session_id, record_id, search_text) VALUES (?, ?, ?, ?)",
+                (fts_id, *key, search_text),
             )
+
     def _search(
         self, query: SessionMemoryQuery, tokens: list[str], history_ids: Iterable[str] | None = None, *, prefix=None, call=None,
     ) -> list[tuple[SessionMemoryRecord, float]]:
@@ -419,9 +432,14 @@ class SqliteBm25SessionMemoryProvider:
 
     def _forget_session(self, session_id: str) -> None:
         with closing(self._connect()) as connection, connection:
+            connection.execute("""
+                DELETE FROM session_memory_text_fts WHERE rowid IN (
+                    SELECT fts_id FROM session_memory_text_records WHERE session_id = ?
+                )
+            """, (session_id,))
             for table in (
                 "session_memory_progress", "session_memory_boundaries", "session_memory_members",
-                "session_memory_text_records", "session_memory_text_fts",
+                "session_memory_text_records",
                 "session_memory_records", "session_memory_fts",
             ):
                 if connection.execute(
