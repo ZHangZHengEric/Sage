@@ -436,3 +436,31 @@ async def test_external_review_does_not_relax_actual_internal_tuning_inputs(tmp_
     assert dev['grade']['score'] == .6 and dev['grade']['rationale'] == 'Checked result'
     assert report['rounds'][0]['overall_before'] == .4
     assert 'agent_calls' not in report  # Mixed-split raw internal calls stay excluded.
+
+
+def test_cli_without_desktop_extra_shows_help_and_install_hint(tmp_path):
+    import subprocess
+    import sys
+
+    # Simulate a base install: block the Desktop-only ijson dependency.
+    script = (
+        "import sys; sys.modules['ijson'] = None; "
+        "from app.v2.cli.rsi_mcp import main; main(sys.argv[1:])"
+    )
+    root = Path(__file__).resolve().parents[4]
+
+    help_run = subprocess.run(
+        [sys.executable, "-c", script, "--help"],
+        cwd=root, capture_output=True, text=True, timeout=60, check=False,
+    )
+    assert help_run.returncode == 0, help_run.stderr
+    assert "--data-root" in help_run.stdout
+
+    start_run = subprocess.run(
+        [sys.executable, "-c", script, "--data-root", str(tmp_path)],
+        cwd=root, capture_output=True, text=True, timeout=60, check=False, stdin=subprocess.DEVNULL,
+    )
+    assert start_run.returncode == 1
+    assert "Traceback" not in start_run.stderr
+    assert "'ijson'" in start_run.stderr
+    assert "[desktop]" in start_run.stderr

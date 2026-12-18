@@ -20,7 +20,6 @@ import httpx
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 
-from app.v2.desktop.backend.rsi import RsiApply, RsiStart
 from app.v2.cli.rsi_visibility import review_view
 from sagents.v2.optimization.contracts import (
     OptimizationStoppingPolicy,
@@ -206,6 +205,10 @@ def _compact(value):
 
 
 def create_server(data_root: Path, *, bridge: DesktopBridge | None = None) -> FastMCP:
+    # Imported lazily: these models depend on the Desktop extra (e.g. ijson),
+    # which a base install of the package does not provide.
+    from app.v2.desktop.backend.rsi import RsiApply, RsiStart
+
     bridge = bridge or DesktopBridge(data_root)
 
     @asynccontextmanager
@@ -428,7 +431,17 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-root", type=Path, default=Path.home() / "sage")
     args = parser.parse_args(argv)
-    create_server(args.data_root).run(transport="stdio")
+    try:
+        server = create_server(args.data_root)
+    except ModuleNotFoundError as exc:
+        parser.exit(
+            1,
+            f"{parser.prog}: missing dependency {exc.name!r}. "
+            "This command needs the Desktop extra; install it with "
+            "`pip install 'sage[desktop]'` (or `pip install -e '.[desktop]'` "
+            "from a checkout).\n",
+        )
+    server.run(transport="stdio")
 
 
 if __name__ == "__main__":
