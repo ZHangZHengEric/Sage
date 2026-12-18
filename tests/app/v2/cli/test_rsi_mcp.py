@@ -438,29 +438,46 @@ async def test_external_review_does_not_relax_actual_internal_tuning_inputs(tmp_
     assert 'agent_calls' not in report  # Mixed-split raw internal calls stay excluded.
 
 
-def test_cli_without_desktop_extra_shows_help_and_install_hint(tmp_path):
+def _run_cli_with_blocked_module(blocked, *args):
     import subprocess
     import sys
 
-    # Simulate a base install: block the Desktop-only ijson dependency.
     script = (
-        "import sys; sys.modules['ijson'] = None; "
+        f"import sys; sys.modules[{blocked!r}] = None; "
         "from app.v2.cli.rsi_mcp import main; main(sys.argv[1:])"
     )
     root = Path(__file__).resolve().parents[4]
-
-    help_run = subprocess.run(
-        [sys.executable, "-c", script, "--help"],
+    return subprocess.run(
+        [sys.executable, "-c", script, *args],
         cwd=root, capture_output=True, text=True, timeout=60, check=False,
+        stdin=subprocess.DEVNULL,
     )
+
+
+def test_cli_without_desktop_extra_shows_help_and_install_hint(tmp_path):
+    # Simulate a base install: block the Desktop-only ijson dependency.
+    help_run = _run_cli_with_blocked_module("ijson", "--help")
     assert help_run.returncode == 0, help_run.stderr
     assert "--data-root" in help_run.stdout
 
-    start_run = subprocess.run(
-        [sys.executable, "-c", script, "--data-root", str(tmp_path)],
-        cwd=root, capture_output=True, text=True, timeout=60, check=False, stdin=subprocess.DEVNULL,
-    )
+    start_run = _run_cli_with_blocked_module("ijson", "--data-root", str(tmp_path))
     assert start_run.returncode == 1
+    # stdout is the MCP protocol channel; nothing else may be written there.
+    assert start_run.stdout == ""
     assert "Traceback" not in start_run.stderr
     assert "'ijson'" in start_run.stderr
-    assert "[desktop]" in start_run.stderr
+    assert '-m pip install -e ".[desktop]"' in start_run.stderr
+    assert "'sage[desktop]'" not in start_run.stderr
+    assert "pip install sage" not in start_run.stderr
+
+
+def test_cli_does_not_blame_desktop_extra_for_unrelated_missing_module(tmp_path):
+    # A missing module that is not part of the Desktop extra must surface as-is.
+    run = _run_cli_with_blocked_module(
+        "app.v2.desktop.backend.rsi_lint", "--data-root", str(tmp_path)
+    )
+    assert run.returncode != 0
+    assert run.stdout == ""
+    assert "ModuleNotFoundError" in run.stderr
+    assert "app.v2.desktop.backend.rsi_lint" in run.stderr
+    assert "[desktop]" not in run.stderr
