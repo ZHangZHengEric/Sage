@@ -115,6 +115,16 @@ class NoOptimizationChange(ValueError):
     """Valid proposal that preserves the current package."""
 
 
+def _tool_audits_passed(result: OptimizationCaseResult) -> bool:
+    # The lowest-scoring observation represents the case, but another trial
+    # can fail its audit even when an external scorer gives it full credit.
+    for sample in (result, *result.trials):
+        audit = sample.observation.evidence.get("generated_tool_audit")
+        if audit and not audit["passed"]:
+            return False
+    return True
+
+
 class AgentPackageOptimizer:
     """Iterate within ``rounds`` and stopping limits; retain measurable progress.
 
@@ -2505,7 +2515,7 @@ class AgentPackageOptimizer:
             evaluation_episode_finished(item.observation, item.case)
             and item.grade.passed
             and item.grade.score >= stopping.target_score
-            and item.observation.evidence.get("generated_tool_audit", {}).get("passed", True)
+            and _tool_audits_passed(item)
             for item in evaluation.cases
         )
 
@@ -2783,8 +2793,7 @@ class AgentPackageOptimizer:
         for new in candidate.cases:
             if not evaluation_episode_finished(new.observation, new.case):
                 return False, "Target execution did not complete"
-            audit = new.observation.evidence.get("generated_tool_audit")
-            if audit and not audit["passed"]:
+            if not _tool_audits_passed(new):
                 return False, "Generated-tool execution audit failed"
         previous, paired = AgentPackageOptimizer._paired_evaluations(previous, candidate)
         before, after = previous.objective_score("validation"), paired.objective_score("validation")
@@ -2802,7 +2811,7 @@ class AgentPackageOptimizer:
         if any(c.objective_score is not None for c in candidate.cases):
             return AgentPackageOptimizer._select_adaptive(previous, candidate, minimum)
         for old, new in zip(previous.cases, candidate.cases, strict=True):
-            if not new.observation.evidence.get("generated_tool_audit", {}).get("passed", True):
+            if not _tool_audits_passed(new):
                 return False, f"Generated-tool execution audit failed: {new.case.id}"
             if not evaluation_episode_finished(new.observation, new.case):
                 return False, f"Target execution did not complete: {new.case.id}"

@@ -4,8 +4,14 @@ import pytest
 from pydantic import ValidationError
 
 from sagents.v2.agent.management import AgentPackageBundle
+from sagents.v2.contracts.events import ToolEventData
 from sagents.v2.optimization import OptimizationConstraints
-from sagents.v2.optimization.contracts import OptimizationPatch
+from sagents.v2.optimization.audit import generated_tool_audit
+from sagents.v2.optimization.contracts import (
+    OptimizationCase, OptimizationCaseResult, OptimizationCaseTrial,
+    OptimizationEvaluation, OptimizationGrade, OptimizationObservation,
+    OptimizationPatch, OptimizationStoppingPolicy,
+)
 from sagents.v2.optimization.optimizer import AgentPackageOptimizer
 from sagents.v2.tool.contracts import ToolCall
 from sagents.v2.tool.generated import (
@@ -128,6 +134,56 @@ async def test_create_revise_reload_and_execute_real_tool():
         )["decision"]
         == "reject"
     )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing_trace", [None, 0, 1], ids=["complete", "first", "later"])
+async def test_every_repeat_needs_a_clean_audit_even_when_external_scores_tie(missing_trace):
+    original = bundle()
+    name = "rsi_return_policy"
+
+    async def measure(boundary, missing=None):
+        package = AgentPackageOptimizer._apply(
+            original, original, "assistant",
+            OptimizationPatch(rationale="Apply return window", tools=(name,),
+                              tool_definitions={name: spec(boundary)}),
+            OptimizationConstraints(allow_tool_changes=True, allow_tool_creation=True), "2",
+        )
+        executor = generated_tool_provider(package.files).executor
+        results = []
+        for split, days in (("training", 8), ("validation", 30)):
+            case = OptimizationCase(id=split, split=split, input=f"Return after {days} days",
+                                    rubric="Allow returns within 30 days")
+            trials = []
+            for repeat in range(2):
+                key = f"{split}-{repeat}"
+                call = ToolCall(tool_call_id=key, tool_name=name, arguments={"days": days},
+                                operation_id=key, idempotency_key=key, owner_run_id=key)
+                result = await executor.execute(call, context())
+                output = result.content[0].text
+                passed = json.loads(output)["decision"] == "return"
+                grade = OptimizationGrade(score=float(passed), passed=passed, rationale=output)
+                receipt = ToolEventData(tool_call_id=result.tool_call_id, tool_name=name,
+                    state="received", operation_id=result.operation_id, execution_result=result.model_dump(mode="json"))
+                evidence = {"runtime_events": [{"data": receipt.model_dump(mode="json")}],
+                            "runtime_events_truncated": False}
+                if split == "validation" and repeat == missing:
+                    del evidence["runtime_events"]
+                evidence["generated_tool_audit"] = generated_tool_audit(evidence)
+                observation = OptimizationObservation(state="completed", output=output, evidence=evidence)
+                trials.append(OptimizationCaseTrial(observation=observation, grade=grade))
+            # Equal scores leave the first observation as the representative.
+            assert trials[0].grade == trials[1].grade
+            results.append(OptimizationCaseResult(case=case, trials=tuple(trials),
+                observation=trials[0].observation, grade=trials[0].grade))
+        return OptimizationEvaluation(package_hash=package.content_hash, cases=tuple(results))
+
+    previous, candidate = await measure(7), await measure(30, missing_trace)
+    expected = missing_trace is None
+    selected, _ = AgentPackageOptimizer._select(previous, candidate, 0.01)
+    adaptive, _ = AgentPackageOptimizer._select_adaptive(previous, candidate, 0.01)
+    stable = AgentPackageOptimizer._at_target(candidate, OptimizationStoppingPolicy())
+    assert (selected, adaptive, stable) == (expected, expected, expected)
 
 
 def test_tool_generation_stays_inside_requested_scope_and_namespace():
