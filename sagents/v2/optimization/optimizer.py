@@ -8,6 +8,7 @@ import asyncio
 import inspect
 import json
 import re
+from collections.abc import Mapping
 from uuid import uuid4
 from pathlib import PurePosixPath
 from pathlib import Path
@@ -119,8 +120,11 @@ def _tool_audits_passed(result: OptimizationCaseResult) -> bool:
     # The lowest-scoring observation represents the case, but another trial
     # can fail its audit even when an external scorer gives it full credit.
     for sample in (result, *result.trials):
-        audit = sample.observation.evidence.get("generated_tool_audit")
-        if audit and not audit["passed"]:
+        evidence = sample.observation.evidence
+        if "generated_tool_audit" not in evidence:
+            continue
+        audit = evidence["generated_tool_audit"]
+        if not isinstance(audit, Mapping) or not audit.get("passed"):
             return False
     return True
 

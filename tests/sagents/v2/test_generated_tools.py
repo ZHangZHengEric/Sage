@@ -136,9 +136,8 @@ async def test_create_revise_reload_and_execute_real_tool():
     )
 
 
-@pytest.mark.asyncio
-@pytest.mark.parametrize("missing_trace", [None, 0, 1], ids=["complete", "first", "later"])
-async def test_every_repeat_needs_a_clean_audit_even_when_external_scores_tie(missing_trace):
+@pytest.fixture
+def measure_return_policy():
     original = bundle()
     name = "rsi_return_policy"
 
@@ -178,12 +177,45 @@ async def test_every_repeat_needs_a_clean_audit_even_when_external_scores_tie(mi
                 observation=trials[0].observation, grade=trials[0].grade))
         return OptimizationEvaluation(package_hash=package.content_hash, cases=tuple(results))
 
-    previous, candidate = await measure(7), await measure(30, missing_trace)
+    return measure
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("missing_trace", [None, 0, 1], ids=["complete", "first", "later"])
+async def test_every_repeat_needs_a_clean_audit_even_when_external_scores_tie(
+    measure_return_policy, missing_trace,
+):
+    previous = await measure_return_policy(7)
+    candidate = await measure_return_policy(30, missing_trace)
     expected = missing_trace is None
     selected, _ = AgentPackageOptimizer._select(previous, candidate, 0.01)
     adaptive, _ = AgentPackageOptimizer._select_adaptive(previous, candidate, 0.01)
     stable = AgentPackageOptimizer._at_target(candidate, OptimizationStoppingPolicy())
     assert (selected, adaptive, stable) == (expected, expected, expected)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("audit_state", ["absent", "missing-passed", "empty"])
+async def test_recorded_tool_audit_requires_a_verdict(measure_return_policy, audit_state):
+    previous = await measure_return_policy(7)
+    candidate = await measure_return_policy(30)
+    evidence = candidate.cases[1].trials[1].observation.evidence
+    if audit_state == "absent":
+        del evidence["generated_tool_audit"]
+    elif audit_state == "empty":
+        evidence["generated_tool_audit"].clear()
+    else:
+        del evidence["generated_tool_audit"]["passed"]
+
+    fixed = AgentPackageOptimizer._select(previous, candidate, 0.01)
+    adaptive = AgentPackageOptimizer._select_adaptive(previous, candidate, 0.01)
+    stable = AgentPackageOptimizer._at_target(candidate, OptimizationStoppingPolicy())
+    if audit_state == "absent":
+        assert fixed[0] and adaptive[0] and stable
+    else:
+        assert fixed == (False, "Generated-tool execution audit failed: validation")
+        assert adaptive == (False, "Generated-tool execution audit failed")
+        assert not stable
 
 
 def test_tool_generation_stays_inside_requested_scope_and_namespace():
