@@ -218,10 +218,19 @@ for a in ARMS:
 label = {(True, True): "both passed", (False, True): "candidate win",
          (True, False): "candidate loss", (False, False): "both failed"}
 print("paired trials:", dict(Counter(label[cells[k][ARMS[0]], cells[k][ARMS[1]]] for k in EXPECTED)))
+
+def pass_counts(t):
+    return tuple(sum(cells[t, tr, s][arm] for tr, s in TRIAL_SEEDS.items()) for arm in ARMS)
+
+changes = [(t, *pass_counts(t)) for t in TEST_TASKS]
+print("lost all-repeat pass:", [(t, b, c) for t, b, c in changes if b == 4 and c < 4])
+print("gained all-repeat pass:", [(t, b, c) for t, b, c in changes if b < 4 and c == 4])
 PY
 ```
 
 On the checked-in file, it prints `problems: none`, `test-baseline: pass^1 120/160 (75.000%), passed every repeat 23/40`, `test-candidate: pass^1 133/160 (83.125%), passed every repeat 26/40`, and `{'candidate win': 28, 'candidate loss': 15, 'both passed': 105, 'both failed': 12}`. Note that the separate `Default gpt-6.1-sol` reference row in the historical report is not stored in `tau-retail-rsi.json` and comes from the original experiment artifacts rather than this file. This check audits a saved historical evaluation only: it does not rerun τ-bench, establish an equal-budget comparison, or prove general RSI effectiveness.
+
+The task-level output shows why the all-repeat total alone is not enough. Six tasks newly passed every repeat, but three stopped doing so: task 27 went from 4/4 to 2/4, task 49 from 4/4 to 3/4, and task 60 from 4/4 to 0/4. The archive does not say which workflows are critical for your deployment. If a workflow must keep passing, define that requirement before you inspect the held-out results.
 
 ### Responsibilities of prompts, Skills, and tools
 

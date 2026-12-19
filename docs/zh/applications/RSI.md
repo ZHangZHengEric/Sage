@@ -216,10 +216,19 @@ for a in ARMS:
 label = {(True, True): "both passed", (False, True): "candidate win",
          (True, False): "candidate loss", (False, False): "both failed"}
 print("paired trials:", dict(Counter(label[cells[k][ARMS[0]], cells[k][ARMS[1]]] for k in EXPECTED)))
+
+def pass_counts(t):
+    return tuple(sum(cells[t, tr, s][arm] for tr, s in TRIAL_SEEDS.items()) for arm in ARMS)
+
+changes = [(t, *pass_counts(t)) for t in TEST_TASKS]
+print("lost all-repeat pass:", [(t, b, c) for t, b, c in changes if b == 4 and c < 4])
+print("gained all-repeat pass:", [(t, b, c) for t, b, c in changes if b < 4 and c == 4])
 PY
 ```
 
 在当前归档文件上运行会输出 `problems: none`、`test-baseline: pass^1 120/160 (75.000%), passed every repeat 23/40`、`test-candidate: pass^1 133/160 (83.125%), passed every repeat 26/40` 以及 `{'candidate win': 28, 'candidate loss': 15, 'both passed': 105, 'both failed': 12}`。需注意历史报告中单独列出的 `Default gpt-6.1-sol` 参考行并未保存在 `tau-retail-rsi.json` 中，因此无法由该文件重新计算。该检查仅用于审计已保存的历史评测记录，不会重新运行 τ-bench，也不能作为等预算对比或证明 RSI 普遍有效性的依据。
+
+逐题输出说明，不能只看全过任务总数。6 道题从未全过变为全过，同时 3 道题不再全过：任务 27 从 4/4 降到 2/4，任务 49 从 4/4 降到 3/4，任务 60 从 4/4 降到 0/4。归档并未标注哪些任务对你的部署属于关键流程。如果某个流程必须保持通过，应在查看留出集结果前定好门槛。
 
 ### 候选提示词、Skill 与工具的职责
 
