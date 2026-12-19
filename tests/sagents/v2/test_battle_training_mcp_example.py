@@ -1,4 +1,4 @@
-"""Exercise the battle.training MCP example through the real Sage bridge and MCP SDK transport.
+"""Exercise the keyless battle.training MCP example via Sage and the MCP SDK transport.
 
 All MCP traffic goes to an httpx.MockTransport; no live network calls.
 """
@@ -13,7 +13,6 @@ from mcp.client.streamable_http import streamablehttp_client
 from examples.v2 import battle_training_mcp as example
 from sagents.v2.contracts.errors import SageV2Error
 
-SECRET = "bt-test-secret-value"
 EMPTY_SCHEMA = {"type": "object", "properties": {}}
 MATCHES_SCHEMA = {
     "type": "object",
@@ -26,7 +25,6 @@ MATCHES_SCHEMA = {
 
 def _install(
     monkeypatch,
-    plugin_kwargs,
     *,
     tools=None,
     tool_error=False,
@@ -98,7 +96,7 @@ def _install(
     def transport(*args, **kwargs):
         return streamablehttp_client(*args, **kwargs, httpx_client_factory=client_factory)
 
-    plugin = example.create_plugin(**plugin_kwargs)
+    plugin = example.create_plugin()
     original_release = plugin.release_run
 
     async def release(run_id):
@@ -106,7 +104,7 @@ def _install(
         await original_release(run_id)
 
     monkeypatch.setattr(example, "streamablehttp_client", transport)
-    monkeypatch.setattr(example, "create_plugin", lambda api_key=None: plugin)
+    monkeypatch.setattr(example, "create_plugin", lambda: plugin)
     monkeypatch.setattr(plugin, "release_run", release)
     state["plugin"] = plugin
     return state
@@ -128,14 +126,15 @@ def _assert_cleaned_up(state):
 @pytest.mark.asyncio
 @pytest.mark.parametrize("tool_error", [False, True])
 async def test_keyless_mode_dispatch_and_cleanup(monkeypatch, capsys, tool_error):
-    monkeypatch.setenv("BATTLE_TRAINING_API_KEY", "must-not-be-read-by-run")
-    state = _install(monkeypatch, {}, tool_error=tool_error)
+    monkeypatch.setenv("BATTLE_TRAINING_API_KEY", "must-not-be-read-by-example")
+    state = _install(monkeypatch, tool_error=tool_error)
     if tool_error:
         with pytest.raises(RuntimeError, match="ladder snapshot"):
             await example.run(bot="house-starter", limit=5)
     else:
         await example.run(bot="house-starter", limit=5)
 
+    assert state["requests"]
     for request in state["requests"]:
         assert str(request.url) == example.ENDPOINT
         assert request.headers["User-Agent"] == example.USER_AGENT
@@ -156,34 +155,16 @@ async def test_keyless_mode_dispatch_and_cleanup(monkeypatch, capsys, tool_error
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("tool_error", [False, True])
-async def test_keyed_mode_sends_bearer_and_keeps_secret_out_of_output(
-    monkeypatch, capsys, tool_error,
-):
-    state = _install(monkeypatch, {"api_key": SECRET}, tool_error=tool_error)
-    assert state["plugin"].servers[0].url == example.ENDPOINT
-    error = None
-    try:
-        await example.run(api_key=SECRET)
-    except RuntimeError as exc:
-        error = str(exc)
-    assert (error is not None) == tool_error
-
-    assert state["requests"]
-    for request in state["requests"]:
-        assert str(request.url) == example.ENDPOINT
-        assert request.headers["Authorization"] == f"Bearer {SECRET}"
-        assert "X-API-Key" not in request.headers
-    captured = capsys.readouterr()
-    assert SECRET not in captured.out + captured.err
-    assert SECRET not in (error or "")
-    assert SECRET not in repr(state["plugin"].servers[0])
+async def test_default_run_skips_list_matches_and_cleans_up(monkeypatch):
+    state = _install(monkeypatch)
+    await example.run()
+    assert [c["name"] for c in _calls(state)] == ["list_ladders", "get_ladder"]
     _assert_cleaned_up(state)
 
 
 @pytest.mark.asyncio
 async def test_missing_tool_fails_and_cleans_up(monkeypatch):
-    state = _install(monkeypatch, {}, tools={"list_ladders": EMPTY_SCHEMA})
+    state = _install(monkeypatch, tools={"list_ladders": EMPTY_SCHEMA})
     with pytest.raises(RuntimeError, match=example.LADDER_TOOL):
         await example.run()
     assert [c["name"] for c in _calls(state)] == ["list_ladders"]
@@ -191,23 +172,21 @@ async def test_missing_tool_fails_and_cleans_up(monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_invalid_limit_rejected_before_network(monkeypatch):
-    state = _install(monkeypatch, {})
+@pytest.mark.parametrize("bad_limit", [0, -1, 201])
+async def test_invalid_limit_rejected_before_network(monkeypatch, bad_limit):
+    state = _install(monkeypatch)
     with pytest.raises(ValueError, match="between 1 and 200"):
-        await example.run(limit=0)
+        await example.run(limit=bad_limit)
     assert state["requests"] == []
 
 
-def test_create_plugin_redacts_optional_key():
-    assert example.create_plugin().servers[0].url == example.ENDPOINT
-    assert example.create_plugin().servers[0].api_key is None
-    keyed = example.create_plugin(SECRET).servers[0]
-    assert keyed.url == example.ENDPOINT
-    assert SECRET not in keyed.model_dump_json()
+def test_create_plugin_is_keyless():
+    server = example.create_plugin().servers[0]
+    assert server.url == example.ENDPOINT
+    assert server.api_key is None
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("plugin_kwargs", [{}, {"api_key": SECRET}])
 @pytest.mark.parametrize(
     ("failure", "surfaced"),
     [
@@ -217,20 +196,13 @@ def test_create_plugin_redacts_optional_key():
     ],
 )
 async def test_transport_or_initialization_failure_surfaces_and_cleans_up(
-    monkeypatch, capsys, plugin_kwargs, failure, surfaced,
+    monkeypatch, failure, surfaced,
 ):
     """A connection/initialization failure (not a tool-level isError) during discovery."""
-    state = _install(monkeypatch, plugin_kwargs, **failure)
-    with pytest.raises(SageV2Error, match=surfaced) as excinfo:
-        await example.run(
-            bot="house-starter",
-            limit=5,
-            api_key=plugin_kwargs.get("api_key"),
-        )
+    state = _install(monkeypatch, **failure)
+    with pytest.raises(SageV2Error, match=surfaced):
+        await example.run(bot="house-starter", limit=5)
 
     assert state["requests"], "the fixture server was never reached"
     assert _calls(state) == []
     _assert_cleaned_up(state)
-    captured = capsys.readouterr()
-    assert SECRET not in captured.out + captured.err
-    assert SECRET not in repr(excinfo.value)
