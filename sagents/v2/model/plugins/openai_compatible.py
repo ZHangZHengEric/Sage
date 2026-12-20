@@ -1197,6 +1197,12 @@ class OpenAICompatibleModelProvider:
         parts = [self._content_block(block) for block in message.content]
         if len(parts) == 1 and parts[0].get("type") == "text":
             value["content"] = parts[0]["text"]
+        elif not parts:
+            # Tool-call-only assistant turns have no content blocks. An empty
+            # parts array is rejected by several OpenAI-compatible providers
+            # (Moonshot/Kimi via gateways: "content parts is empty"); the
+            # wire-compatible encoding of "no content" is an empty string.
+            value["content"] = ""
         else:
             value["content"] = parts
         return value

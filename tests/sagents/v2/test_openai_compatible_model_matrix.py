@@ -1313,3 +1313,21 @@ async def test_sse_idle_deadline_tracks_model_progress(case):
             assert events == []
     assert body.closed
     assert "stream_idle_timeout_seconds" not in received_body
+
+
+async def test_tool_call_only_assistant_turn_encodes_content_as_empty_string():
+    # Several OpenAI-compatible providers (for example Moonshot/Kimi behind
+    # gateways) reject `"content": []` on assistant turns with
+    # "content parts is empty". The wire-compatible encoding of "no content"
+    # for a tool-call-only turn is an empty string.
+    stream = FakeStream((chunk(content="ok", finish="stop"),))
+    completions = FakeCompletions(stream=stream)
+    provider = OpenAICompatibleModelProvider(config(), client=FakeClient(completions))
+
+    events = [event async for event in provider.stream(request())]
+
+    assert events[-1].kind == ModelEventKind.COMPLETED
+    assistant_turn = completions.calls[0]["messages"][2]
+    assert assistant_turn["role"] == "assistant"
+    assert assistant_turn["content"] == ""
+    assert assistant_turn["tool_calls"][0]["id"] == "call_old"
