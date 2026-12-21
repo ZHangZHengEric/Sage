@@ -7,6 +7,7 @@ from pathlib import Path
 from app.v2.server.config.video_storage import VideoStorageProfile, parse_video_storage_profiles
 
 DEFAULT_JWT_SECRET = "dev-only-change-me-sage-server-jwt-secret"
+DEFAULT_RUN_EXPORT_MAX_BYTES = 128 << 20
 
 
 def _env(name: str, default: str = "") -> str:
@@ -42,6 +43,7 @@ class ServerSettings:
     redis_url: str | None = None
     session_store_plugin: str | None = None
     session_store_key_prefix: str | None = None
+    run_export_max_bytes: int = DEFAULT_RUN_EXPORT_MAX_BYTES
     session_cache_max_bytes: int | None = None
     scheduler_plugin: str = "sage.scheduler.ephemeral"
     release_id: str | None = None
@@ -112,6 +114,8 @@ class ServerSettings:
         if (len(self.jwt_secret.encode()) < 32 or self.jwt_secret == DEFAULT_JWT_SECRET
                 or self.jwt_secret.startswith("replace-with-")):
             raise ValueError("SAGE_SERVER_JWT_SECRET must be a private secret of at least 32 bytes")
+        if self.run_export_max_bytes <= 0:
+            raise ValueError("SAGE_SERVER_RUN_EXPORT_MAX_BYTES must be positive")
         if self.jwt_expire_hours <= 0:
             raise ValueError("SAGE_SERVER_JWT_EXPIRE_HOURS must be positive")
         if self.mysql_url and self.postgres_url:
@@ -287,6 +291,7 @@ class ServerSettings:
             redis_url=_env("SAGE_SERVER_REDIS_URL") or None,
             session_store_plugin=_env("SAGE_SERVER_SESSION_STORE_PLUGIN") or None,
             session_store_key_prefix=_env("SAGE_SERVER_SESSION_STORE_KEY_PREFIX") or None,
+            run_export_max_bytes=int(_env("SAGE_SERVER_RUN_EXPORT_MAX_BYTES", str(DEFAULT_RUN_EXPORT_MAX_BYTES))),
             session_cache_max_bytes=(
                 int(value) if (value := _env("SAGE_SERVER_SESSION_CACHE_MAX_BYTES")) else None
             ),

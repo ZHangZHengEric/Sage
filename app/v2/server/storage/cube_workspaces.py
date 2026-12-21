@@ -19,6 +19,9 @@ from sagents.v2.runtime.execution.sandbox.contracts import FileScanEntry
 from sagents.v2.runtime.execution.sandbox.plugins.cube import cube_volume_name
 from sagents.v2.runtime.execution.sandbox.plugins.cube.files import cube_file_call
 from app.v2.server.storage.downloads import (
+    ArchiveBytesExceeded,
+    ArchiveEntriesExceeded,
+    check_archive_limits,
     MAX_ARCHIVE_BYTES,
     MAX_ARCHIVE_ENTRIES,
     SnapshotChangedError,
@@ -134,6 +137,12 @@ class CubeWorkspaceStorage:
                 return cube_file_call(sandbox, "version", path,
                                       max_bytes=max_bytes, max_entries=max_entries,
                                       exclude_entry=exclude_root_entry)
+            except OverflowError as exc:
+                if str(exc) == "workspace exceeds byte limit":
+                    raise ArchiveBytesExceeded(str(exc)) from exc
+                if str(exc) == "too many workspace entries":
+                    raise ArchiveEntriesExceeded(str(exc)) from exc
+                raise
             except ValueError as exc:
                 if str(exc) == "workspace changed while inspecting contents":
                     raise SnapshotChangedError(str(exc)) from exc
@@ -190,23 +199,21 @@ class CubeWorkspaceStorage:
             entry = cube_file_call(sandbox, "stat", path.as_posix())
             if entry["is_file"]:
                 if entry["size"] > max_bytes:
-                    raise OverflowError("file is too large to download")
+                    raise ArchiveBytesExceeded("file is too large to download")
                 self._copy(sandbox, entry, output)
                 return path.name
             if file_only:
                 raise ValueError("workspace path must name a regular file")
-            entries = cube_file_call(
-                sandbox,
-                "walk",
-                path.as_posix(),
-                max_entries=max_entries,
-                exclude_entry=exclude_root_entry,
+            try:
+                entries = cube_file_call(
+                    sandbox, "walk", path.as_posix(), max_entries=max_entries,
+                    exclude_entry=exclude_root_entry,
+                )
+            except OverflowError as exc:
+                raise ArchiveEntriesExceeded(str(exc)) from exc
+            check_archive_limits(
+                len(entries) + 1, sum(row["size"] for row in entries), max_entries, max_bytes
             )
-            if (
-                len(entries) + 1 > max_entries
-                or sum(row["size"] for row in entries) > max_bytes
-            ):
-                raise OverflowError("directory is too large to archive")
             prefix = path.name or archive_name
             with ZipFile(output, "w", compression=ZIP_DEFLATED) as archive:
                 archive.writestr(prefix + "/", b"")

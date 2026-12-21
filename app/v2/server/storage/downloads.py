@@ -85,6 +85,21 @@ def list_directory(root: Path, value: str) -> list[dict]:
         return sorted(items, key=lambda item: (not item["is_directory"], item["name"].casefold()))
 
 
+class ArchiveBytesExceeded(OverflowError):
+    """The sum of included regular file sizes exceeds the archive budget."""
+
+
+class ArchiveEntriesExceeded(OverflowError):
+    """The file and directory count exceeds the archive budget."""
+
+
+def check_archive_limits(entries: int, size: int, max_entries: int, max_bytes: int):
+    if entries > max_entries:
+        raise ArchiveEntriesExceeded("too many workspace entries")
+    if size > max_bytes:
+        raise ArchiveBytesExceeded("workspace exceeds byte limit")
+
+
 class SnapshotChangedError(ValueError):
     """The workspace changed while a download was being assembled."""
 
@@ -110,13 +125,13 @@ def workspace_version(root: Path, value: str, *, max_bytes: int = MAX_ARCHIVE_BY
         opened = os.fstat(fd)
         scanned[0] += 1
         if scanned[0] > max_entries:
-            raise OverflowError("directory is too large to inspect")
+            raise ArchiveEntriesExceeded("too many workspace entries")
         result = {prefix: signature(opened)}
         if stat.S_ISDIR(opened.st_mode):
             if hashing:
                 total[0] += 1
                 if total[0] > max_entries:
-                    raise OverflowError("directory is too large to inspect")
+                    raise ArchiveEntriesExceeded("too many workspace entries")
             for name in sorted(os.listdir(fd)):
                 if name == excluded:
                     continue
@@ -131,8 +146,7 @@ def workspace_version(root: Path, value: str, *, max_bytes: int = MAX_ARCHIVE_BY
         elif hashing:
             total[0] += 1
             total[1] += opened.st_size
-            if total[0] > max_entries or total[1] > max_bytes:
-                raise OverflowError("directory is too large to inspect")
+            check_archive_limits(total[0], total[1], max_entries, max_bytes)
             digest = hashlib.sha256()
             remaining = opened.st_size
             with os.fdopen(os.dup(fd), "rb") as source:
@@ -175,7 +189,7 @@ def prepare_download(root: Path, value: str, *, archive_name: str = "workspace",
                 raise ValueError("workspace path must name a regular file")
             if stat.S_ISREG(opened.st_mode):
                 if opened.st_size > max_bytes:
-                    raise OverflowError("file is too large to download")
+                    raise ArchiveBytesExceeded("file is too large to download")
                 with os.fdopen(os.dup(fd), "rb") as source:
                     remaining = opened.st_size
                     while remaining:
@@ -210,7 +224,7 @@ def _archive_directory(fd: int, archive: ZipFile, prefix: str, total: list[int],
                        exclude_entry: str | None = None):
     total[0] += 1
     if total[0] > max_entries:
-        raise OverflowError("directory is too large to archive")
+        raise ArchiveEntriesExceeded("too many workspace entries")
     archive.writestr(f"{prefix}/", b"")
     with os.scandir(fd) as entries:
         for entry in entries:
@@ -229,8 +243,7 @@ def _archive_directory(fd: int, archive: ZipFile, prefix: str, total: list[int],
                 elif stat.S_ISREG(opened.st_mode):
                     total[0] += 1
                     total[1] += opened.st_size
-                    if total[0] > max_entries or total[1] > max_bytes:
-                        raise OverflowError("directory is too large to archive")
+                    check_archive_limits(total[0], total[1], max_entries, max_bytes)
                     with os.fdopen(os.dup(child), "rb") as source, archive.open(name, "w") as target:
                         # Reject files changed during this snapshot; the caller
                         # may retry after the Agent finishes writing.

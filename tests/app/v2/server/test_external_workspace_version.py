@@ -292,12 +292,15 @@ def test_cube_workspace_version_preserves_quotas_and_symlink_boundary(tmp_path):
     outside = tmp_path / "secret.txt"
     outside.write_bytes(b"private")
     (root / "project" / "secret-link").symlink_to(outside)
+    (root / "project" / "hard-link").hardlink_to(outside)
     assert backend.workspace_version("tenant-a", "agent", "project") == baseline
     with pytest.raises(OSError):
         backend.workspace_version("tenant-a", "agent", "project/secret-link")
-    for limits in ({"max_bytes": 4}, {"max_entries": 1}):
-        with pytest.raises(OverflowError):
-            backend.workspace_version("tenant-a", "agent", "project", **limits)
+    for operation in (backend.workspace_version, backend.prepare_download):
+        with pytest.raises(downloads.ArchiveBytesExceeded):
+            operation("tenant-a", "agent", "project", max_bytes=4)
+        with pytest.raises(downloads.ArchiveEntriesExceeded):
+            operation("tenant-a", "agent", "project", max_entries=1)
     assert all(sandbox.killed for sandbox in client.created)
 
 
@@ -600,3 +603,88 @@ def test_file_lookup_bounds_retries_and_records_failed_stage(tmp_path, monkeypat
             assert all(r.request_id == "files-retry" and r.run_id == "run-a"
                        and r.attributes["stage"] == "find_client_run"
                        and "conflict:" in r.attributes["source"] for r in records)
+
+
+def test_run_export_max_bytes_setting(monkeypatch):
+    from app.v2.server.config.settings import ServerSettings
+
+    monkeypatch.setenv("SAGE_SERVER_MYSQL_URL", "mysql://test@localhost/test")
+    monkeypatch.setenv("SAGE_SERVER_JWT_SECRET", "test" * 12)
+    monkeypatch.delenv("SAGE_SERVER_RUN_EXPORT_MAX_BYTES", raising=False)
+    assert ServerSettings.from_env().run_export_max_bytes == 128 << 20
+    monkeypatch.setenv("SAGE_SERVER_RUN_EXPORT_MAX_BYTES", "44360319")
+    assert ServerSettings.from_env().run_export_max_bytes == 44360319
+    for invalid in ("0", "-1", "128MiB"):
+        monkeypatch.setenv("SAGE_SERVER_RUN_EXPORT_MAX_BYTES", invalid)
+        with pytest.raises(ValueError):
+            ServerSettings.from_env()
+
+
+@pytest.mark.timeout(30)
+def test_run_export_shared_raw_limit_and_entry_count(tmp_path):
+    from io import BytesIO
+    from zipfile import ZipFile
+
+    host = make_host(tmp_path)
+    host.settings = replace(host.settings, log_directory=str(tmp_path / "logs"), run_export_max_bytes=7)
+    with TestClient(create_app(host)) as client:
+        setup_agent(client)
+        agent = client.headers["SAGE-AGENT-ID"]
+        assert _run(client, agent).status_code == 200
+        root = host.paths.workspace_path("tenant-a", agent) / "projects" / "site"
+        (root / "nested" / "user-uploads").mkdir(parents=True)
+        (root / "user-uploads").mkdir()
+        (root / "user-uploads" / "excluded").write_bytes(b"not exported")
+        (root / "nested" / "user-uploads" / "keep").write_bytes(b"123")
+        page = root / "index.html"
+        page.write_bytes(b"4567")
+        base = f"/api/agents/{agent}/runs/thread-a/run-a/files"
+        params = {"exclude": "user-uploads"}
+        urls = (base, base + "/version")
+        for url in urls:
+            assert client.get(url, headers=_headers("tenant-b")).status_code == 404
+            assert client.get(url, headers=_headers(), params={"exclude": "x/y"}).status_code == 422
+            assert client.get(url, headers=_headers()).status_code == 413
+        version = client.get(urls[1], headers=_headers(), params=params).json()["data"]
+        assert (version["bytes"], version["files"]) == (7, 2)
+        with ZipFile(BytesIO(client.get(base, headers=_headers(), params=params).content)) as archive:
+            assert sorted(archive.read(e) for e in archive.infolist() if not e.is_dir()) == [b"123", b"4567"]
+
+        def assert_limit(detail):
+            for url in urls:
+                response = client.get(url, headers=_headers(), params=params)
+                assert response.status_code == 413
+                assert response.json()["error_detail"] == detail
+                assert response.json()["data"] == {"max_bytes": 7, "max_entries": 512}
+
+        page.write_bytes(b"45678")
+        assert_limit("run.export_too_large")
+        page.write_bytes(b"")
+        for index in range(508):
+            (root / f"empty-{index}").touch()
+        assert_limit("run.export_too_many_entries")
+
+
+def test_run_export_default_limit_counts_uncompressed_bytes(tmp_path):
+    host = make_host(tmp_path)
+    host.settings = replace(host.settings, log_directory=str(tmp_path / "logs"))
+    with TestClient(create_app(host)) as client:
+        setup_agent(client)
+        agent = client.headers["SAGE-AGENT-ID"]
+        assert _run(client, agent).status_code == 200
+        project = host.paths.workspace_path("tenant-a", agent) / "projects" / "site"
+        project.mkdir(parents=True, exist_ok=True)
+        endpoint = f"/api/agents/{agent}/runs/thread-a/run-a/files"
+        # Sparse, highly compressible files exercise the raw byte limit independently of ZIP size.
+        with (project / "clip.mp4").open("wb") as clip:
+            clip.truncate(44_360_319)
+        version = client.get(endpoint + "/version", headers=_headers())
+        assert version.json()["data"]["bytes"] == 44_360_319
+        assert client.get(endpoint, headers=_headers()).status_code == 200
+        with (project / "second.mp4").open("wb") as clip:
+            clip.truncate((128 << 20) + 1 - 44_360_319)
+        for suffix in ("", "/version"):
+            response = client.get(endpoint + suffix, headers=_headers())
+            assert response.status_code == 413
+            assert response.json()["error_detail"] == "run.export_too_large"
+            assert response.json()["data"]["max_bytes"] == 134217728

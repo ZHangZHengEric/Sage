@@ -58,15 +58,17 @@ parent: API
 
 Agent API Key 可选择所绑定 Agent 的任一租户工作区。调用方后端须保管密钥，根据已认证且获授权的用户身份生成 `SAGE-TENANT-ID`，并丢弃客户端传入的同名请求头。重复的租户请求头返回 422。
 
-`GET /api/agents/{agent_id}/runs/{thread_id}/{run_id}/files?exclude=uploads` 可选排除 Run 工作区归档根下的一个条目；更深层的同名条目仍保留。剩余归档沿用 32 MiB 和 512 个条目的限制。
+`GET /api/agents/{agent_id}/runs/{thread_id}/{run_id}/files?exclude=uploads` 可选排除 Run 工作区归档根下的一个条目；更深层的同名条目仍保留。下载和版本查询共用 `SAGE_SERVER_RUN_EXPORT_MAX_BYTES`，取正整数字节数，默认 134217728（128 MiB）。按排除后普通文件的原始字节总和计量，ZIP 压缩率不影响限额。最多 512 个条目，包含根目录和子目录。
 
-`GET /api/agents/{agent_id}/runs/{thread_id}/{run_id}/files/version?exclude=uploads` 沿用文件下载的Agent Key与租户鉴权，返回 `{code:0,data:{version,files,bytes}}`。`version` 为64位小写SHA-256：按相对路径排序，依次写入路径UTF-8、NUL及文件原始字节的32字节SHA-256摘要，再计算总摘要；时间戳不作为内容身份，空目录不影响版本。单个顶层exclude、符号链接处理、32MiB与512条目限制沿用下载规则。worker只哈希，不创建ZIP；Cube在绑定卷内部计算，仅返回元数据。哈希前后均按持久化受理序号核对准确的最新Run，不以墙上时间判断先后；旧Run返回409、并发写入503、超额413、文件缺失404、存储不支持501，不回退下载ZIP。客户端须用相同算法验证下载快照，版本不一致时拒绝缓存派生结果。
+超限返回 HTTP 413，响应中 `code` 为 413，`error_detail` 为 `run.export_too_large`（原始字节超限）或 `run.export_too_many_entries`（条目超限）。`data.max_bytes` 和 `data.max_entries` 给出当前上限。
+
+`GET /api/agents/{agent_id}/runs/{thread_id}/{run_id}/files/version?exclude=uploads` 沿用文件下载的Agent Key与租户鉴权，返回 `{code:0,data:{version,files,bytes}}`。`version` 为64位小写SHA-256：按相对路径排序，依次写入路径UTF-8、NUL及文件原始字节的32字节SHA-256摘要，再计算总摘要；时间戳不作为内容身份，空目录不影响版本。单个顶层exclude、符号链接处理、原始字节和条目限制沿用下载规则。worker只哈希，不创建ZIP；Cube在绑定卷内部计算，仅返回元数据。哈希前后均按持久化受理序号核对准确的最新Run，不以墙上时间判断先后；旧Run返回409、并发写入503、超额413、文件缺失404、存储不支持501，不回退下载ZIP。客户端须用相同算法验证下载快照，版本不一致时拒绝缓存派生结果。
 
 `POST /api/agents/{agent_id}/runs?workspace_path=...` 接收 AG-UI 请求，并可用 `runtimeContext` 为本次运行提供上下文，不改写共享配置。运行读取、回复、取消和文件下载都以准确的 `thread_id`、`run_id` 定位，并核对归属；交互回复还需匹配交互 ID 和预期修订号。
 
 `GET /api/agents/{agent_id}/runs/{thread_id}/{run_id}/recover` 使用具有 `a2a:read` 权限的 Agent Key 和原租户订阅已有 Run。`text/event-stream` 响应先补发最近最多 100 条工具事件，再发送当前 Run 状态并持续推送新事件。每条 JSON 数据包含 `agentId`、`threadId`、`runId` 和 `state`，工具事件另含 `toolCallId` 和 `toolName`。重连时将本接口最后收到的 SSE `id` 放入 `Last-Event-ID` 请求头即可续传。续传跳过已被恢复的历史暂停。Run 进入 `completed`、`failed`、`cancelled` 或 `suspended`（等待恢复）时，流发送对应状态后关闭。订阅只读取已记录的事件。
 
-文件下载读取运行绑定的工作目录快照，上限 32 MiB、512 项；旧运行目录已被同会话的新运行替代时返回 409，打包期间文件变化可能返回 503。调用方应核对产物与运行身份；Sage 不解释下游业务清单或执行客户项目构建。
+文件下载读取运行绑定的工作目录快照，适用上述导出限制。旧运行目录已被同会话的新运行替代时返回 409，打包期间文件变化可能返回 503。调用方应核对产物与运行身份；Sage 不解释下游业务清单或执行客户项目构建。
 
 `GET /api/agents/{agent_id}/sessions/{session_id}/missing-history-images` 返回已授权 Session 中旧版 WishSeen 用户图片缺失的媒体 ID，结果去重，扫描截止首次读取的会话序号上限。仅识别数字租户及 `wishseen_w_<32 位小写十六进制>` 会话。Run 的 `workspace_path=projects/w_<id>` 匹配时，从 `user-uploads/feedback` 中读取已有文件，仅在最终模型请求里替换对应签名图片 URL；缺失文件替换为文本提示。不下载签名 URL、不跟随符号链接，也不改写规范历史或摘要检查点。
 

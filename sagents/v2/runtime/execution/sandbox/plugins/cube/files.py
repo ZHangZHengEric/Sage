@@ -77,8 +77,9 @@ def content_version(fd):
                 if total[0] > request["max_entries"]: raise OverflowError("too many workspace entries")
             for name in sorted(os.listdir(fd)):
                 if name == excluded: continue
-                info = os.stat(name, dir_fd=fd, follow_symlinks=False)
-                if not (stat.S_ISREG(info.st_mode) or stat.S_ISDIR(info.st_mode)): continue
+                # Match the archive walk's exclusions before counting entries.
+                try: info(fd, name, name)
+                except PermissionError: continue
                 child = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK, dir_fd=fd)
                 try: found.update(scan(child, prefix + "/" + name, hashing))
                 finally: os.close(child)
@@ -86,8 +87,9 @@ def content_version(fd):
             if opened.st_nlink != 1: raise PermissionError("hard-linked file is not allowed")
             total[0] += 1
             total[1] += opened.st_size
-            if total[0] > request["max_entries"] or total[1] > request["max_bytes"]:
-                raise OverflowError("workspace exceeds content version quota")
+            if total[0] > request["max_entries"]: raise OverflowError("too many workspace entries")
+            if total[1] > request["max_bytes"]:
+                raise OverflowError("workspace exceeds byte limit")
             digest, remaining = hashlib.sha256(), opened.st_size
             with os.fdopen(os.dup(fd), "rb") as source:
                 while remaining:

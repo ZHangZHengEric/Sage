@@ -35,7 +35,7 @@ from app.v2.server.routers.deps import (
     PackageDep,
 )
 from app.v2.server.routers.files import download_response, file_operation
-from app.v2.server.routers.render import error_response, success
+from app.v2.server.routers.render import error_payload, error_response, success
 from app.v2.server.routers.schemas.common import AUTH_ERRORS, VALIDATION_ERRORS, ApiResponse, ErrorBody
 from app.v2.server.routers.schemas.conversations import (
     AgentRunBody,
@@ -46,7 +46,10 @@ from app.v2.server.routers.schemas.conversations import (
     ThreadCancelBody,
     ThreadSteerBody,
 )
-from app.v2.server.storage.downloads import SnapshotChangedError, prepare_download, prepare_session_export, workspace_version
+from app.v2.server.storage.downloads import (
+    ArchiveBytesExceeded, ArchiveEntriesExceeded, SnapshotChangedError,
+    prepare_download, prepare_session_export, workspace_version,
+)
 from app.v2.server.storage.external_workspaces import (
     MAX_AUDIO_FILE_BYTES,
     MAX_BINARY_BYTES,
@@ -1030,10 +1033,10 @@ async def cancel_run(thread_id: str, run_id: str, caller: CallerDep,
     return success(result)
 
 
-@external_router.get("/runs/{thread_id}/{run_id}/files/version")
-async def get_run_files_version(thread_id: str, run_id: str, caller: CallerDep,
-                                service: ConversationDep, host: HostDep,
-                                exclude: str | None = Query(default=None, max_length=255)):
+_RUN_EXPORT_MAX_ENTRIES = 512
+
+
+async def _run_files(thread_id, run_id, caller, service, host, exclude, *, version_only: bool):
     if exclude is not None:
         try:
             if len(workspace_parts(exclude)) != 1:
@@ -1044,59 +1047,63 @@ async def get_run_files_version(thread_id: str, run_id: str, caller: CallerDep,
         service, tenant_id=caller.tenant_id, agent_id=caller.agent_id,
         thread_id=thread_id, run_id=run_id,
     )
-    if host.workspace_storage is not None:
-        operation = getattr(host.workspace_storage, "workspace_version", None)
+    storage = host.workspace_storage
+    if storage is None:
+        operation = workspace_version if version_only else prepare_download
+        args = (host.paths.workspace_path(caller.tenant_id, caller.agent_id), directory)
+    else:
+        operation = getattr(storage, "workspace_version", None) if version_only else storage.prepare_download
         if operation is None:
             raise HTTPException(501, "workspace content versions are not supported")
-        version = await file_operation(operation, caller.tenant_id, caller.agent_id, directory,
-                                       max_bytes=32 << 20, max_entries=512,
-                                       exclude_root_entry=exclude)
-    else:
-        root = host.paths.workspace_path(caller.tenant_id, caller.agent_id)
-        version = await file_operation(workspace_version, root, directory,
-                                       max_bytes=32 << 20, max_entries=512,
-                                       exclude_root_entry=exclude)
-    # Admission may have advanced while bytes were being read.
-    await access.current_run_workspace(
-        service, tenant_id=caller.tenant_id, agent_id=caller.agent_id,
-        thread_id=thread_id, run_id=run_id, expected_directory=directory,
-    )
-    return success(version)
+        args = (caller.tenant_id, caller.agent_id, directory)
+
+    max_bytes = host.settings.run_export_max_bytes
+    try:
+        result = await file_operation(
+            operation, *args, max_bytes=max_bytes, max_entries=_RUN_EXPORT_MAX_ENTRIES,
+            exclude_root_entry=exclude,
+        )
+    except HTTPException as exc:
+        if exc.status_code != 413:
+            raise
+        if isinstance(exc.__cause__, ArchiveBytesExceeded):
+            code = "run.export_too_large"
+            message = f"Run export exceeds {max_bytes} uncompressed bytes"
+        elif isinstance(exc.__cause__, ArchiveEntriesExceeded):
+            code = "run.export_too_many_entries"
+            message = f"Run export exceeds {_RUN_EXPORT_MAX_ENTRIES} entries"
+        else:
+            raise
+        body = error_payload(status_code=413, message=message, detail=code)
+        body["data"] = {"max_bytes": max_bytes, "max_entries": _RUN_EXPORT_MAX_ENTRIES}
+        return JSONResponse(status_code=413, content=body)
+
+    try:
+        # Admission may advance during either hashing or ZIP creation.
+        await access.current_run_workspace(
+            service, tenant_id=caller.tenant_id, agent_id=caller.agent_id,
+            thread_id=thread_id, run_id=run_id, expected_directory=directory,
+        )
+    except BaseException:
+        if not version_only:
+            result[0].close()
+        raise
+    return success(result) if version_only else download_response(result)
+
+
+@external_router.get("/runs/{thread_id}/{run_id}/files/version")
+async def get_run_files_version(thread_id: str, run_id: str, caller: CallerDep,
+                                service: ConversationDep, host: HostDep,
+                                exclude: str | None = Query(default=None, max_length=255)):
+    return await _run_files(thread_id, run_id, caller, service, host, exclude, version_only=True)
 
 
 @external_router.get("/runs/{thread_id}/{run_id}/files")
 async def download_run_files(thread_id: str, run_id: str, caller: CallerDep,
                              service: ConversationDep, host: HostDep,
                              exclude: str | None = Query(default=None, max_length=255)):
-    if exclude is not None:
-        try:
-            if len(workspace_parts(exclude)) != 1:
-                raise ValueError("not a top-level entry")
-        except ValueError as exc:
-            raise HTTPException(status_code=422, detail="invalid archive exclusion") from exc
-    directory = await access.current_run_workspace(
-        service, tenant_id=caller.tenant_id, agent_id=caller.agent_id,
-        thread_id=thread_id, run_id=run_id,
-    )
-    if host.workspace_storage is not None:
-        prepared = await file_operation(host.workspace_storage.prepare_download,
-            caller.tenant_id, caller.agent_id, directory, max_bytes=32 << 20, max_entries=512,
-            exclude_root_entry=exclude)
-    else:
-        root = host.paths.workspace_path(caller.tenant_id, caller.agent_id)
-        prepared = await file_operation(prepare_download, root, directory,
-                                        max_bytes=32 << 20, max_entries=512,
-                                        exclude_root_entry=exclude)
-    try:
-        # A newer run may have started while the archive was being built.
-        await access.current_run_workspace(
-            service, tenant_id=caller.tenant_id, agent_id=caller.agent_id,
-            thread_id=thread_id, run_id=run_id, expected_directory=directory,
-        )
-    except BaseException:
-        prepared[0].close()
-        raise
-    return download_response(prepared)
+    return await _run_files(thread_id, run_id, caller, service, host, exclude, version_only=False)
+
 
 router = APIRouter()
 router.include_router(agent_router)
