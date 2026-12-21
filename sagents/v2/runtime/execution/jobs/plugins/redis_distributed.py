@@ -14,6 +14,7 @@ from contextlib import nullcontext
 from datetime import datetime, timezone
 import hashlib
 import json
+import logging
 import uuid
 
 from sagents.v2.contracts.common import new_id
@@ -521,7 +522,44 @@ class RedisDistributedJobRuntime(JobRuntimeState):
             # Do not regain ownership after a failed write; readers expire this lease.
             return
 
+    async def _retry_read(self, job_id, operation, read):
+        # Never wrap admission, runner execution, cancellation or publication.
+        from redis.exceptions import AuthenticationError, AuthorizationError, ConnectionError, TimeoutError
+
+        delays = (0.1, 0.3, 0.9)
+        for attempt in range(len(delays) + 1):
+            try:
+                return await read()
+            except (AuthenticationError, AuthorizationError):
+                raise
+            except (TimeoutError, ConnectionError) as exc:
+                if attempt == len(delays):
+                    code = "job.redis_read_timeout" if isinstance(exc, TimeoutError) else "job.redis_connection_failed"
+                    raise SageV2Error(RuntimeErrorInfo(
+                        code=code, category=ErrorCategory.PROVIDER_TRANSIENT,
+                        message=f"Redis {operation} failed for Job {job_id} after {attempt + 1} attempts",
+                        metadata={"job_id": job_id, "operation": operation, "attempts": attempt + 1},
+                    )) from exc
+                logging.getLogger(__name__).warning(
+                    "Retrying Redis Job %s for %s after %s (retry %d)",
+                    operation, job_id, type(exc).__name__, attempt + 1,
+                )
+                await asyncio.sleep(delays[attempt])
+
+    async def find_job_id(self, *, owner_run_id, kind, idempotency_key):
+        """Cold reconciliation only. A missing record never authorizes submission."""
+        redis = await self._client()
+        raw = await redis.get(self.key_prefix + ":state")
+        if not raw:
+            return None
+        return next((row["job_id"] for row in json.loads(raw)["rows"].values()
+                     if row["owner_run_id"] == owner_run_id and row["kind"] == kind
+                     and row["spec"]["idempotency_key"] == idempotency_key), None)
+
     async def inspect(self, job_id):
+        return await self._retry_read(job_id, "inspect", lambda: self._inspect_once(job_id))
+
+    async def _inspect_once(self, job_id):
         redis = await self._client()
         # The matching prefix rejects stale projections after a legacy writer
         # reserializes the canonical registry with its original sorted keys.
@@ -575,7 +613,13 @@ class RedisDistributedJobRuntime(JobRuntimeState):
     async def read_output(self, cursor, *, max_bytes=65536):
         if max_bytes < 1:
             raise ValueError("max_bytes must be positive")
-        snapshot = await self.inspect(cursor.job_id)
+        return await self._retry_read(
+            cursor.job_id, "read_output", lambda: self._read_output_once(cursor, max_bytes)
+        )
+
+    async def _read_output_once(self, cursor, max_bytes):
+        # One budget for the entire page, including its snapshot.
+        snapshot = await self._inspect_once(cursor.job_id)
         stop = snapshot.output_cursor.offset
         if cursor.offset >= stop:
             return ()

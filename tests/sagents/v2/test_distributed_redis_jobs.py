@@ -753,3 +753,172 @@ async def test_incremental_output_can_be_read_from_v1_registry(jobs_pair):
     assert row["state"] == "completed" and row["output_truncated"]
     assert row["output_cursor"]["offset"] == 8 and row["chunks"] == 3
     assert (await output(second, handle.job_id, offset=2))[1] == b"cdefgh"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("fault", ["timeout", "connection", "persistent", "reconcile"])
+async def test_shell_job_read_recovery_through_agent(jobs_pair, tmp_path, monkeypatch, fault):
+    from redis.exceptions import ConnectionError, TimeoutError
+    from sagents.v2.agent import AgentLoopEngine
+    from sagents.v2.contracts.run_state import RunState
+    from sagents.v2.model import ModelResponse, ModelStreamEvent, ModelToolCall
+    from sagents.v2.testing.plugins.scripted_model import ScriptedModelProvider, ScriptedModelStep
+    from sagents.v2.testing.runtime import ephemeral_runtime
+    from tests.sagents.v2.test_mcp_agent_recovery import CONTEXT, POLICY, start, step
+    from tests.sagents.v2.test_official_tool_provider_matrix import plugin_for
+
+    runtime = ephemeral_runtime()
+    handle = await start(runtime)
+    plugin = await plugin_for(tmp_path, run_id=handle.run_id)
+    jobs, observer = jobs_pair(None, lease_seconds=10)
+    plugin.runtime.bind_job_runtime(jobs)
+    submit = AsyncMock(wraps=jobs.submit)
+    monkeypatch.setattr(jobs, "submit", submit)
+    release = asyncio.Event()
+
+    async def process(*args, **kwargs):
+        await release.wait()
+        return SimpleNamespace(stdout=b"saved", stderr=b"diagnostic", exit_code=1)
+
+    run = AsyncMock(side_effect=process)
+    monkeypatch.setattr(plugin.runtime.sandbox.process, "run", run)
+    inspect_once = jobs._inspect_once
+    reads = []
+
+    async def inspect(job_id):
+        reads.append(job_id)
+        # Authorization succeeds. Fail while wait() polls the already submitted Job.
+        if len(reads) == 2:
+            release.set()
+        if len(reads) > 1 and (
+            len(reads) == 2 or fault == "persistent" or (fault == "reconcile" and len(reads) <= 5)
+        ):
+            raise (ConnectionError if fault == "connection" else TimeoutError)("read")
+        return await inspect_once(job_id)
+
+    monkeypatch.setattr(jobs, "_inspect_once", inspect)
+    request = ModelToolCall(tool_call_id="shell", name="execute_shell_command",
+                            arguments={"command": "exit 1", "block_until_ms": 5000})
+    model = ScriptedModelProvider((ScriptedModelStep(events=(ModelStreamEvent(
+        kind="completed", response=ModelResponse(response_id="first", text="",
+        tool_calls=(request,), finish_reason="tool_calls")),)), step(key="done")))
+    loop = AgentLoopEngine(runtime=runtime, model=model, tool_catalog=plugin.catalog,
+                           tool_executor=plugin.executor, tool_policy=POLICY)
+    result = await loop.execute(handle.run_id, CONTEXT)
+    events = await runtime.session_store.read_events(handle.run_id)
+    submit.assert_awaited_once()
+    run.assert_awaited_once()
+    assert len(set(reads)) == 1
+    job_id = reads[0]
+    assert (await observer.inspect(job_id)).exit_code == 1
+    unknown = [e.data for e in events if e.type == "tool.call.unknown"]
+    if fault in ("persistent", "reconcile"):
+        assert unknown[0].error.metadata["job_id"] == job_id
+        assert unknown[0].error.metadata["attempts"] == 4
+        assert unknown[0].error.category == "uncertain_side_effect"
+    else:
+        assert not unknown
+    if fault == "persistent":
+        assert result.state == RunState.FAILED
+        assert events[-1].data.error.code == "tool.outcome_unverified"
+        monkeypatch.setattr(jobs, "_inspect_once", inspect_once)
+        receipt = await plugin.runtime.await_shell(job_id, block_until_ms=0)
+    else:
+        assert result.state == RunState.COMPLETED
+        assert not any(e.type == "run.failed" for e in events)
+        event_type = "tool.call.reconciled" if fault == "reconcile" else "tool.call.succeeded"
+        item_id = next(e.data.result_item_id for e in events if e.type == event_type)
+        item = next(e.data.item for e in events if e.type == "item.completed" and e.item_id == item_id)
+        receipt = item.data.content[0].value
+    assert receipt["status"] == "completed" and receipt["success"] is False
+    assert receipt["exit_code"] == 1 and receipt["task_id"] == job_id
+    assert receipt["stdout"] == "saved" and receipt["stderr"] == "diagnostic"
+    run.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_shell_wait_deadline_and_redis_output_retry(jobs_pair, tmp_path, monkeypatch):
+    from redis.exceptions import TimeoutError
+    from tests.sagents.v2.test_official_tool_provider_matrix import plugin_for
+
+    finish = asyncio.Event()
+    stdout = b"x" * 65537
+
+    async def runner(spec, emit, cancelled):
+        await finish.wait()
+        await emit("stdout", stdout)
+        await emit("stderr", b"warning")
+        return JobCompletion(exit_code=0)
+
+    jobs, reader = jobs_pair(runner)
+    handle = await jobs.submit(spec())
+    plugin = await plugin_for(tmp_path, run_id="run-a")
+    plugin.runtime.bind_job_runtime(reader)
+    running = await plugin.runtime.await_shell(handle.job_id, block_until_ms=1)
+    assert running["status"] == "running" and running["task_id"] == handle.job_id
+    finish.set()
+    await jobs.wait(handle.job_id)
+    original = reader._redis.lrange
+    calls = []
+
+    async def flaky_range(*args):
+        calls.append(args)
+        if len(calls) == 1:
+            raise TimeoutError("read interrupted after stdout")
+        return await original(*args)
+
+    monkeypatch.setattr(reader._redis, "lrange", flaky_range)
+    result = await plugin.runtime.await_shell(handle.job_id, block_until_ms=0, pattern="warning")
+    assert len(calls) == 2 and calls[0] == calls[1]
+    assert result["success"] and result["pattern_matched"]
+    assert result["stdout"] == stdout.decode() and result["stderr"] == "warning"
+    await reader._redis.delete(reader._output_key(handle.job_id))
+    with pytest.raises(SageV2Error) as missing:
+        await plugin.runtime.await_shell(handle.job_id, block_until_ms=0)
+    assert missing.value.info.code == "job.output_missing"
+
+
+@pytest.mark.asyncio
+async def test_shell_command_runs_once_when_redis_inspect_pipeline_times_out(
+    jobs_pair, tmp_path, monkeypatch,
+):
+    import os
+    from redis.exceptions import TimeoutError
+    from tests.sagents.v2.test_official_tool_provider_matrix import CONTEXT, call, plugin_for
+
+    if os.environ.get("GITHUB_ACTIONS") == "true":
+        pytest.skip("CI does not run Linux sandbox process checks")
+    jobs, _ = jobs_pair(None, lease_seconds=10)
+    plugin = await plugin_for(tmp_path)
+    plugin.runtime.bind_job_runtime(jobs)
+    pipeline = jobs._redis.pipeline
+    failures = []
+
+    def flaky_pipeline(*args, **kwargs):
+        pipe = pipeline(*args, **kwargs)
+        execute = pipe.execute
+
+        async def execute_once(*args, **kwargs):
+            commands = [command[0][0] for command in pipe.command_stack]
+            result = await execute(*args, **kwargs)
+            if commands == ["GETRANGE", "HMGET", "TIME"] and not failures:
+                failures.append(commands)
+                raise TimeoutError("Timeout reading Redis pipeline reply")
+            return result
+
+        pipe.execute = execute_once
+        return pipe
+
+    monkeypatch.setattr(jobs._redis, "pipeline", flaky_pipeline)
+    try:
+        result = await plugin.executor.execute(call("execute_shell_command", {
+            "command": "printf x >> attempts; printf saved; printf diagnostic >&2; exit 1",
+            "block_until_ms": 5000,
+        }), CONTEXT)
+        assert len(failures) == 1
+        assert (tmp_path / "attempts").read_text() == "x"
+        receipt = result.content[0].value
+        assert receipt["exit_code"] == 1 and receipt["success"] is False
+        assert receipt["stdout"] == "saved" and receipt["stderr"] == "diagnostic"
+    finally:
+        await plugin.executor.release_run("run_1")

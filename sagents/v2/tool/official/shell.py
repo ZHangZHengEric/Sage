@@ -4,9 +4,14 @@ from __future__ import annotations
 
 import json
 from typing import Any
-from sagents.v2.contracts.errors import errors_before_side_effect
+from sagents.v2.contracts.errors import SageV2Error, errors_before_side_effect
+from sagents.v2.contracts.items import JsonBlock
+from sagents.v2.contracts.principals import RequestContext
 
-from sagents.v2.tool import CancelSemantics, SideEffectLevel, ToolInvocation, tool
+from sagents.v2.tool import (
+    CancelSemantics, ReconcileResult, ReconcileState, SideEffectLevel,
+    ToolCall, ToolExecutionResult, ToolInvocation, tool,
+)
 from sagents.v2.tool.official.runtime import OfficialToolRuntime
 
 
@@ -28,6 +33,7 @@ class ShellTools:
         ),
         side_effect_level=SideEffectLevel.WRITE,
         requires_approval=True,
+        supports_reconciliation=True,
         cancel_semantics=CancelSemantics.COOPERATIVE,
     )
     async def execute_shell_command(
@@ -59,6 +65,36 @@ class ShellTools:
             workdir=workdir,
             env_vars=environment,
             block_until_ms=max(0, block_until_ms),
+        )
+
+    async def reconcile_execute_shell_command(
+        self, call: ToolCall, context: RequestContext
+    ) -> ReconcileResult:
+        """Read the original Job only, including after a worker restart."""
+        unknown = ReconcileResult(operation_id=call.operation_id, state=ReconcileState.UNKNOWN)
+        lookup = getattr(self.runtime.job_runtime, "find_job_id", None)
+        if lookup is None or call.owner_run_id != self.runtime.sandbox.ref.owner_run_id:
+            return unknown
+        job_id = await lookup(
+            owner_run_id=call.owner_run_id, kind="official.shell",
+            idempotency_key=call.idempotency_key,
+        )
+        if not job_id:
+            return unknown
+        try:
+            receipt = await self.runtime.await_shell(job_id, block_until_ms=0)
+        except SageV2Error as exc:
+            if exc.info.code in {"job.not_found", "job.worker_lost", "job.output_missing"}:
+                return unknown
+            raise
+        if receipt["status"] != "completed":
+            return unknown
+        return ReconcileResult(
+            operation_id=call.operation_id, state=ReconcileState.SUCCEEDED,
+            result=ToolExecutionResult(
+                tool_call_id=call.tool_call_id, operation_id=call.operation_id,
+                content=(JsonBlock(value=receipt),), metadata={"job_id": job_id},
+            ),
         )
 
     @tool(

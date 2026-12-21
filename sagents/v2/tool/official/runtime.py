@@ -32,6 +32,7 @@ from sagents.v2.contracts.jobs import (
     JobCompletion,
     JobCursor,
     JobPauseBehavior,
+    JobSnapshot,
     JobSpec,
     JobState,
 )
@@ -396,9 +397,23 @@ class OfficialToolRuntime:
                 "status": "running",
                 "task_id": handle.job_id,
             }
-        return await self.await_shell(
-            handle.job_id, block_until_ms=block_until_ms, pattern=None
-        )
+        try:
+            return await self.await_shell(
+                handle.job_id, block_until_ms=block_until_ms, pattern=None
+            )
+        except SageV2Error as exc:
+            if exc.info.code not in {
+                "job.redis_read_timeout", "job.redis_connection_failed",
+                "job.not_found", "job.output_missing", "job.worker_lost",
+            }:
+                raise
+            raise SageV2Error(exc.info.model_copy(update={
+                "category": ErrorCategory.UNCERTAIN_SIDE_EFFECT,
+                "retryable": False,
+                "safe_to_resume": False,
+                "metadata": {**exc.info.metadata, "job_id": handle.job_id,
+                             "side_effect_state": "unknown"},
+            })) from exc
 
     async def release_run(self, run_id: str) -> None:
         """Terminate every job the Run still owns once the Run is terminal.
@@ -464,49 +479,56 @@ class OfficialToolRuntime:
         block_until_ms: int,
         pattern: str | None = None,
     ) -> dict[str, Any]:
-        await self._authorize_job(task_id)
-        timeout = max(0, block_until_ms) / 1000
-        try:
-            snapshot = await asyncio.wait_for(
-                self.job_runtime.wait(task_id), timeout=timeout
-            )
-        except TimeoutError:
-            snapshot = await self.job_runtime.inspect(task_id)
+        snapshot = await self._authorize_job(task_id)
+        terminal_states = {JobState.COMPLETED, JobState.FAILED, JobState.KILLED}
+        if block_until_ms > 0 and snapshot.state not in terminal_states:
+            try:
+                snapshot = await asyncio.wait_for(
+                    self.job_runtime.wait(task_id), timeout=block_until_ms / 1000
+                )
+            except TimeoutError:
+                # Only the caller's wait expired. Redis read errors are typed separately.
+                snapshot = await self.job_runtime.inspect(task_id)
         if snapshot.error and snapshot.error.category == ErrorCategory.RESOURCE_LOST:
             # A lost execution environment is a framework failure even when
             # delivered through the asynchronous shell job channel.
             raise SageV2Error(snapshot.error)
-        output = await self._job_output(task_id)
-        terminal = snapshot.state in {
-            JobState.COMPLETED,
-            JobState.FAILED,
-            JobState.KILLED,
+        streams = await self._job_output(snapshot)
+        result = {
+            "task_id": task_id,
+            **streams,
+            "pattern_matched": bool(re.search(pattern, streams["stdout"] + streams["stderr"]))
+            if pattern else None,
         }
-        if not terminal:
-            return {
-                "success": True,
-                "status": "running",
-                "task_id": task_id,
-                "stdout": output,
-                "pattern_matched": bool(re.search(pattern, output))
-                if pattern
-                else None,
-            }
+        if snapshot.state not in terminal_states:
+            return {**result, "success": True, "status": "running"}
         return {
+            **result,
             "success": snapshot.state == JobState.COMPLETED and snapshot.exit_code == 0,
             "status": snapshot.state.value,
-            "task_id": task_id,
             "exit_code": snapshot.exit_code,
-            "stdout": output,
-            "pattern_matched": bool(re.search(pattern, output)) if pattern else None,
             "error": snapshot.error.model_dump(mode="json") if snapshot.error else None,
         }
 
-    async def _job_output(self, job_id: str) -> str:
-        chunks = await self.job_runtime.read_output(JobCursor(job_id=job_id))
-        return b"".join(value.data for value in chunks).decode(
-            "utf-8", errors="replace"
+    async def _job_output(self, snapshot: JobSnapshot) -> dict[str, str]:
+        stop = snapshot.output_cursor.offset
+        if not stop:
+            return {"stdout": "", "stderr": ""}
+        chunks = await self.job_runtime.read_output(
+            JobCursor(job_id=snapshot.job_id), max_bytes=stop
         )
+        if sum(len(chunk.data) for chunk in chunks) != stop:
+            raise SageV2Error(RuntimeErrorInfo(
+                code="job.output_missing", category=ErrorCategory.RESOURCE_LOST,
+                message=f"Stored output for Job {snapshot.job_id} is incomplete",
+                metadata={"job_id": snapshot.job_id},
+            ))
+        return {
+            name: b"".join(c.data for c in chunks if c.stream == name).decode(
+                "utf-8", errors="replace"
+            )
+            for name in ("stdout", "stderr")
+        }
 
     async def kill_shell(self, task_id: str) -> dict[str, Any]:
         await self._authorize_job(task_id)
@@ -516,15 +538,16 @@ class OfficialToolRuntime:
             "status": "terminated",
             "task_id": task_id,
             "exit_code": snapshot.exit_code,
-            "stdout": await self._job_output(task_id),
+            **await self._job_output(snapshot),
         }
 
-    async def _authorize_job(self, job_id):
+    async def _authorize_job(self, job_id: str) -> JobSnapshot:
         snapshot = await self.job_runtime.inspect(job_id)
         if snapshot.owner_run_id != self.sandbox.ref.owner_run_id:
             raise SageV2Error(RuntimeErrorInfo(code="job.owner_conflict", category=ErrorCategory.AUTHORIZATION,
                 message="The background Job belongs to another Run",
                 metadata={"side_effect_state": "not_applied"}))
+        return snapshot
 
     async def network_request(
         self,
