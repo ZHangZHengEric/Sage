@@ -41,9 +41,7 @@ async def _matching_sessions(store, session_ids, include_descendants, *, suspend
     # locations and journal writes commit together. Keep the roster, reverse
     # journal pages and compact fallback in one snapshot, including compaction.
     async with store._reader_connection() as connection:
-        async with connection.cursor() as cursor:
-            await cursor.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
-        await connection.begin()
+        await store._begin_snapshot(connection)
         async with connection.cursor() as cursor:
             for offset in range(0, len(ids), 128):
                 batch = ids[offset:offset + 128]

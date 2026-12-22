@@ -105,9 +105,7 @@ class MysqlRunMetadataQueries:
             return (), {}
         marks = ','.join(['%s'] * len(ids))
         async with store._reader_connection() as connection:
-            async with connection.cursor() as cursor:
-                await cursor.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
-            await connection.begin()
+            await store._begin_snapshot(connection)
             async with connection.cursor() as cursor:
                 await cursor.execute(f"SELECT session_id,JSON_EXTRACT(compact_state,'$.sessions[0].owner') FROM {store._table('sessions')} WHERE session_id IN ({marks})", ids)
                 owners = {row[0]: json.loads(row[1]) if row[1] is not None else None for row in await cursor.fetchall()}
@@ -134,9 +132,7 @@ class MysqlRunMetadataQueries:
             return ()
         marks = ','.join(['%s'] * len(ids))
         async with store._reader_connection() as connection:
-            async with connection.cursor() as cursor:
-                await cursor.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
-            await connection.begin()
+            await store._begin_snapshot(connection)
             async with connection.cursor() as cursor:
                 await cursor.execute(f"SELECT session_id,JSON_EXTRACT(compact_state,'$.sessions[0].owner') FROM {store._table('sessions')} WHERE session_id IN ({marks})", ids)
                 allowed = set()

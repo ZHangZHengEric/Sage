@@ -29,9 +29,8 @@ class MysqlHistoryQueries:
     async def _history_query(self, session_id, context):
         store = cast("_MysqlSessionState", self)
         async with store._reader_connection() as connection:
+            await store._begin_snapshot(connection)
             async with connection.cursor() as cursor:
-                await cursor.execute("SET TRANSACTION ISOLATION LEVEL REPEATABLE READ")
-                await connection.begin()
                 await cursor.execute(
                     f"SELECT JSON_EXTRACT(compact_state, '$.sessions[0].owner'), last_sequence "
                     f"FROM {store._table('sessions')} WHERE session_id = %s", (session_id,),

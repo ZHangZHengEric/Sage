@@ -5,15 +5,18 @@ import asyncio
 from contextlib import asynccontextmanager
 from contextvars import ContextVar
 import hashlib
+import sys
 from typing import Any
 
 from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
 from .archive import MysqlSessionArchive
+from .connections import finish_connection_cleanup
 
 
 class DistributedMysqlSessionArchive(MysqlSessionArchive):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, **kwargs)
+        self._operation_connection = ContextVar("mysql_archive_operation", default=None)
         self._archive_connection: ContextVar[tuple[asyncio.Task[Any] | None, Any] | None] = ContextVar("distributed_mysql_archive_connection", default=None)
 
     def _pinned_connection(self):
@@ -23,20 +26,47 @@ class DistributedMysqlSessionArchive(MysqlSessionArchive):
     @asynccontextmanager
     async def _writer_connection(self):
         connection = self._pinned_connection()
-        if connection is not None:
-            yield connection
-        else:
+        if connection is None:
             async with super()._writer_connection() as connection:
                 yield connection
+            return
+        if self._operation_connection.get() is connection:
+            raise RuntimeError("Nested archive writes cannot own the outer transaction")
+        token = self._operation_connection.set(connection)
+        try:
+            yield connection
+        finally:
+            self._operation_connection.reset(token)
 
     @asynccontextmanager
-    async def _reader_connection(self):
+    async def _read_lease(self):
         connection = self._pinned_connection()
-        if connection is not None:
-            yield connection
-        else:
-            async with super()._reader_connection() as connection:
+        if connection is None:
+            async with super()._read_lease() as connection:
                 yield connection
+            return
+        if self._operation_connection.get() is connection:
+            # The caller owns this snapshot (possibly an uncommitted write).
+            yield connection
+            return
+        token = self._operation_connection.set(connection)
+        try:
+            yield connection
+        finally:
+            self._operation_connection.reset(token)
+            if not connection.closed:
+                try:
+                    await finish_connection_cleanup(connection.rollback())
+                except BaseException:
+                    connection.close()
+                    raise
+
+    async def _begin_snapshot(self, connection):
+        if self._pinned_connection() is connection:
+            # autocommit=False + session REPEATABLE READ: first consistent
+            # SELECT opens the snapshot. BEGIN here could commit outer writes.
+            return
+        await super()._begin_snapshot(connection)
 
     @asynccontextmanager
     async def session_guard(self, session_id):
@@ -63,13 +93,22 @@ class DistributedMysqlSessionArchive(MysqlSessionArchive):
                 yield
             finally:
                 self._archive_connection.reset(token)
-                try:
-                    await connection.rollback()
-                    async with connection.cursor() as cursor:
-                        await cursor.execute("SELECT RELEASE_LOCK(%s)", (lock_name,))
-                        row = await cursor.fetchone()
-                    if row is None or row[0] != 1:
-                        connection.close()
-                except BaseException:
-                    connection.close()
-                    raise
+                if connection.closed:
+                    # A disconnected socket already lost its named lock.
+                    # Preserve the original driver exception or cancellation.
+                    if sys.exc_info()[0] is None:
+                        raise RuntimeError("MySQL archive connection closed while holding lock")
+                else:
+                    await self._release_lock(connection, lock_name)
+
+    async def _release_lock(self, connection, lock_name):
+        try:
+            await connection.rollback()
+            async with connection.cursor() as cursor:
+                await cursor.execute("SELECT RELEASE_LOCK(%s)", (lock_name,))
+                row = await cursor.fetchone()
+            if row is None or row[0] != 1:
+                connection.close()
+        except BaseException:
+            connection.close()
+            raise

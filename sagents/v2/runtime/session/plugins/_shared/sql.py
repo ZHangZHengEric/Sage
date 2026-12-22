@@ -101,7 +101,7 @@ class SqlSessionPersistence(SqlSessionCommit, SqlRunReads):
         if (session_id, artifact_id) in self._attachment_payloads:
             return self._attachment_payloads[(session_id, artifact_id)]
         await self._ensure_ready()
-        async with self._writer_connection() as connection:
+        async with self._reader_connection() as connection:
             async with connection.cursor() as cursor:
                 await cursor.execute(
                     f"SELECT payload FROM {self._table('attachments')} WHERE session_id = %s AND artifact_id = %s",
@@ -146,7 +146,7 @@ class SqlSessionPersistence(SqlSessionCommit, SqlRunReads):
     async def _read_attachment_batch(self, session_id, ids):
         marks = ", ".join(["%s"] * len(ids))
         await self._ensure_ready()
-        async with self._writer_connection() as connection:
+        async with self._reader_connection() as connection:
             async with connection.cursor() as cursor:
                 await cursor.execute(
                     f"SELECT artifact_id, payload FROM {self._table('attachments')} "
@@ -185,7 +185,7 @@ class SqlSessionPersistence(SqlSessionCommit, SqlRunReads):
     async def _read_backup_attachment_batch(self, keys):
         marks = ", ".join(["(%s, %s)"] * len(keys))
         await self._ensure_ready()
-        async with self._writer_connection() as connection:
+        async with self._reader_connection() as connection:
             async with connection.cursor() as cursor:
                 await cursor.execute(
                     f"SELECT session_id, artifact_id, payload FROM {self._table('attachments')} "

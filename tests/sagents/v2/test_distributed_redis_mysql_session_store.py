@@ -174,8 +174,8 @@ async def stores(request):
     import os
     from uuid import uuid4
     backend, transport = request.param
-    if transport == "live":
-        redis_url = os.environ.get("SAGE_V2_TEST_REDIS_URL")
+    if transport != "fake":
+        redis_url = os.environ.get("SAGE_V2_TEST_REDIS_URL") if transport == "live" else "redis://unused/0"
         dsn = os.environ.get("SAGE_V2_TEST_" + backend.upper() + "_DSN")
         if not redis_url or not dsn:
             pytest.skip("set Redis and SQL DSNs for live distributed contracts")
@@ -220,6 +220,7 @@ async def stores(request):
             if keys:
                 await monitor.delete(*keys)
             await monitor.aclose()
+        if transport != "fake":
             cleanup = type(values[0]._archive)(dsn, table_prefix=prefix)
             try:
                 async with cleanup._writer_connection() as connection:
@@ -1963,3 +1964,83 @@ async def test_file_command_queries_do_not_hold_mutation_guard_and_discard_stale
         found, newest = await lookups
     assert found[1] == first
     assert newest == second
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "stores, event_count", [(("mysql", "sql_only"), 10), (("mysql", "live"), 2279)], indirect=["stores"],
+)
+async def test_mysql_snapshot_after_implicit_attachment_select_and_guard_reads(stores, event_count):
+    writer, reader = stores
+    created = await writer.create_run(command("history"), CONTEXT)
+    sid, rid = created.handle.session_id, created.handle.run_id
+    running = await transition(writer, rid, RunState.RUNNING, "start")
+    await writer.commit_run(
+        run_id=rid, expected_revision=running.run.revision,
+        expected_states={RunState.RUNNING}, new_state=RunState.RUNNING,
+        context=CONTEXT, idempotency_key="long",
+        drafts=tuple(EventDraft(type="message.delta", item_id="stream",
+                                data=ItemEventData(operation="delta", delta=str(i)))
+                     for i in range(event_count)),
+    )
+    terminal = await transition(writer, rid, RunState.CANCELLED, "finish")
+    through = terminal.session.last_sequence
+    await writer.archive_pending()
+    archive = reader._archive
+    assert await archive.revision(sid) == terminal.session.revision
+    async with archive._reader_connection() as connection:
+        physical = connection.thread_id()
+    # Redis misses delegate to the SQL attachments table, even for empty results.
+    assert await reader._read_attachment_batch(sid, ["absent"]) == {}
+    assert await reader.read_context_canonical_run_ids(sid, through_sequence=through) == {rid}
+    async with archive._reader_connection() as connection:
+        assert connection.thread_id() == physical
+    async with archive.session_guard(sid):
+        assert await archive.revision(sid) == terminal.session.revision
+        assert await archive._query_context_canonical_run_ids(sid, through) == {rid}
+        assert await archive._query_context_canonical_run_ids(sid, through) == {rid}
+
+    async def replay():
+        return [event async for page in reader.iter_context_session_event_pages(
+            sid, through_sequence=through, page_size=128,
+        ) for event in page]
+
+    pages = await asyncio.gather(*(replay() for _ in range(4)))
+    assert pages[0][-1].session_sequence == through
+    assert all(events == pages[0] for events in pages)
+    assert sid not in reader._loaded_session_ids
+    await writer._redis.delete(writer._session_key(sid))
+    assert (await reader.get_session(sid)).last_sequence == through
+    assert await reader.read_events(rid) == await writer.read_events(rid)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("stores", [("mysql", "sql_only"), ("mysql", "live")], indirect=True)
+async def test_mysql_nested_snapshot_preserves_outer_write_and_read_view(stores):
+    first, second = stores
+    archive = first._archive
+    sid = (await first.create_run(command("nested"), CONTEXT)).handle.session_id
+    await first._redis.sadd(first._key("pending"), sid)
+    await first._archive_session(sid)
+
+    async def put(connection, key):
+        async with connection.cursor() as cursor:
+            await cursor.execute(
+                archive._archive_attachment_sql(), archive._archive_attachment_params(sid, key, b"value")
+            )
+
+    async with archive.session_guard(sid):
+        async with archive._writer_connection() as outer:
+            await put(outer, "private")
+            await archive._query_context_canonical_run_ids(sid, 1)
+            assert await archive._read_attachment_bytes(sid, "private") == b"value"
+            assert not await second._archive.archived_attachment_ids(sid, ["private"])
+            await outer.rollback()
+        async with archive._reader_connection():
+            assert not await archive.archived_attachment_ids(sid, ["published"])
+            async with second._archive._writer_connection() as other:
+                await put(other, "published")
+                await other.commit()
+            await archive._query_context_canonical_run_ids(sid, 1)
+            assert not await archive.archived_attachment_ids(sid, ["published"])
+        assert await archive.archived_attachment_ids(sid, ["private", "published"]) == {"published"}

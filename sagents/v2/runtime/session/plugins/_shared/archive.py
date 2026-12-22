@@ -25,6 +25,7 @@ class SqlSessionArchive:
             )
             row = await cursor.fetchone()
             if row is None:
+                await connection.rollback()
                 return 0
             revision, last_sequence, base = row
             await cursor.execute(
@@ -34,6 +35,7 @@ class SqlSessionArchive:
             )
             batch = await cursor.fetchall()
             if not batch:
+                await connection.rollback()
                 return 0
             through = batch[-1][0]
             base_head, = _decode_json(base)["sessions"]

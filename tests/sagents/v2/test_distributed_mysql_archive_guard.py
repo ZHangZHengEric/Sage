@@ -13,10 +13,11 @@ if TYPE_CHECKING:
 import asyncio
 from contextlib import asynccontextmanager
 import re
+from unittest.mock import AsyncMock
 
 import pytest
 
-from sagents.v2.contracts.errors import SageV2Error
+from sagents.v2.contracts.errors import ErrorCategory, SageV2Error
 from sagents.v2.runtime.session.plugins.mysql.distributed_archive import DistributedMysqlSessionArchive
 
 
@@ -28,6 +29,7 @@ class Connection:
         self.held = False
         self.closed = False
         self.statements = []
+        self.begin = AsyncMock()
         self.commits = 0
         self.rollbacks = 0
 
@@ -208,3 +210,35 @@ async def test_uncertain_mysql_unlock_closes_connection_before_returning_it_to_p
     assert entered
     assert connection.closed, "a pooled connection with uncertain named-lock ownership must be discarded"
     assert cast('Any', value._pool).releases == [(False, True)]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("errno, attempts", [(1568, 1), (1213, 2)])
+async def test_history_query_reports_storage_failure_and_bounds_retries(errno, attempts):
+    driver = pytest.importorskip("aiomysql")
+    value, connection = archive()
+    query = AsyncMock(side_effect=driver.OperationalError(errno, "failed"))
+    value._read_context_canonical_run_ids = query
+    with pytest.raises(SageV2Error) as failed:
+        await value._query_context_canonical_run_ids("sid", 2279)
+    assert failed.value.info.code == "session_store.mysql_read_failed"
+    assert failed.value.info.category == ErrorCategory.RESOURCE_LOST
+    assert failed.value.info.metadata["mysql_errno"] == errno
+    assert query.await_count == connection.rollbacks == attempts
+
+
+@pytest.mark.asyncio
+async def test_history_retry_releases_lease_and_never_replays_a_guarded_transaction():
+    driver = pytest.importorskip("aiomysql")
+    value, connection = archive()
+    fault = driver.OperationalError(2013, "lost connection")
+    query = AsyncMock(side_effect=[fault, {"rid"}, fault])
+    value._read_context_canonical_run_ids = query
+    assert await value._query_context_canonical_run_ids("sid", 2279) == {"rid"}
+    assert cast('Any', value._pool).acquisitions == connection.rollbacks == 2
+    async with value.session_guard("sid"), value._writer_connection():
+        with pytest.raises(SageV2Error) as failed:
+            await value._query_context_canonical_run_ids("sid", 2279)
+        assert failed.value.info.metadata["mysql_errno"] == 2013
+        assert query.await_count == 3
+        assert connection.rollbacks == 2

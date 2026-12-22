@@ -35,9 +35,7 @@ class MysqlSessionReadQueries:
         if not ids:
             return {}
         async with store._reader_connection() as connection:
-            async with connection.cursor() as cursor:
-                await cursor.execute('SET TRANSACTION ISOLATION LEVEL REPEATABLE READ')
-            await connection.begin()
+            await store._begin_snapshot(connection)
             return await store._read_session_views_on_connection(connection,ids,**options)
 
     async def _read_session_views_on_connection(self, connection, session_ids, **options):

@@ -190,7 +190,10 @@ class _MysqlSessionState(MysqlManagedSessionHeads, MysqlRunMetadataQueries, Mysq
             pool = await aiomysql.create_pool(
                 minsize=0,
                 maxsize=self._connection_budget.max_connections,
-                init_command="SET SESSION binlog_row_image = 'MINIMAL'",
+                # Nested archive reads can join an implicit InnoDB transaction.
+                # Configure its isolation before the first statement on each socket.
+                init_command=("SET SESSION binlog_row_image = 'MINIMAL', "
+                              "SESSION transaction_isolation = 'REPEATABLE-READ'"),
                 **self._connect_kwargs,
             )
             try:
@@ -220,10 +223,42 @@ class _MysqlSessionState(MysqlManagedSessionHeads, MysqlRunMetadataQueries, Mysq
         assert self._pool is not None
         return self._pool
 
+    def _pinned_connection(self):
+        return None
+
+    def _read_lease(self):
+        return self._connection_budget.connection(self._ready_pool, reader=True)
+
     @asynccontextmanager
     async def _reader_connection(self):
-        async with self._connection_budget.connection(self._ready_pool, reader=True) as connection:
-            yield connection
+        try:
+            async with self._read_lease() as connection:
+                yield connection
+        except Exception as exc:
+            if isinstance(exc, SageV2Error):
+                raise
+            driver = _require_aiomysql()
+            if not isinstance(exc, driver.Error):
+                raise
+            errno = exc.args[0] if exc.args and isinstance(exc.args[0], int) else None
+            raise SageV2Error(RuntimeErrorInfo(
+                code="session_store.mysql_read_failed", category=ErrorCategory.RESOURCE_LOST,
+                message="MySQL session read failed", safe_to_resume=True,
+                metadata={"mysql_errno": errno, "driver_error": type(exc).__name__},
+            )) from exc
+
+    async def _query_context_canonical_run_ids(self, session_id, through_sequence):
+        # A complete, buffered SELECT only. Never replay a partially yielded
+        # history stream or a transaction owned by the archive guard.
+        for attempt in range(2):
+            try:
+                return await super()._query_context_canonical_run_ids(session_id, through_sequence)
+            except SageV2Error as exc:
+                if (attempt or self._pinned_connection() is not None
+                        or exc.info.code != "session_store.mysql_read_failed"
+                        or exc.info.metadata.get("mysql_errno") not in {1205, 1213, 2006, 2013}):
+                    raise
+                await asyncio.sleep(0.05)
 
     async def _existing_tables(self, connection) -> set[str]:
         names = tuple(self._physical_table(name) for name in _SCHEMA_TABLES)
