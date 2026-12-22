@@ -444,11 +444,11 @@ READ = {
 
 @pytest.mark.parametrize("workspace", [False, True])
 async def test_client_reads_locally_and_replays_complete_outputs(tmp_path, workspace):
-    from contextlib import AsyncExitStack
     import base64
     import io
     import subprocess
     import wave
+    from contextlib import AsyncExitStack
 
     from PIL import Image
 
@@ -828,6 +828,70 @@ async def test_workspace_video_open_enforces_binding_identity_and_file_policy(tm
         await sandbox.destroy()
 
 
+@pytest.mark.parametrize(
+    "duration",
+    [pytest.param(0.0125, id="minimum-300-samples-at-nonzero-start"), 30, 120, 180],
+)
+async def test_video_read_audio_respects_interval_across_overlapping_timestamps(
+    tmp_path, duration
+):
+    import base64
+    import subprocess
+
+    from sagents.v2.model.plugins._shared.responses_video import LocalVideo
+
+    if not all(shutil.which(tool) for tool in ("ffmpeg", "ffprobe")):
+        pytest.skip("requires ffmpeg and ffprobe")
+
+    # Simulate edits with 16 ms of overlap every two seconds. A tone near the
+    # end of the timeline catches implementations that just cut off the tail.
+    path = tmp_path / "edited.mkv"
+    start = 1.25
+    end = start + duration
+    await asyncio.to_thread(
+        subprocess.run,
+        [
+            "ffmpeg",
+            "-nostdin",
+            "-loglevel",
+            "error",
+            "-f",
+            "lavfi",
+            "-i",
+            f"color=s=64x48:r=1:d={end + 2}",
+            "-f",
+            "lavfi",
+            "-i",
+            f"sine=r=24000:d={end + 2}",
+            "-af",
+            f"asetpts=PTS-floor(T/2)*0.016/TB,volume=0:enable='lt(t,{end - 0.18})'",
+            "-c:a",
+            "pcm_s16le",
+            "-c:v",
+            "mpeg4",
+            str(path),
+        ],
+        check=True,
+    )
+    result = await LocalVideo(path.read_bytes()).read(
+        {**READ, "start_seconds": start, "end_seconds": end, "modalities": ["audio"]}
+    )
+    assert result["audio"]["start_seconds"] == start
+    url = result["audio"]["audio_url"]
+    clip = tmp_path / ("track.wav" if duration <= 30 else "track.m4a")
+    clip.write_bytes(base64.b64decode(url.split(",", 1)[1], validate=True))
+    # The provider checks decoded samples, not the container duration.
+    pcm = await asyncio.to_thread(
+        subprocess.check_output,
+        ["ffmpeg", "-nostdin", "-v", "error", "-i", str(clip), "-f", "s16le", "pipe:1"],
+    )
+    samples = memoryview(pcm).cast("h")
+    # AAC decoders may include a final partial frame. WAV must be exact.
+    tolerance = 0 if duration <= 30 else 0.1
+    assert duration <= len(samples) / 24000 <= duration + tolerance
+    assert max(samples[-4800:]) > 1000
+
+
 async def test_sparse_frames_audio_limit_and_bounded_history(tmp_path):
     import subprocess
 
@@ -1202,6 +1266,7 @@ async def test_responses_settings_probe_uses_real_media_and_cleans_upload(
 ):
     import base64
     from importlib.resources import files
+
     from sagents.v2.model.capability_contracts import ModelCapabilityProbeRequest
 
     samples = files("sagents.v2.model").joinpath("probe_media")
