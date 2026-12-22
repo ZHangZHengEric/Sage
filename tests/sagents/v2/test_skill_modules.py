@@ -16,7 +16,7 @@ import pytest
 import pytest_asyncio
 from pydantic import ValidationError
 
-from sagents.v2.contracts.errors import SageV2Error
+from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
 from sagents.v2.package.manifest.runtime import RuntimeConfig
 from sagents.v2.runtime.execution.sandbox import (
     FileOperation,
@@ -123,6 +123,102 @@ async def test_skill_workspace_checks_total_metadata_before_reading(targets, tmp
     with pytest.raises(SageV2Error) as rejected:
         await target._tree("/workspace/skill", "run1")
     assert rejected.value.info.code == "skill.bundle_too_large"
+
+
+def failing_scan(target, error, *, scan=1):
+    fs = target.sandbox.filesystem
+    count = 0
+
+    async def list_paths(path, *, intent, grant):
+        nonlocal count
+        count += 1
+        if count == scan:
+            raise error
+        return await fs.list_paths(path, intent=intent, grant=grant)
+
+    sandbox = SimpleNamespace(
+        ref=target.sandbox.ref,
+        filesystem=SimpleNamespace(
+            normalize_path=fs.normalize_path, list_paths=list_paths,
+            read_bytes=fs.read_bytes, write_bytes=fs.write_bytes, delete=fs.delete,
+        ),
+    )
+    return type(target)(sandbox, target.issuer)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", [AutoSyncSkillWorkspace, FixedCopySkillWorkspace])
+async def test_workspace_scan_overflow_is_not_applied(targets, kind):
+    workspace = failing_scan(await targets(kind), OverflowError("scan limit"))
+    with pytest.raises(SageV2Error) as caught:
+        await workspace.materialize(bundle(), run_id="run1", destination="/workspace/skills/demo")
+    assert caught.value.info.code == "skill.bundle_too_large"
+    assert caught.value.info.metadata["side_effect_state"] == "not_applied"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("kind", [AutoSyncSkillWorkspace, FixedCopySkillWorkspace])
+async def test_skill_scan_keeps_fatal_sandbox_failure(targets, kind):
+    failure = SageV2Error(RuntimeErrorInfo(
+        code="sandbox.lost", category=ErrorCategory.RESOURCE_LOST,
+        message="Workspace lost", safe_to_resume=False,
+    ))
+    workspace = failing_scan(await targets(kind), failure)
+    manager = MemorySkillRepository()
+    try:
+        await manager.publish(bundle())
+        with pytest.raises(SageV2Error) as caught:
+            await loader(manager, workspace).load("demo", run_id="run1")
+        assert caught.value.info.code == "sandbox.lost"
+        assert caught.value.info.safe_to_resume is False
+        assert caught.value.info.metadata["side_effect_state"] == "not_applied"
+    finally:
+        await workspace.close()
+        await manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("scan", [1, 2, 3])
+async def test_edit_skill_scan_failure_accounts_for_prior_writes(targets, scan):
+    target = await targets()
+    workspace = failing_scan(target, OverflowError("scan limit"), scan=scan)
+    manager = MemorySkillRepository()
+    try:
+        await manager.publish(bundle())
+        with pytest.raises(SageV2Error) as caught:
+            await loader(manager, workspace).begin_edit("demo", run_id="run1")
+        assert caught.value.info.code == "skill.bundle_too_large"
+        files, _ = await target._tree("/workspace/skills/demo", "run1")
+        assert files == ({} if scan == 1 else bundle().files)
+        assert caught.value.info.metadata["side_effect_state"] == (
+            "not_applied" if scan == 1 else "unknown"
+        )
+    finally:
+        await workspace.close()
+        await manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("limit", ["max_files", "max_total_bytes"])
+async def test_workspace_bundle_limit_is_not_applied(targets, limit):
+    target = await targets()
+    setattr(target, limit, 1)
+    with pytest.raises(SageV2Error) as caught:
+        await target.materialize(bundle(), run_id="run1", destination="/workspace/skills/demo")
+    assert caught.value.info.code == "skill.bundle_too_large"
+    assert caught.value.info.metadata["side_effect_state"] == "not_applied"
+
+
+@pytest.mark.asyncio
+async def test_failed_final_state_write_is_not_a_preflight_error(targets):
+    # Allow the pending state and files to be created, but deny the final overwrite.
+    target = await targets(operations=frozenset(FileOperation) - {FileOperation.WRITE})
+    path = "/workspace/skills/demo"
+    with pytest.raises(SageV2Error) as caught:
+        await target.materialize(bundle(), run_id="run1", destination=path)
+    assert caught.value.info.code == "sandbox.permission_denied"
+    assert (await target._tree(path, "run1"))[0] == bundle().files
+    assert caught.value.info.metadata.get("side_effect_state") != "not_applied"
 
 
 @pytest.mark.asyncio

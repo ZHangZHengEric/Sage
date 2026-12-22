@@ -104,6 +104,31 @@ def plans():
 
 
 @pytest.mark.asyncio
+async def test_load_skill_scan_failure_does_not_block_next_write(tmp_path):
+    plan = {"root": (LOAD, ("file_write", {"file_path": "result.txt", "content": "ok"}))}
+    app, bindings, _ = await open_app(tmp_path, plan, real_workspace=True)
+    try:
+        agent = await app.load_agent(no_skills("root"))
+        workspace = tmp_path / "workspace"
+        skill = workspace / "skills" / EXTRA.descriptor.name
+        skill.mkdir(parents=True, exist_ok=True)
+        # Exceed the workspace limit via metadata, without copying a large file.
+        with (skill / "large.bin").open("wb") as file:
+            file.truncate(64 * 1024**2 + 1)
+        result, events = await run(app, agent)
+        failure = next(e.data.error for e in events
+                       if e.type == "tool.call.failed" and e.data.tool_name == "load_skill")
+        assert failure.code == "skill.bundle_too_large"
+        assert failure.metadata["side_effect_state"] == "not_applied"
+        assert not any(e.type == "tool.call.unknown" for e in events)
+        assert result.state.value == "completed"
+        assert (workspace / "result.txt").read_text() == "ok"
+    finally:
+        await app.close()
+        await bindings.close()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("preload", [False, True])
 async def test_team_members_load_extra_skill_in_parallel_on_real_workspace(tmp_path, monkeypatch, preload):
     from sagents.v2.skill.plugins.workspace import AutoSyncSkillWorkspace
