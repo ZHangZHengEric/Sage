@@ -791,10 +791,10 @@ async def test_quota_checks_at_provision_and_finish_use_a_worker(tmp_path, monke
     original = LocalResourceBoundary.disk_bytes
     calls = []
 
-    def disk_bytes(boundary):
+    def disk_bytes(boundary, **options):
         assert get_ident() != caller
         calls.append(True)
-        return original(boundary)
+        return original(boundary, **options)
 
     monkeypatch.setattr(LocalResourceBoundary, "disk_bytes", disk_bytes)
     _, _, handle = await local(tmp_path)
@@ -946,3 +946,61 @@ async def test_process_recovery_only_admits_future_work(tmp_path, monkeypatch):
     assert row.recovery_attempts == 1
     assert not row.active_tasks
     await handle.destroy()
+
+
+@pytest.mark.asyncio
+async def test_only_overlapping_monitors_share_workspace_scans(tmp_path):
+    from sagents.v2.runtime.execution.sandbox.plugins.local.support.accounting import workspace_accounting
+
+    accounting = workspace_accounting(tmp_path)
+    started, release = asyncio.Event(), asyncio.Event()
+    calls = 0
+
+    async def scan():
+        nonlocal calls
+        calls += 1
+        started.set()
+        await release.wait()
+        return 42
+
+    async def fresh():
+        return 99
+
+    first = asyncio.create_task(accounting.monitor_usage(scan))
+    await started.wait()
+    second = asyncio.create_task(workspace_accounting(tmp_path).monitor_usage(scan))
+    await asyncio.sleep(0)
+    first.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await first
+    # A pending background measurement must not delay or satisfy a write.
+    async with accounting.lock:
+        assert await asyncio.wait_for(accounting.usage(fresh), 1) == 99
+    other = tmp_path / "other"
+    other.mkdir()
+    assert await asyncio.wait_for(workspace_accounting(other).monitor_usage(fresh), 1) == 99
+    release.set()
+    assert await second == 42
+    assert calls == 1
+    assert await accounting.monitor_usage(fresh) == 99
+
+    async def fail():
+        raise OSError("scan failed")
+
+    with pytest.raises(OSError, match="scan failed"):
+        await accounting.monitor_usage(fail)
+    assert await accounting.monitor_usage(fresh) == 99
+
+
+def test_workspace_usage_checks_links_during_admission(tmp_path):
+    from sagents.v2.runtime.execution.sandbox.plugins.local.support.files import workspace_usage
+
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    original = tmp_path / "original"
+    original.write_bytes(b"data")
+    (workspace / "symlink").symlink_to(original)
+    assert workspace_usage(workspace, reject_hardlinks=True) == (0, 0)
+    os.link(original, workspace / "alias")
+    with pytest.raises(PermissionError, match="hard link"):
+        workspace_usage(workspace, reject_hardlinks=True)

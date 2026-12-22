@@ -209,7 +209,7 @@ def _usage_scan_error(error):
         raise error
 
 
-def workspace_usage(root, *, exclude=None):
+def workspace_usage(root, *, exclude=None, reject_hardlinks=False):
     """Return regular file count and logical bytes without following file links."""
     count = size = 0
     # Walk with directory descriptors. Relative stat avoids re-resolving a
@@ -231,6 +231,10 @@ def workspace_usage(root, *, exclude=None):
             except FileNotFoundError:
                 continue
             if stat.S_ISREG(info.st_mode):
+                if reject_hardlinks and info.st_nlink > 1:
+                    raise PermissionError(
+                        "workspace contains a hard link; its other names may be outside the sandbox"
+                    )
                 if target is not None and info.st_nlink == 1 and os.path.samestat(info, target):
                     continue
                 count += 1

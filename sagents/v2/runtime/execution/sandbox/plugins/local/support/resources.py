@@ -549,7 +549,6 @@ class LocalResourceBoundary:
             import psutil
 
             psutil.Process()  # Verify the monitor dependency before admitting work.
-            await asyncio.to_thread(self._check_hardlinks)
         else:
             raise RuntimeError("native local sandbox supports Linux and macOS only")
         for directory in self.paths.directories:
@@ -562,7 +561,10 @@ class LocalResourceBoundary:
                     os.fchown(fd, self.execution_uid, self.execution_gid)
                 finally:
                     os.close(fd)
-        used_bytes = await self.measure_disk_bytes()
+        # Check link counts in the same descriptor-relative walk as the quota.
+        used_bytes = await bounded_to_thread(
+            "workspace-usage", lambda: self.disk_bytes(reject_hardlinks=sys.platform == "darwin")
+        )
         limit_mb = self.row.spec.resources.disk_mb
         if used_bytes > limit_mb * 1024**2:
             raise SageV2Error(RuntimeErrorInfo(
@@ -909,7 +911,7 @@ class LocalResourceBoundary:
                     except psutil.NoSuchProcess:
                         self._tracked.pop(key, None)
                 limits = self.row.spec.resources
-                used = await self.measure_disk_bytes()
+                used = await self.row.accounting.monitor_usage(self.measure_disk_bytes)
                 if (
                     rss > limits.memory_mb * 1024**2
                     or used > limits.disk_mb * 1024**2
@@ -982,7 +984,6 @@ class LocalResourceBoundary:
             raise FileNotFoundError(f"workspace directory missing: {self.row.root}")
         if self._root_processes or self.jobs or self._tracked:
             raise RuntimeError("previous sandbox processes have not been fully reaped")
-        self._check_hardlinks()
         if self.cgroup:
             if not (self.cgroup / "cgroup.kill").exists():
                 raise RuntimeError(f"cgroup enforcement is missing: {self.cgroup}")
@@ -992,24 +993,19 @@ class LocalResourceBoundary:
             probe.children(recursive=True)
             probe.memory_info()
             probe.cpu_times()
-        used = self.disk_bytes()
+        used = self.disk_bytes(reject_hardlinks=True)
         limit = self.row.spec.resources.disk_mb * 1024**2
         if used > limit:
             raise RuntimeError(f"workspace disk usage {used} exceeds limit {limit} bytes")
 
-    def disk_bytes(self, *, exclude=None):
-        return workspace_usage(self.row.root, exclude=exclude)[1]
+    def disk_bytes(self, *, exclude=None, reject_hardlinks=False):
+        return workspace_usage(
+            self.row.root, exclude=exclude, reject_hardlinks=reject_hardlinks,
+        )[1]
 
     async def measure_disk_bytes(self, *, exclude=None):
         measure = self.disk_bytes if exclude is None else lambda: self.disk_bytes(exclude=exclude)
         return await bounded_to_thread("workspace-usage", measure)
-
-    def _check_hardlinks(self):
-        for path in self.row.root.rglob("*"):
-            if not path.is_symlink() and path.is_file() and path.stat().st_nlink > 1:
-                raise PermissionError(
-                    "workspace contains a hard link; its other names may be outside the sandbox"
-                )
 
     async def _record_finished_disk_usage(self):
         used = await self.measure_disk_bytes()
