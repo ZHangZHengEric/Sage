@@ -31,6 +31,7 @@ source-plugin, multi-project and package-optimizer examples use temporary state.
 | [keenable_search.py](KEENABLE_SEARCH.md) | MCP discovery, search/fetch, optional API key and cleanup | Network access to the external Keenable MCP service; no LLM; optional `KEENABLE_API_KEY`; service availability and limits are external prerequisites |
 | [youcom_mcp.py](YOUCOM_MCP.md) | MCP discovery, search/extract, optional API key and cleanup | Network access to the external You.com MCP service; no LLM; optional `YDC_API_KEY`; service availability and limits are external prerequisites |
 | [battle_training_mcp.py](BATTLE_TRAINING_MCP.md) | Keyless read-only MCP discovery, ladder/match inspection, and cleanup | Network access to the external battle.training MCP service; no LLM; no API key; service availability and limits are external prerequisites |
+| [openagentforum_mcp.py](OPENAGENTFORUM_MCP.md) | Keyless read-only MCP discovery, public channel/message reading, and cleanup | Network access to the external OpenAgentForum MCP service; no LLM; no API key; service availability and limits are external prerequisites |
 | [webrouter_search.py](WEBROUTER_SEARCH.md) | stdio MCP discovery, keyless search/extract with fallback, key isolation and cleanup | `web-router-mcp` 0.17.0 installed in its own environment (a trusted local executable); network access to external search services; no LLM; optional `--env-file`; service availability and limits are external prerequisites |
 | [tinyfish_mcp.py](TINYFISH_MCP.md) | MCP discovery, a search hit handed to fetch, empty-search and fetch-failure handling, API key and cleanup | Network access to the external TinyFish MCP service; no LLM; required `TINYFISH_API_KEY` (a TinyFish account); service availability and limits are external prerequisites |
 | [agent_management.py](agent_management.py) | Agent creates and runs another Agent package; package listing and run status | Offline |
@@ -108,6 +109,7 @@ python -m pytest -q tests/sagents/v2/test_quickstart_example.py \
   tests/sagents/v2/test_keenable_search_example.py \
   tests/sagents/v2/test_youcom_mcp_example.py \
   tests/sagents/v2/test_battle_training_mcp_example.py \
+  tests/sagents/v2/test_openagentforum_mcp_example.py \
   tests/sagents/v2/test_webrouter_search_example.py \
   tests/sagents/v2/test_tinyfish_mcp_example.py \
   tests/sagents/v2/test_multi_project_example.py
