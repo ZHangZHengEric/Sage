@@ -31,6 +31,19 @@ class MysqlHistoryQueries:
         async with store._reader_connection() as connection:
             await store._begin_snapshot(connection)
             async with connection.cursor() as cursor:
+                if await store._use_resources(cursor, session_id):
+                    head = await store._resource_get(
+                        cursor, session_id, "sessions", (session_id,)
+                    )
+                    owner = head.get("owner")
+                    if owner is not None or "session.admin" in context.actor.scopes:
+                        store._authorize_session_owner(
+                            ActorRef.model_validate(owner) if owner else None, context
+                        )
+                        yield cursor, head["last_sequence"]
+                    else:
+                        yield None, head["last_sequence"]
+                    return
                 await cursor.execute(
                     f"SELECT JSON_EXTRACT(compact_state, '$.sessions[0].owner'), last_sequence "
                     f"FROM {store._table('sessions')} WHERE session_id = %s", (session_id,),
@@ -72,6 +85,25 @@ class MysqlHistoryQueries:
         if store.durable_history_pages:
             async with store._history_query(session_id, context) as (cursor, _):
                 if cursor is not None:
+                    if await store._use_resources(cursor, session_id):
+                        await cursor.execute(
+                            f"SELECT run_id FROM {store._table('session_resources')} "
+                            "WHERE session_id=%s AND kind='runs' AND part=0 "
+                            "ORDER BY CAST(summary->>'$.accepted_session_revision' AS UNSIGNED) DESC,"
+                            "summary->>'$.created_at' DESC,run_id DESC LIMIT 1",
+                            (session_id,),
+                        )
+                        last = await cursor.fetchone()
+                        if not last:
+                            return None
+                        command = await store._resource_get(
+                            cursor, session_id, "commands", (last[0],)
+                        )
+                        return (
+                            StartRun.model_validate(command["start_command"])
+                            if command.get("start_command")
+                            else None
+                        )
                     # New Runs are journal upserts. Existing Run patches never
                     # change their admitted command. Only one command crosses
                     # the transport, regardless of the Session's history size.

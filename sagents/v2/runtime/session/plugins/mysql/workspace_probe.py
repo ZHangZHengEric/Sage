@@ -92,6 +92,23 @@ async def _matching_sessions(store, session_ids, include_descendants, *, suspend
                         elif any(state not in TERMINAL_RUN_STATES for state in states):
                             return {sid}
                         continue
+                    if await store._use_resources(cursor, sid):
+                        await cursor.execute(
+                            f"SELECT run_id,summary->>'$.state' FROM {store._table('session_resources')} "
+                            "WHERE session_id=%s AND kind='runs' AND part=0",
+                            (sid,),
+                        )
+                        states = dict(await cursor.fetchall())
+                        if states.keys() != pending or any(
+                            s not in _STATE_VALUES for s in states.values()
+                        ):
+                            raise ValueError("Invalid workspace resource roster")
+                        if suspended_only:
+                            if "suspended" in states.values():
+                                selected.add(sid)
+                        elif any(s not in TERMINAL_RUN_STATES for s in states.values()):
+                            return {sid}
+                        continue
                     resolved = {}
                     before = None
                     page_size = 1

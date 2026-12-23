@@ -581,7 +581,11 @@ class SqlSessionPersistence(SqlSessionCommit, SqlRunReads):
             await self._begin_snapshot(connection)
             async with connection.cursor() as cursor:
                 row = None
-                if execution_view:
+                if getattr(self, "_resources_available", False):
+                    row = await self._resource_load_row(
+                        cursor, session_id, execution_view
+                    )
+                if row is None and execution_view:
                     # A matching head can be read without touching the large
                     # compact JSON column. A suffix must start exactly where
                     # this projection ends, even during mixed-version rollout.

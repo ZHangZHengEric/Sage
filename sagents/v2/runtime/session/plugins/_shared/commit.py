@@ -69,6 +69,15 @@ class SqlSessionCommit:
             acquired_at = time.perf_counter()
             try:
                 async with connection.cursor() as cursor:
+                    mode = (
+                        await self._resource_write_mode(
+                            cursor, session_id, new=expected_revision is None
+                        )
+                        if getattr(self, "_resources_available", False)
+                        else None
+                    )
+                    if mode == "primary":
+                        encoded_compact = self._resource_envelope(session_row)
                     if expected_revision is None:
                         await cursor.execute(
                             f"""
@@ -137,7 +146,18 @@ class SqlSessionCommit:
                     next_run_sequences = await self._persist_events(
                         cursor, session_id, events, event_totals=event_totals
                     )
-                    if should_snapshot:
+                    if mode:
+                        if expected_revision is None:
+                            await self._replace_resources(
+                                cursor, session_id, compact, mode
+                            )
+                        else:
+                            await self._apply_resources(
+                                cursor, session_id, [mutation], mode
+                            )
+                    if mode == "primary":
+                        should_snapshot = True
+                    elif should_snapshot:
                         await cursor.execute(
                             f"DELETE FROM {self._table('session_mutations')} WHERE session_id = %s",
                             (session_id,),

@@ -48,7 +48,14 @@ class MysqlSessionReadQueries:
         async with connection.cursor() as cursor:
             await cursor.execute(f"SELECT session_id,{_projection('compact_state')},revision,last_sequence "
                 f"FROM {store._table('sessions')} WHERE session_id IN ({marks})",ids)
-            bases = await cursor.fetchall()
+            bases = list(await cursor.fetchall())
+            if store._resources_available:
+                for i, (sid, _, rev, last) in enumerate(bases):
+                    if await store._resource_status(cursor, sid) == "primary":
+                        state, _ = await store._resource_snapshot(
+                            cursor, sid, view=options
+                        )
+                        bases[i] = (sid, state, rev, last)
             delta = 'JSON_OBJECT(' + ','.join(f"'{op}',{_projection('mutation',op+'.')}" for op in ('upserts','patches','deletes')) + ')'
             await cursor.execute(f"SELECT session_id,revision,{delta} FROM {store._table('session_mutations')} "
                 f"WHERE session_id IN ({marks}) ORDER BY session_id,revision",ids)

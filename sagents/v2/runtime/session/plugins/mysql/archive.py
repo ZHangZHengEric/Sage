@@ -142,6 +142,9 @@ class MysqlSessionArchive(SerialSegments, SqlSessionArchive, _MysqlSessionState)
         ))
 
     async def _read_session_owner(self, cursor, session_id):
+        found, owner = await self._indexed_owner(cursor, session_id)
+        if found:
+            return owner
         # Selecting compact_state even in the fallback arm of COALESCE can
         # force InnoDB to read a multi-MiB overflow column on every poll.
         # The current delta contains the entire head. A JSON null owner is
@@ -159,6 +162,10 @@ class MysqlSessionArchive(SerialSegments, SqlSessionArchive, _MysqlSessionState)
         return ActorRef.model_validate(owner) if owner is not None else None
 
     async def _read_run_row(self, cursor, sid, run_id, *, include_command=False):
+        if await self._use_resources(cursor, sid):
+            return await super()._read_run_row(
+                cursor, sid, run_id, include_command=include_command
+            )
         payload = "r.value" if include_command else "JSON_REMOVE(r.value, '$.start_command', '$.request_context')"
         await cursor.execute(
             f"SELECT {payload}, s.revision, CAST(d.value->>'$.sessions[0].revision' AS UNSIGNED) "
@@ -186,6 +193,27 @@ class MysqlSessionArchive(SerialSegments, SqlSessionArchive, _MysqlSessionState)
                 if (boundary is not None and row.accepted_session_revision <= boundary < current
                         and await self._unchanged_archived_run(cursor, sid, run_id, boundary, current)):
                     return row
+        # Active serial work may already be in the current execution snapshot.
+        await cursor.execute(
+            f"SELECT JSON_EXTRACT(d.value,'$.runs') FROM {self._table('derived_state')} d JOIN {self._table('sessions')} s "
+            "ON s.session_id=d.session_id WHERE d.session_id=%s AND d.namespace=%s AND d.`key`=%s "
+            "AND CAST(d.value->>'$.sessions[0].revision' AS UNSIGNED)=s.revision "
+            "AND CAST(d.value->>'$.sessions[0].session_id' AS BINARY)=CAST(s.session_id AS BINARY) "
+            "AND JSON_LENGTH(d.value,'$.runs')>0",
+            (
+                sid,
+                archive_history_index.EXECUTION_NAMESPACE,
+                archive_history_index.EXECUTION_KEY,
+            ),
+        )
+        active = await cursor.fetchone()
+        if active:
+            for item in await asyncio.to_thread(_decode_json, active[0]):
+                if item["run_id"] == run_id and item["session_id"] == sid:
+                    if not include_command:
+                        item.pop("start_command", None)
+                        item.pop("request_context", None)
+                    return RunRowSnapshot.model_validate(item)
         return await super()._read_run_row(cursor, sid, run_id, include_command=include_command)
 
     async def _unchanged_archived_run(self, cursor, sid, run_id, boundary, current):

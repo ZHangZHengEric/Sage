@@ -29,6 +29,8 @@ from .._shared.aggregate import (
     _json as _json,
     _decode_json as _decode_json,
 )
+from .resource_reads import ResourceReads
+from .resources import resource_schema
 from .history import MysqlHistoryQueries
 from .workspace import MysqlWorkspaceQueries
 from .child_heads import MysqlManagedSessionHeads
@@ -47,6 +49,7 @@ _SCHEMA_TABLES = (
     "start_idempotency",
     "derived_state",
     "attachments",
+    "session_resources",
 )
 LOGGER = get_logger(__name__)
 
@@ -84,7 +87,7 @@ def parse_mysql_dsn(dsn: str) -> dict[str, Any]:
         "autocommit": False,
     }
 
-class _MysqlSessionState(MysqlManagedSessionHeads, MysqlRunMetadataQueries, MysqlSessionReadQueries, MysqlWorkspaceQueries, MysqlHistoryQueries, SqlSessionPersistence, DurableSessionLoading, SessionStoreCoordinator):
+class _MysqlSessionState(ResourceReads, MysqlManagedSessionHeads, MysqlRunMetadataQueries, MysqlSessionReadQueries, MysqlWorkspaceQueries, MysqlHistoryQueries, SqlSessionPersistence, DurableSessionLoading, SessionStoreCoordinator):
     """Single-process MySQL adapter around the shared state coordinator."""
 
     format_version = "sage.session.mysql/v2"
@@ -201,6 +204,17 @@ class _MysqlSessionState(MysqlManagedSessionHeads, MysqlRunMetadataQueries, Mysq
                     created = (
                         await self._bootstrap(connection) if self._provision_schema else ()
                     )
+                    self._resources_available = self._provision_schema or (
+                        self._physical_table("session_resources")
+                        in await self._existing_tables(connection)
+                    )
+                    if (
+                        self._resource_mode != "legacy"
+                        and not self._resources_available
+                    ):
+                        raise ValueError(
+                            "Provision the MySQL resource table before enabling it"
+                        )
                 LOGGER.info(
                     "session.mysql.ready",
                     "mysql session store ready",
@@ -391,6 +405,7 @@ class _MysqlSessionState(MysqlManagedSessionHeads, MysqlRunMetadataQueries, Mysq
             """,
             ),
         )
+        statements += (("session_resources", resource_schema(self)),)
         created: list[str] = []
         async with connection.cursor() as cursor:
             for name, statement in statements:

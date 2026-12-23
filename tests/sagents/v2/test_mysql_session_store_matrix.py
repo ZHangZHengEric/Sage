@@ -310,6 +310,7 @@ async def test_bootstrap_skips_existing_tables():
             "start_idempotency",
             "derived_state",
             "attachments",
+            "session_resources",
         }
     )
     created = await state._bootstrap(connection)
@@ -334,13 +335,14 @@ async def test_bootstrap_creates_missing_tables_only():
         "start_idempotency",
         "derived_state",
         "attachments",
+        "session_resources",
     )
     creates = [
         statement
         for statement in connection.cursor_obj.statements
         if "CREATE TABLE" in statement
     ]
-    assert len(creates) == 6
+    assert len(creates) == 7
     assert all("IF NOT EXISTS" in statement for statement in creates)
 
 

@@ -73,6 +73,12 @@ class SqlRunReads:
         await self._ensure_ready()
         async with self._reader_connection() as connection:
             async with connection.cursor() as cursor:
+                if getattr(
+                    self, "_resources_available", False
+                ) and await self._resource_status(cursor, session_id):
+                    return await self._resource_get(
+                        cursor, session_id, "positions", (key,)
+                    )
                 await cursor.execute(
                     f"SELECT COALESCE({delta}, {compact}, {fallback}) FROM {self._table('sessions')} s "
                     f"LEFT JOIN {self._table('session_mutations')} m "

@@ -142,13 +142,13 @@ async def test_mysql_owner_uses_latest_delta_and_only_reads_base_for_missing_pat
     archive = MysqlSessionArchive("mysql://unused/test")
     cursor = AsyncMock()
     owner = CONTEXT.actor.model_dump_json()
-    cursor.fetchone.side_effect = [(owner,), ("null",), (None,), (owner,)]
+    cursor.fetchone.side_effect = [None, (owner,), None, ("null",), None, (None,), (owner,)]
     assert await archive._read_session_owner(cursor, "sid") == CONTEXT.actor
     assert await archive._read_session_owner(cursor, "sid") is None
     assert await archive._read_session_owner(cursor, "sid") == CONTEXT.actor
     statements = [call.args[0] for call in cursor.execute.await_args_list]
-    assert all("compact_state" not in sql for sql in statements[:3])
-    assert "compact_state" in statements[3]
+    assert all("compact_state" not in sql for sql in statements[:6])
+    assert "compact_state" in statements[6]
 
 
 @pytest.mark.asyncio

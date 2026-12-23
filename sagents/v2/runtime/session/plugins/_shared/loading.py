@@ -124,8 +124,17 @@ class DurableSessionLoading(DurableAggregateCache):
     async def restore_session_backup(self, backup, **kwargs):
         return await super().restore_session_backup(backup, **kwargs)
 
-    @cached_session_operation
+    @cached_indexed_read
     async def list_session_runs(self, session_id):
+        if session_id not in self._loaded_session_ids or session_id in getattr(
+            self, "_archived_serial_prefix", ()
+        ):
+            async with self._indexed_reader("session_id", session_id) as reader:
+                query = getattr(reader, "_query_resource_runs", None)
+                if callable(query):
+                    rows = await query(session_id)
+                    if rows is not None:
+                        return rows
         await self._ensure_session_loaded(session_id)
         return await super().list_session_runs(session_id)
 

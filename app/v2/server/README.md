@@ -540,6 +540,30 @@ Run 进入 `COMPLETED` 时释放无需恢复的检查点。MySQL 和 PostgreSQL 
 应用前先停止相关 Worker，Redis 模式先完成归档并退役对应 Session 命名空间，再加上 `--apply --offline`。
 命令每批最多合并 128 条增量并原子提交，保留 Run 事件供回放和派生会话使用。
 
+### MySQL 会话分资源升级
+
+MySQL 直连与 Redis/MySQL 归档共用 `session_resources`。Run 状态和启动命令独立保存，检查点、交互、暂停、幂等回执及修订位置按各自的标识读取。单个资源压缩后按 256 KiB 分块，读取时校验顺序和摘要。事件仍在 `run_events`，附件仍在 `attachments`。主存储在同一事务中更新变化的资源、事件、索引和版本，无需定期重建整个 Session JSON。历史事件、有效检查点和幂等数据仍随业务增长。
+
+先备份数据库、Redis 和共享数据，验证备份可恢复。发布支持新表的代码时保持 `SAGE_V2_MYSQL_RESOURCE_MODE=legacy`。自动建表关闭的环境先执行 `provision`，再重启所有实例让连接池识别新表。命令使用 Server 的 MySQL 配置，表前缀默认留空，非默认环境需传 `--table-prefix`。
+
+```bash
+python -m app.v2.server.conversations.upgrade_mysql_resources provision --database sage_v2
+python -m app.v2.server.conversations.upgrade_mysql_resources status --database sage_v2 --session-id "$SID"
+python -m app.v2.server.conversations.upgrade_mysql_resources shadow --database sage_v2 --session-id "$SID"
+```
+
+旧实例排空后再构建旁路数据。可重复指定 `--session-id`，逐个处理，避免同时回放多个大会话。迁移需要临时表权限和本地临时空间，建议设定受保护的 `TMPDIR`。使用独立维护进程，预留旧库、暂存表、新表和回滚日志所需空间。会话在校验期间变化时，本次发布失败，可在低峰重试。首次构建的耗时取决于历史数据量，发布时复制暂存行仍需要短期数据库写锁，优先选择闲置会话。
+
+`shadow` 保留旧快照和增量，保留原读路径，后续在同一事务双写。切换前检查历史结果、事件、权限、幂等和冷恢复，并确认归档已追平。完成所有实例升级并排空旧读写者后，才可执行以下不可直接回退的步骤。
+
+```bash
+python -m app.v2.server.conversations.upgrade_mysql_resources promote --database sage_v2 --session-id "$SID" --retire-legacy
+```
+
+命令重新按旧格式独立回放，逐资源核对摘要、事件边界和回执引用。版本和旁路代次匹配后在一个事务中发布主存储、用小型头部替换旧快照并回收原增量。已切换的会话始终使用新格式。配置仅决定新会话格式，不能用修改环境变量回退已迁移会话。回滚应用时保留支持新格式的版本，回退到旧格式需要恢复一致备份并处理备份后的新增写入。PostgreSQL 和文件插件的存储格式不变。
+
+### 诊断正文存储
+
 模型诊断正文使用共享数据目录下的 `diagnostic-evidence/` 保存不可变 gzip 文件，SQL 仅保存小型记录与引用。部署与备份应一起保留数据库和该目录。查询及诊断包下载按需还原完整请求、响应和流式事件。成功请求正文保留 3 天，失败及未完成请求保留 7 天，诊断摘要和 SQL 性能指标保留 30 天。压缩正文默认预算为 4 GiB，超限时优先淘汰最早到期的终态记录，导出会标记正文过期原因。后台每分钟分批执行保留策略，未引用文件留出一小时宽限后回收。预算按当前有效引用计算，多实例通过 SQL 事务锁串行清理，避免滚动发布期间重复淘汰。
 
 旧版内联诊断可以运行 `python -m app.v2.server.observability.maintenance` 分批无损迁移。受控维护连接可加 `--disable-binlog`，该选项仅关闭本次维护进程连接的 binlog，并要求相应 MySQL 权限。应先完成新版切流并排空旧实例，再迁移旧正文，迁移后逐条校验后才能安排表文件空间回收。Sage 的 MySQL SessionStore 连接使用会话级 `binlog_row_image=MINIMAL`，以避免会话版本号更新重复记录未变的快照字段。

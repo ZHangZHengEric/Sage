@@ -13,12 +13,23 @@ def _admissions_cte(table, marks):
        invocation_mode VARCHAR(64) PATH '$.start_command.invocation_mode',
        task_name JSON PATH '$.start_command.config.metadata.task_name',
        parent_run_id VARCHAR(128) PATH '$.start_command.parent_run_id'"""
-    return f"""WITH sources AS (
+    extra = ""
+    if getattr(getattr(table, "__self__", None), "_resources_available", False):
+        extra = f"""UNION ALL
+          SELECT a.session_id, r.*, a.revision
+          FROM selected_sessions a JOIN {table("session_resources")} h
+            ON h.session_id=a.session_id AND h.kind='manifest' AND h.flag='primary' AND h.ordinal=a.revision
+          JOIN {table("session_resources")} x ON x.session_id=a.session_id AND x.kind='runs' AND x.part=0
+          JOIN JSON_TABLE(x.summary, '$' COLUMNS ({fields})) r ON TRUE"""
+    return f"""WITH selected_sessions AS (
+      SELECT session_id,revision FROM {table("sessions")} WHERE session_id IN ({marks})
+    ), sources AS (
       SELECT s.session_id, r.*, CAST(JSON_UNQUOTE(JSON_EXTRACT(s.compact_state,'$.sessions[0].revision')) AS UNSIGNED) revision
-      FROM {table('sessions')} s, JSON_TABLE(s.compact_state, '$.runs[*]' COLUMNS ({fields})) r
-      WHERE s.session_id IN ({marks})
+      FROM {table("sessions")} s, JSON_TABLE(s.compact_state, '$.runs[*]' COLUMNS ({fields})) r
+      WHERE s.session_id IN (SELECT session_id FROM selected_sessions)
+      {extra}
       UNION ALL
-      SELECT m.session_id, r.*, m.revision FROM {table('session_mutations')} m,
+      SELECT m.session_id, r.*, m.revision FROM {table("session_mutations")} m,
         JSON_TABLE(m.mutation, '$.upserts.runs[*]' COLUMNS ({fields})) r WHERE m.session_id IN ({marks})
     ), admissions AS (
       SELECT *, ROW_NUMBER() OVER (PARTITION BY session_id,run_id ORDER BY revision DESC) admission_position FROM sources

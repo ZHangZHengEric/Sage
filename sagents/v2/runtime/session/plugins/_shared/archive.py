@@ -28,6 +28,11 @@ class SqlSessionArchive:
                 await connection.rollback()
                 return 0
             revision, last_sequence, base = row
+            if getattr(
+                self, "_resources_available", False
+            ) and await self._resource_status(cursor, sid):
+                await connection.rollback()
+                return 0
             await cursor.execute(
                 f"SELECT revision FROM {self._table('session_mutations')} "
                 "WHERE session_id = %s ORDER BY revision LIMIT %s",
@@ -260,7 +265,16 @@ class SqlSessionArchive:
                     if row is None:
                         raise ValueError("Session archive base is missing")
                     current = int(row[0])
-                    compact_revision = await self._archive_replay_boundary(cursor, sid, current)
+                    mode = (
+                        await self._resource_write_mode(cursor, sid)
+                        if getattr(self, "_resources_available", False)
+                        else None
+                    )
+                    compact_revision = (
+                        current
+                        if mode == "primary"
+                        else await self._archive_replay_boundary(cursor, sid, current)
+                    )
                     index = await self._read_archive_history_index(
                         cursor, sid, current, key=archive_history_index.RECENT_KEY,
                     )
@@ -304,7 +318,8 @@ class SqlSessionArchive:
                             f"INSERT INTO {self._table('run_events')} (session_id, run_id, run_sequence, session_sequence, event) VALUES (%s, %s, %s, %s, CAST(%s AS {self.json_type}))",
                             events,
                         )
-                        mutations_to_insert.append((sid, revision, encoded))
+                        if mode != "primary":
+                            mutations_to_insert.append((sid, revision, encoded))
                         locations = sorted(self._location_rows(sid, delta["upserts"]))
                         await self._insert_batches(
                             cursor, self._archive_locations_sql(), locations
@@ -366,6 +381,17 @@ class SqlSessionArchive:
                                 last_head["last_sequence"], self._storage_datetime(last_head["updated_at"]), sid,
                             ),
                         )
+                    if mode and current > initial_revision:
+                        await self._apply_resources(
+                            cursor,
+                            sid,
+                            (
+                                delta
+                                for number, _, delta, *_ in prepared
+                                if number > initial_revision
+                            ),
+                            mode,
+                        )
                     if patch_states and current > initial_revision:
                         # can_extend_recent excluded deletions. Only transfer
                         # changed states and preserve the complete roster in SQL.
@@ -380,7 +406,11 @@ class SqlSessionArchive:
                         await self._write_workspace_projection(cursor, sid, current, states)
                     if current > initial_revision:
                         journal_size = current - compact_revision
-                        if journal_size >= _COMPACT_ARCHIVE_EVERY or closed_revision and last_head["last_sequence"] >= 512:
+                        if mode != "primary" and (
+                            journal_size >= _COMPACT_ARCHIVE_EVERY
+                            or closed_revision
+                            and last_head["last_sequence"] >= 512
+                        ):
                             # A batch may contain acceptance of the next Run.
                             # Keep that mutable suffix outside the archived prefix.
                             through_revision = min(closed_revision or current, compact_revision + _MAX_ARCHIVE_COMPACTION_REVISIONS)
@@ -539,8 +569,19 @@ class SqlSessionArchive:
                     if previous is not None and int(previous[0]) >= revision:
                         await connection.rollback()
                         return
-                    compact = await asyncio.to_thread(
-                        lambda: _json(self._compact_state(payload))
+                    mode = (
+                        await self._resource_write_mode(
+                            cursor, sid, new=previous is None
+                        )
+                        if getattr(self, "_resources_available", False)
+                        else None
+                    )
+                    compact = (
+                        self._resource_envelope(head)
+                        if mode == "primary"
+                        else await asyncio.to_thread(
+                            lambda: _json(self._compact_state(payload))
+                        )
                     )
                     if previous is None:
                         await cursor.execute(
@@ -639,7 +680,16 @@ class SqlSessionArchive:
                             for run in payload.get("runs", ())
                         },
                     )
-                    await self._write_execution_snapshot(cursor, sid, self._compact_state(payload))
+                    if mode:
+                        await self._replace_resources(
+                            cursor, sid, self._compact_state(payload), mode
+                        )
+                    if mode == "primary":
+                        await self._clear_legacy_execution(cursor, sid)
+                    else:
+                        await self._write_execution_snapshot(
+                            cursor, sid, self._compact_state(payload)
+                        )
                     index = archive_history_index.from_snapshot(payload)
                     if index["serial"]:
                         for events in payload.get("run_events", {}).values():

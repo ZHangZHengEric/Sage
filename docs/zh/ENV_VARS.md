@@ -28,6 +28,7 @@ ref: v2-ENV_VARS
 | `SAGE_SERVER_SESSION_STORE_KEY_PREFIX` | 可显式指定 Redis 会话命名空间；共享会话的实例须使用相同前缀。 |
 | `SAGE_SERVER_RUN_EXPORT_MAX_BYTES` | 默认值为 `134217728`（128 MiB），须设为正整数，单位为字节。Run 工程下载（`/files`）与版本查询（`/files/version`）均按排除指定条目后所有普通文件的未压缩总大小计算，超限时均返回 HTTP 413。 |
 | `SAGE_SERVER_SESSION_CACHE_MAX_BYTES` | 默认未设置，使用会话后端的默认值。为进程内 Session 缓存的估算大小设置正数字节阈值；须使用 SQL 会话存储，不是进程内存硬上限。 |
+| `SAGE_V2_MYSQL_RESOURCE_MODE` | 新建 MySQL 会话的存储格式。默认 `legacy` 保留原格式，`shadow` 双写，`primary` 使用分资源存储。所有读写实例支持新格式后才能开启主存储。已有会话需单独迁移。 |
 | `SAGE_SERVER_MYSQL_URL` | 必须配置的 MySQL 连接地址 |
 | `SAGE_SERVER_POSTGRES_URL` | 使用 PostgreSQL 会话后端时的连接 URL |
 | `SAGE_SERVER_HOST` | `127.0.0.1` |
