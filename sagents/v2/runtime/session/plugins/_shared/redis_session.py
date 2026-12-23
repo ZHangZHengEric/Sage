@@ -37,7 +37,7 @@ from sagents.v2.runtime.session.journal import RunRowSnapshot
 
 from .aggregate import _json
 import sagents.v2.runtime.session.plugins._shared.archive_history_index as archive_history_index
-from .cache import cached_session_operation
+from .cache import IndexedReadChanged, cached_indexed_read, cached_session_operation
 from .loading import DurableSessionLoading
 
 
@@ -201,6 +201,36 @@ class RedisSessionCoordination:
             raise
 
     @asynccontextmanager
+    async def _watch_archive_read(self, sid):
+        """Validate a read-only SQL snapshot without serializing Session writers.
+
+        WATCH also detects delete/restore at the same revision. Both positive
+        results and authorization/not-found errors belong to this generation.
+        """
+        from redis.exceptions import WatchError
+
+        await self._ensure_ready()
+        key = self._session_key(sid)
+        async with self._redis.pipeline() as pipe:
+            await pipe.watch(key)
+            try:
+                yield pipe
+            except SageV2Error as exc:
+                error = exc
+            else:
+                error = None
+            pipe.multi()
+            pipe.exists(key)
+            try:
+                await pipe.execute()
+            except WatchError as exc:
+                raise IndexedReadChanged(coordination_error(
+                    "Session changed during archive read", code="runtime.coordination_busy", retryable=True,
+                ).info) from exc
+            if error is not None:
+                raise error
+
+    @asynccontextmanager
     async def _indexed_reader(self, identity_key, identity, *, through_sequence=None):
         # The SQL archive is authoritative only after Redis acknowledges the
         # same version, or when no Redis execution state remains.
@@ -211,11 +241,11 @@ class RedisSessionCoordination:
         if sid is None:
             yield None
             return
-        async with self._guard("session:" + sid, "indexed_reader"):
+        async with self._watch_archive_read(sid) as pipe:
             names = ("revision", "archived_revision", "deleted")
             if through_sequence is not None:
                 names += ("archived_prefix",)
-            revision, archived, deleted, *prefix = await self._redis.hmget(self._session_key(sid), names)
+            revision, archived, deleted, *prefix = await pipe.hmget(self._session_key(sid), names)
             if deleted == "1":
                 if identity_key == "session_id":
                     yield None
@@ -223,7 +253,7 @@ class RedisSessionCoordination:
                 code = "run.not_found" if identity_key == "run_id" else f"{identity_key}.not_found"
                 raise self._not_found(code, identity)
             if revision is None:
-                eligible = not await self._redis.sismember(self._key("resident"), sid)
+                eligible = not await pipe.sismember(self._key("resident"), sid)
             else:
                 eligible = revision == archived
                 if (not eligible and identity_key == "run_id" and sid in self._archived_serial_prefix
@@ -410,7 +440,7 @@ class RedisSessionCoordination:
             return None
         return groups, suffix, spanning[0] if spanning else None
 
-    @cached_session_operation
+    @cached_indexed_read
     async def read_indexed_session_page(
         self, session_id, context, *, after_sequence=None, before_sequence=None, limit,
     ):
@@ -418,14 +448,14 @@ class RedisSessionCoordination:
         if not callable(query):
             return None
         key = self._session_key(session_id)
-        async with self._guard("session:" + session_id, "read_indexed_session_page"):
-            revision, archived, deleted, prefix, sequence = await self._redis.hmget(
+        async with self._watch_archive_read(session_id) as pipe:
+            revision, archived, deleted, prefix, sequence = await pipe.hmget(
                 key, ("revision", "archived_revision", "deleted", "archived_prefix", "last_sequence"),
             )
             if deleted == "1":
                 return None
             if revision == archived:
-                if revision is None and await self._redis.sismember(self._key("resident"), session_id):
+                if revision is None and await pipe.sismember(self._key("resident"), session_id):
                     return None
                 return await query(session_id, context=context, after_sequence=after_sequence,
                                    before_sequence=before_sequence, limit=limit)
@@ -468,46 +498,27 @@ class RedisSessionCoordination:
 
     async def _read_archived_command(self, session_id, query, *args, archived_run_id=None):
         """Use SQL only while its acknowledged Redis generation remains current."""
-        from redis.exceptions import WatchError
-
         if query is None:
             return False, None
-        await self._ensure_ready()
         key = self._session_key(session_id)
-        async with self._redis.pipeline() as pipe:
-            # WATCH is read-only here. Writers never wait for the SQL query.
-            # Watching the key also detects delete/restore at the same revision.
-            await pipe.watch(key)
-            revision, archived, deleted = await pipe.hmget(key, ("revision", "archived_revision", "deleted"))
-            if deleted == "1":
-                return False, None
-            if revision != archived:
-                # A newer local overlay contains every Run admitted after
-                # the sparse prefix. WATCH fences restore/delete during SQL.
-                prefix = self._archived_serial_prefix.get(session_id)
-                if (archived_run_id is None or prefix is None or not archived
-                        or int(archived) < prefix or archived_run_id in self._runs
-                        or revision != str(self._persisted_session_revisions.get(session_id))):
+        try:
+            async with self._watch_archive_read(session_id) as pipe:
+                revision, archived, deleted = await pipe.hmget(key, ("revision", "archived_revision", "deleted"))
+                if deleted == "1":
                     return False, None
-            if revision is None and await pipe.sismember(self._key("resident"), session_id):
-                return False, None
-            result = None
-            try:
-                result = await query(session_id, *args)
-            except SageV2Error as exc:
-                # A concurrent delete/restore may have changed ownership.
-                error = exc
-            else:
-                error = None
-            pipe.multi()
-            pipe.exists(key)
-            try:
-                await pipe.execute()
-            except WatchError:
-                return False, None
-            if error is not None:
-                raise error
-            return True, result
+                if revision != archived:
+                    # A newer local overlay contains every Run admitted after
+                    # the sparse prefix. WATCH fences restore/delete during SQL.
+                    prefix = self._archived_serial_prefix.get(session_id)
+                    if (archived_run_id is None or prefix is None or not archived
+                            or int(archived) < prefix or archived_run_id in self._runs
+                            or revision != str(self._persisted_session_revisions.get(session_id))):
+                        return False, None
+                if revision is None and await pipe.sismember(self._key("resident"), session_id):
+                    return False, None
+                return True, await query(session_id, *args)
+        except IndexedReadChanged:
+            return False, None
 
     def committed_memory_events(self, run_id):
         """Snapshot only a small, already-persisted serial Run without taking a reader lease."""
@@ -617,7 +628,7 @@ class RedisSessionCoordination:
                     await self._expand_serial_prefix_locked(session_id)
         return await SessionStoreCoordinator.latest_authorized_session_command(self, session_id, context)
 
-    @cached_session_operation
+    @cached_indexed_read
     async def read_interrupted_run_recovery_state(self, run_id):
         if self._resource_is_loaded("runs", run_id):
             return None
@@ -629,14 +640,14 @@ class RedisSessionCoordination:
         if sid is None:
             return None
         key = self._session_key(sid)
-        async with self._guard("session:" + sid, "read_interrupted_run_recovery_state"):
-            revision, archived, deleted = await self._redis.hmget(
+        async with self._watch_archive_read(sid) as pipe:
+            revision, archived, deleted = await pipe.hmget(
                 key, ("revision", "archived_revision", "deleted"),
             )
             if deleted == "1":
                 raise self._not_found("run.not_found", run_id)
             if revision is None:
-                if await self._redis.sismember(self._key("resident"), sid):
+                if await pipe.sismember(self._key("resident"), sid):
                     return None
                 return await self._archive._query_interrupted_run_recovery_state(run_id)
             if revision == archived:
@@ -761,14 +772,13 @@ class RedisSessionCoordination:
         if revision and indexed == revision and commit and commit == activity and owner is not None:
             self._authorize_session_owner(None if owner == "null" else ActorRef.model_validate_json(owner), context)
             return
-        if revision is None and callable(getattr(self._archive, "archived_cleanup_head", None)):
-            async with self._guard("session:" + session_id, "authorize_session_actor"):
-                if not await self._redis.exists(self._session_key(session_id)) and not await self._redis.sismember(self._key("resident"), session_id):
-                    async with self._archive.session_guard(session_id):
-                        head = await self._archive.archived_cleanup_head(session_id)
-                    if head is not None and head[0] is not None:
-                        self._authorize_session_owner(ActorRef.model_validate(head[0]), context)
-                        return
+        if revision is None:
+            verified, head = await self._read_archived_command(
+                session_id, getattr(self._archive, "archived_cleanup_head", None),
+            )
+            if verified and head is not None and head[0] is not None:
+                self._authorize_session_owner(ActorRef.model_validate(head[0]), context)
+                return
         await super().authorize_session_actor(session_id, context)
 
     async def delete_session(self, session_id, *, context=None, expected_sessions=None):

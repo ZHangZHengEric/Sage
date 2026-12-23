@@ -5,6 +5,7 @@ import os
 from .._shared.archive import SqlSessionArchive, _MAX_ARCHIVE_COMPACTION_REVISIONS
 from .._shared import archive_history_index
 from .._shared.aggregate import SessionJournalReplay, _decode_json, _json
+from sagents.v2.contracts.principals import ActorRef
 from sagents.v2.contracts.run_state import TERMINAL_RUN_STATES
 from sagents.v2.runtime.session.journal import RunRowSnapshot
 from .state import _MysqlSessionState
@@ -140,24 +141,67 @@ class MysqlSessionArchive(SerialSegments, SqlSessionArchive, _MysqlSessionState)
             sid, archive_history_index.EXECUTION_NAMESPACE, archive_history_index.EXECUTION_KEY, _json(execution),
         ))
 
+    async def _read_session_owner(self, cursor, session_id):
+        # Selecting compact_state even in the fallback arm of COALESCE can
+        # force InnoDB to read a multi-MiB overflow column on every poll.
+        # The current delta contains the entire head. A JSON null owner is
+        # authoritative, unlike a missing path in a legacy mutation.
+        await cursor.execute(
+            "SELECT JSON_EXTRACT(m.mutation, '$.upserts.sessions[0].owner') "
+            f"FROM {self._table('sessions')} s JOIN {self._table('session_mutations')} m "
+            "ON m.session_id=s.session_id AND m.revision=s.revision WHERE s.session_id=%s",
+            (session_id,),
+        )
+        row = await cursor.fetchone()
+        if row is None or row[0] is None:
+            return await super()._read_session_owner(cursor, session_id)
+        owner = _decode_json(row[0])
+        return ActorRef.model_validate(owner) if owner is not None else None
+
     async def _read_run_row(self, cursor, sid, run_id, *, include_command=False):
         payload = "r.value" if include_command else "JSON_REMOVE(r.value, '$.start_command', '$.request_context')"
         await cursor.execute(
-            f"SELECT {payload} FROM {self._table('derived_state')} r "
+            f"SELECT {payload}, s.revision, CAST(d.value->>'$.sessions[0].revision' AS UNSIGNED) "
+            f"FROM {self._table('derived_state')} r "
             f"JOIN {self._table('derived_state')} d ON d.session_id = r.session_id "
             "AND d.namespace = %s AND d.`key` = %s "
             f"JOIN {self._table('sessions')} s ON s.session_id = r.session_id "
             "WHERE r.session_id = %s AND r.namespace = %s AND r.`key` = %s "
-            "AND s.revision = CAST(d.value->>'$.sessions[0].revision' AS UNSIGNED)",
+            "AND CAST(r.value->>'$.accepted_session_revision' AS UNSIGNED) "
+            "<= CAST(d.value->>'$.sessions[0].revision' AS UNSIGNED)",
             (archive_history_index.EXECUTION_NAMESPACE, archive_history_index.EXECUTION_KEY,
              sid, _RUN_NAMESPACE, run_id),
         )
         record = await cursor.fetchone()
         if record is not None:
-            row = RunRowSnapshot.model_validate(_decode_json(record[0]))
+            raw, current, boundary = record
+
+            def decode():
+                return RunRowSnapshot.model_validate(_decode_json(raw))
+
+            row = await asyncio.to_thread(decode) if include_command else decode()
             if row.session_id == sid and row.run_id == run_id and row.state in TERMINAL_RUN_STATES:
-                return row
+                if current == boundary:
+                    return row
+                if (boundary is not None and row.accepted_session_revision <= boundary < current
+                        and await self._unchanged_archived_run(cursor, sid, run_id, boundary, current)):
+                    return row
         return await super()._read_run_row(cursor, sid, run_id, include_command=include_command)
+
+    async def _unchanged_archived_run(self, cursor, sid, run_id, boundary, current):
+        # Compaction can lag by many Runs. Certify only the intervening range
+        # in this same repeatable-read snapshot. The primary key makes counting
+        # unchanged revisions sufficient to detect both gaps and edits.
+        await cursor.execute(
+            f"SELECT COUNT(*) FROM {self._table('session_mutations')} "
+            "WHERE session_id=%s AND revision>%s AND revision<=%s "
+            "AND NOT COALESCE(JSON_CONTAINS(mutation, JSON_OBJECT('run_id', %s), '$.upserts.runs'),0) "
+            "AND NOT COALESCE(JSON_CONTAINS(mutation, JSON_OBJECT('run_id', %s), '$.patches.runs'),0) "
+            "AND NOT COALESCE(JSON_CONTAINS(mutation, JSON_QUOTE(%s), '$.deletes.runs'),0)",
+            (sid, boundary, current, run_id, run_id, run_id),
+        )
+        count, = await cursor.fetchone()
+        return count == current - boundary
 
     async def _legacy_execution_row(self, cursor, sid):
         """Project an old, fully settled serial snapshot inside MySQL."""

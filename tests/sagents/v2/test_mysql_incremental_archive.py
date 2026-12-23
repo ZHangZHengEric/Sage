@@ -404,3 +404,36 @@ async def test_mysql_closed_segment_survives_racing_backfills_and_cold_replay(my
         assert await mysql_archive._query_revision_sequence(sid, revision) == head["revision_sequences"][str(revision)]
     finally:
         await value.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mysql_archive", ["mysql"], indirect=True)
+async def test_mysql_run_index_requires_contiguous_untouched_suffix(mysql_archive):
+    import json
+
+    await mysql_archive._ensure_ready()
+    async with mysql_archive._writer_connection() as connection, connection.cursor() as cursor:
+        try:
+            await cursor.execute(
+                f"INSERT INTO {mysql_archive._table('sessions')} "
+                "(session_id, revision, last_sequence, created_at, updated_at, compact_state) "
+                "VALUES ('sid', 4, 4, NOW(), NOW(), JSON_OBJECT())"
+            )
+            table = mysql_archive._table("session_mutations")
+            await cursor.execute(
+                f"INSERT INTO {table} (session_id,revision,mutation) VALUES "
+                "('sid', 3, JSON_OBJECT()), ('sid', 4, JSON_OBJECT())"
+            )
+            check = mysql_archive._unchanged_archived_run
+            assert await check(cursor, "sid", "run_a", 2, 4)
+            for op in ("upserts", "patches", "deletes"):
+                identities = ["run_b", "run_a"]
+                rows = [[rid] if op == "deletes" else {"run_id": rid, "state": "completed"} for rid in identities]
+                await cursor.execute(f"UPDATE {table} SET mutation=%s WHERE session_id='sid' AND revision=3",
+                                     (json.dumps({op: {"runs": rows}}),))
+                assert not await check(cursor, "sid", "run_a", 2, 4)
+                assert await check(cursor, "sid", "run_c", 2, 4)
+            await cursor.execute(f"DELETE FROM {table} WHERE session_id='sid' AND revision=3")
+            assert not await check(cursor, "sid", "run_a", 2, 4)
+        finally:
+            await connection.rollback()

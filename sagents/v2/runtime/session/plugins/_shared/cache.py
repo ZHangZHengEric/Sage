@@ -10,6 +10,7 @@ from contextvars import Context, ContextVar
 from functools import wraps
 from typing import Any
 
+from sagents.v2.contracts.errors import SageV2Error
 from sagents.v2.contracts.run_state import RunState, TERMINAL_RUN_STATES
 
 
@@ -18,6 +19,24 @@ def cached_session_operation(function):
     async def protected(self, *args, **kwargs):
         async with self._session_cache.operation(function.__name__):
             return await function(self, *args, **kwargs)
+
+    return protected
+
+
+class IndexedReadChanged(SageV2Error):
+    """The archive read lost its Session generation before returning."""
+
+
+def cached_indexed_read(function):
+    """Retry only a pure point/page read, before exposing its result."""
+    @cached_session_operation
+    @wraps(function)
+    async def protected(self, *args, **kwargs):
+        try:
+            return await function(self, *args, **kwargs)
+        except IndexedReadChanged:
+            pass
+        return await function(self, *args, **kwargs)
 
     return protected
 
