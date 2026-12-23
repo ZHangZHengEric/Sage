@@ -163,3 +163,14 @@ MCP 服务（`web-router-mcp`，已用 `0.17.0` 测试），在不提供任何 A
 服务进程之前进行检查：版本不是 `0.17.0`、未提供或提供了格式错误的密钥报告，或从显式
 `--env-file` 以外的位置加载了密钥时，示例会拒绝该进程并停止。每次工具调用的上限为
 120 秒。该示例同样由宿主显式调用，不会改动内置 provider 列表、默认搜索行为或回退逻辑。
+
+## 可选的 TinyFish MCP 示例
+
+[TinyFish MCP 示例](../../examples/v2/TINYFISH_MCP.md)通过 Streamable HTTP 使用
+TinyFish 托管的 MCP 服务（`https://agent.tinyfish.ai/mcp`），演示搜索结果如何变成抓取结果。
+示例只按名称调用 `search` 和 `fetch_content`，是固定的只读演示：对一个公开文档查询执行一次
+搜索（限定 `docs.python.org`），再抓取第一个使用 HTTPS 且主机恰好为 `docs.python.org` 的结果。
+搜索没有结果，或没有结果位于该主机时，不会抓取并直接结束；抓取失败或页面没有正文时以错误退出。示例需要在 `TINYFISH_API_KEY` 中提供 TinyFish API Key，以
+`X-API-Key` 请求头发送，并以客户端名称 `sage` 标识自己。用量限制与费用见
+https://docs.tinyfish.ai 。该示例同样由宿主显式调用，不会改动内置 provider 列表、默认搜索
+行为或回退逻辑。示例页面说明了会发送到托管服务的内容。

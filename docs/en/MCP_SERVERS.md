@@ -189,3 +189,18 @@ it: it refuses a process that is not `0.17.0`, gives no or a malformed key
 report, or loaded keys from anywhere but an explicit `--env-file`. Tool calls are bounded
 at 120 seconds. It is also an explicit host-side call demo and does not change
 the built-in provider list, default search behavior, or fallback.
+
+## Opt-in TinyFish MCP example
+
+The [TinyFish MCP example](../../examples/v2/TINYFISH_MCP.md) uses TinyFish's
+hosted MCP server at `https://agent.tinyfish.ai/mcp` over Streamable HTTP and
+shows how a search hit becomes a fetch result. It calls only `search` and
+`fetch_content`, by name, as a fixed read-only demo: one search on a public
+documentation query limited to `docs.python.org`, then a fetch of the first
+result whose URL is HTTPS on exactly `docs.python.org`. An empty search, or one
+with no result on that host, ends the run without a fetch; a failed fetch or a
+page with no text exits with an error. It needs a TinyFish API key in `TINYFISH_API_KEY`, sent as
+`X-API-Key`, and identifies itself with the client name `sage`. Usage limits and
+charges are on https://docs.tinyfish.ai. It is also an explicit host-side call
+demo and does not change the built-in provider list, default search behavior, or
+fallback. Its page lists what is sent to the hosted service.
