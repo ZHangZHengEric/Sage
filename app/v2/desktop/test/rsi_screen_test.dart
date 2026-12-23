@@ -14,6 +14,7 @@ import 'package:sage_desktop_v2/src/state/workspace_controller.dart';
 import 'package:sage_desktop_v2/src/ui/rsi_screen.dart';
 
 class RsiApi extends V2ApiClient {
+  Map<String, Object?>? finalVerification;
   int applications = 0;
   bool running = false;
   bool interrupted = false;
@@ -71,6 +72,10 @@ class RsiApi extends V2ApiClient {
   }) async => {
     'id': runId,
     'workspace_path': '/tmp/sage-rsi/$runId/workspace',
+    if (finalVerification != null)
+      'result': {
+        'report': {'final_verification': finalVerification},
+      },
     'resumable': interrupted,
     'external_host': externalHost,
     'human_test_phase_recovery': phaseRecovery,
@@ -516,6 +521,65 @@ class FailedConfigurationApi extends DatasetRevisionApi {
 }
 
 void main() {
+  for (final reused in <bool?>[true, false, null]) {
+    testWidgets('final verification with evaluation_reused=$reused', (
+      tester,
+    ) async {
+      Map<String, Object?> evaluation(String id) => {
+        'cases': [
+          {
+            'case': {'id': id},
+            'grade': {'score': 1, 'passed': true},
+          },
+        ],
+      };
+      final api = RsiApi()
+        ..finalVerification = {
+          'passed': false,
+          'evaluation_reused': ?reused,
+          'baseline': evaluation('original-case'),
+          'candidate': evaluation(
+            reused == true ? 'original-case' : 'candidate-case',
+          ),
+        };
+      final controller = WorkspaceController(api: api);
+      addTearDown(() {
+        controller.dispose();
+        api.close();
+      });
+      await tester.pumpWidget(
+        MaterialApp(
+          home: RsiScreen(
+            controller: controller,
+            agentId: 'agent',
+            agentName: 'Sage',
+          ),
+        ),
+      );
+      await tester.pumpAndSettle();
+      final section = find.text('独立最终测试 · 未通过');
+      await tester.scrollUntilVisible(
+        section,
+        400,
+        scrollable: find.byType(Scrollable).first,
+      );
+      await tester.pumpAndSettle();
+      await tester.tap(section);
+      await tester.pumpAndSettle();
+      expect(find.text('原始版本'), findsOneWidget);
+      expect(find.textContaining('original-case'), findsOneWidget);
+      final note = find.textContaining('未单独评估候选版本');
+      if (reused == true) {
+        expect(note, findsOneWidget);
+        expect(find.text('候选版本'), findsNothing);
+      } else {
+        expect(note, findsNothing);
+        expect(find.text('候选版本'), findsOneWidget);
+        expect(find.textContaining('candidate-case'), findsOneWidget);
+      }
+    });
+  }
+
   testWidgets(
     'failed experiment restores all settings after page recreation and polling preserves edits',
     (tester) async {

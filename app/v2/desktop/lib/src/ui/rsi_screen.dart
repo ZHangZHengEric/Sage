@@ -2642,8 +2642,17 @@ class _RsiScreenState extends State<RsiScreen> {
                 text(finalCheck['reason']?.toString() ?? ''),
                 heading(t('原始版本', 'Original version')),
                 evaluation(map(finalCheck['baseline'])),
-                heading(t('候选版本', 'Candidate version')),
-                evaluation(map(finalCheck['candidate'])),
+                if (finalCheck['evaluation_reused'] == true)
+                  text(
+                    t(
+                      '候选版本复用了原始版本的最终测试结果，未单独评估候选版本。',
+                      'The candidate reused the original test results. No separate candidate evaluation ran.',
+                    ),
+                  )
+                else ...[
+                  heading(t('候选版本', 'Candidate version')),
+                  evaluation(map(finalCheck['candidate'])),
+                ],
               ],
             ),
           ExpansionTile(
