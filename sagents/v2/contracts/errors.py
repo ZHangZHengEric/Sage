@@ -79,13 +79,15 @@ def errors_before_side_effect(code: str) -> Iterator[None]:
                 code=code,
                 category=ErrorCategory.VALIDATION,
                 message=exception_diagnostic_message(exc),
+                safe_to_resume=True,
             )
         )
+        # A preflight cannot make a lost sandbox resumable or override an
+        # explicit report about effects from an earlier stage of the call.
         raise SageV2Error(
             info.model_copy(
                 update={
-                    "safe_to_resume": True,
-                    "metadata": {**info.metadata, "side_effect_state": "not_applied"},
+                    "metadata": {"side_effect_state": "not_applied", **info.metadata},
                 }
             )
         ) from exc

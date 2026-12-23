@@ -803,6 +803,36 @@ async def test_filesystem_catalog_preserves_complete_yaml_description(tmp_path, 
 
 
 @pytest.mark.asyncio
+async def test_inherited_lookup_failure_after_load_does_not_erase_activation():
+    provider, workspace, activations, _ = loader_for(bundle("alpha", "# Alpha"))
+
+    async def inherited(run_id):
+        return ("invalid",)
+
+    class FailingHistoryCatalog(InMemorySkillProvider):
+        async def get_skill(self, name, *, run_id):
+            if name == "invalid":
+                raise ValueError("invalid historical entry")
+            return await super().get_skill(name, run_id=run_id)
+
+    loader = SkillLoader(
+        catalog=FailingHistoryCatalog((bundle("alpha", "# Alpha"),)),
+        source=provider, workspace=workspace, activations=activations,
+        inherited_skills=inherited,
+    )
+    plugin = SkillToolPlugin(loader)
+    with pytest.raises(SageV2Error) as caught:
+        await plugin.executor.execute(ToolCall(
+            tool_call_id="call_1", tool_name="load_skill",
+            arguments={"skill_name": "alpha", "session_id": None},
+            operation_id="operation_1", idempotency_key="key_1", owner_run_id="run_1",
+        ), CONTEXT)
+    assert caught.value.info.code == "skill.lookup_failed"
+    assert caught.value.info.metadata["side_effect_state"] == "unknown"
+    assert [v.descriptor.name for v in await activations.list_loaded(run_id="run_1")] == ["alpha"]
+
+
+@pytest.mark.asyncio
 async def test_skill_preflight_failure_is_known_but_materialization_failure_is_not():
     provider, workspace, activations, loader = loader_for(bundle("alpha", "# Alpha"))
     with pytest.raises(SageV2Error) as missing:

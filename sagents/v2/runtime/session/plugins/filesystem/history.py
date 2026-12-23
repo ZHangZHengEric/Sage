@@ -175,10 +175,18 @@ def _publish(path, state, fingerprint, appends, previous_fingerprint):
             )
 
 
-def _head(db):
+def _head(db, fingerprint):
+    # A matching source fingerprint does not guarantee a readable cache.
+    # Both the read and the rebuild lock must agree on what is reusable.
     try:
-        return db.execute("SELECT * FROM head WHERE id=1").fetchone()
-    except sqlite3.DatabaseError:
+        row = db.execute("SELECT * FROM head WHERE id=1").fetchone()
+        if row is None:
+            return None
+        _, stamp, session, owner, runs, _ = row
+        if stamp != _encode(fingerprint):
+            return None
+        return SessionSnapshot.model_validate_json(session), json.loads(owner), runs
+    except (sqlite3.DatabaseError, ValueError, TypeError):
         return None
 
 
@@ -210,8 +218,7 @@ def _storage(store, session_id):
 def _current(path, fingerprint):
     if path.is_file():
         with closing(sqlite3.connect(path)) as db:
-            head = _head(db)
-            return head is not None and head[1] == _encode(fingerprint)
+            return _head(db, fingerprint) is not None
     return False
 
 
@@ -280,6 +287,12 @@ def _rebuild(store, session_id, context):
         with tempfile.TemporaryDirectory(dir=store.control_root) as temporary:
             replacement = Path(temporary) / "history.sqlite3"
             _publish(replacement, state, fingerprint, None, None)
+            # Invalid canonical data must fail rather than loop on rebuild.
+            if not _current(replacement, fingerprint):
+                raise store._corrupt(
+                    "session_store.aggregate_corrupt",
+                    "Could not rebuild a valid Session history head",
+                )
             with store._filesystem_lock:
                 if _storage(store, session_id) == (directory, fingerprint):
                     replacement.replace(_path(directory))
@@ -293,16 +306,15 @@ def open_history(store, session_id, context=None):
             path = _path(directory)
             if path.is_file():
                 with closing(sqlite3.connect(path)) as db:
-                    head = _head(db)
-                    if head is not None and head[1] == _encode(fingerprint):
-                        _, _, session, owner, runs, _ = head
-                        session = SessionSnapshot.model_validate_json(session)
+                    head = _head(db, fingerprint)
+                    if head is not None:
+                        session, owner, runs = head
                         if session.session_id != session_id:
                             raise store._corrupt(
                                 "session_store.path_mismatch",
                                 "Historical Session identity does not match",
                             )
-                        _authorize(store, json.loads(owner), context)
+                        _authorize(store, owner, context)
                         yield db, session, runs
                         return
         _rebuild(store, session_id, context)

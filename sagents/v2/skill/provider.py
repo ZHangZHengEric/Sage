@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import asyncio
 import hashlib
+from contextlib import contextmanager
 from inspect import signature
 from weakref import WeakValueDictionary
 from xml.sax.saxutils import escape
-from collections.abc import Awaitable, Callable, Iterable
+from collections.abc import Awaitable, Callable, Iterable, Iterator
 
 from sagents.v2.skill.contracts import (
     LoadedSkill,
@@ -29,6 +30,20 @@ from sagents.v2.contracts.errors import (
     SageV2Error,
     errors_before_side_effect,
 )
+
+
+@contextmanager
+def after_skill_materialization() -> Iterator[None]:
+    """A later preflight only describes its own step, not the entire Tool call."""
+    try:
+        yield
+    except SageV2Error as exc:
+        info = exc.info
+        if info.metadata.get("side_effect_state") != "not_applied":
+            raise
+        raise SageV2Error(info.model_copy(update={
+            "metadata": {**info.metadata, "side_effect_state": "unknown"},
+        })) from exc
 
 
 def _check_skill_name(requested: str, returned: str) -> None:
@@ -366,13 +381,17 @@ class SkillLoader:
                 name = bundle.descriptor.name
                 values = await self.activations.list_loaded(run_id=run_id)
                 existing = next((value for value in values if value.descriptor.name == name), None)
-                if existing is not None:
-                    if existing.descriptor.reference != reference or existing.content_hash != bundle.content_hash:
-                        raise self._error("skill.identity_conflict", f"Another Skill is already active as {name!r}")
-                    await self.activations.replace_loaded(run_id=run_id, values=(
-                        *(value for value in values if value is not existing), existing,
-                    ))
-                    return existing
+                if existing is not None and (
+                    existing.descriptor.reference != reference
+                    or existing.content_hash != bundle.content_hash
+                ):
+                    raise self._error("skill.identity_conflict", f"Another Skill is already active as {name!r}")
+            if existing is not None:
+                await self.activations.replace_loaded(run_id=run_id, values=(
+                    *(value for value in values if value is not existing), existing,
+                ))
+                return existing
+            with errors_before_side_effect("skill.load_preflight_failed"):
                 prepared = self._prepare_loaded(bundle, run_id=run_id,
                     destination=self._destination(bundle.descriptor, run_id=run_id),
                     limit=self.max_active_characters)
@@ -394,14 +413,15 @@ class SkillLoader:
             if edit is None:
                 raise self._error("skill.edit_unsupported", "Selected workspace does not support editing copies")
             loaded = await self._load_once(name, run_id=run_id)
-            bundle = await self._fetch_bundle(name, run_id)
-            destination = self._destination(loaded.descriptor, run_id=run_id)
-            await edit(bundle, run_id=run_id, destination=destination)
-            values = await self.activations.list_loaded(run_id=run_id)
-            await self.activations.replace_loaded(run_id=run_id, values=tuple(
-                value for value in values if value.descriptor.name != name
-            ))
-            return await self._load_once(name, run_id=run_id)
+            with after_skill_materialization():
+                bundle = await self._fetch_bundle(name, run_id)
+                destination = self._destination(loaded.descriptor, run_id=run_id)
+                await edit(bundle, run_id=run_id, destination=destination)
+                values = await self.activations.list_loaded(run_id=run_id)
+                await self.activations.replace_loaded(run_id=run_id, values=tuple(
+                    value for value in values if value.descriptor.name != name
+                ))
+                return await self._load_once(name, run_id=run_id)
 
     async def activate_requested(self, names: tuple[str, ...], *, run_id: str) -> None:
         """Load user selectors once per Run, through the existing grant and budget.
@@ -498,8 +518,9 @@ class SkillLoader:
                 "skill.active_budget_exceeded",
                 "materialized skill context exceeds the active budget",
             )
-        await self.activations.put_loaded(loaded)
-        await self._enforce_active_budget(loaded.run_id)
+        with after_skill_materialization():
+            await self.activations.put_loaded(loaded)
+            await self._enforce_active_budget(loaded.run_id)
         return loaded
 
     async def loaded(self, *, run_id: str) -> tuple[LoadedSkill, ...]:

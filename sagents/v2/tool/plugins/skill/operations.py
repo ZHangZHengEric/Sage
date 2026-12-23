@@ -2,7 +2,7 @@
 
 from __future__ import annotations
 
-from sagents.v2.skill.provider import SkillLoader
+from sagents.v2.skill.provider import SkillLoader, after_skill_materialization
 from sagents.v2.tool import (
     CancelSemantics,
     IdempotencyStrategy,
@@ -78,7 +78,8 @@ class SkillLoadTool:
         return await self._result(loaded, invocation)
 
     async def _result(self, loaded, invocation):
-        active = await self.loader.loaded(run_id=invocation.call.owner_run_id)
+        with after_skill_materialization():
+            active = await self.loader.loaded(run_id=invocation.call.owner_run_id)
         active_names = [value.descriptor.name for value in active]
         result = (
             f"技能 {loaded.descriptor.name} 已加载。当前启用：{', '.join(active_names)}。"

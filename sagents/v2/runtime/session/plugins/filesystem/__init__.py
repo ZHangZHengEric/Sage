@@ -760,8 +760,43 @@ class _FilesystemSessionState(FilesystemManagedSessionHeads, SessionStoreCoordin
     @cached_session_operation
     async def list_descendant_sessions(self, session_id):
         await self._ensure_session_loaded(session_id)
-        await self._ensure_descendants_loaded(session_id)
-        return await super().list_descendant_sessions(session_id)
+        # Polling clients need heads, not the execution ledgers. Reinstalling
+        # terminal children here can evict them again on every cache prune.
+        async with self._lock:
+            live = {sid: row.parent_session_id for sid, row in self._sessions.items()}
+            with self._index_lock:
+                parents = {
+                    sid: entry.get("parent_session_id")
+                    for sid, entry in self._session_index.items()
+                }
+                # An unrelated damaged tree must not force every poll back
+                # through the full journal loader.
+                root = self._index_paths.get(session_id)
+                uncertain = root is None or any(
+                    path.is_relative_to(root) for path in self._unreadable_snapshots
+                ) or any(
+                    sid not in self._index_paths or self._index_paths[sid].is_relative_to(root)
+                    for sid in self._index_uncertain
+                )
+            parents.update(live)
+            ids = self._descendant_ids((session_id,), parents.items())
+            heads = [self._session_snapshot(self._sessions[sid]) for sid in ids if sid in live]
+            cold = ids.difference(live)
+
+        if cold and not uncertain:
+            def read_heads():
+                result = []
+                for sid in cold:
+                    with history.open_history(self, sid) as (_, head, _runs):
+                        result.append(head)
+                return result
+
+            heads.extend(await asyncio.to_thread(read_heads))
+        if uncertain or any(head.parent_session_id != parents[head.session_id] for head in heads):
+            # Preserve canonical validation when the index cannot be trusted.
+            await self._ensure_descendants_loaded(session_id)
+            return await super().list_descendant_sessions(session_id)
+        return tuple(sorted(heads, key=lambda row: (row.created_at, row.session_id)))
 
     def _history_page(self, session_id, context, **options):
         with history.open_history(self, session_id, context) as (db, session, _):

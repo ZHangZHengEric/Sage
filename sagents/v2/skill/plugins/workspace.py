@@ -106,6 +106,7 @@ class _StableSkillWorkspace(SandboxSkillWorkspaceBase, ABC):
                 release.set()
         self._leased.clear()
 
+    @errors_before_side_effect("skill.load_preflight_failed")
     def _check(self, bundle):
         if bundle.descriptor.name in {".", "..", ".catalog"}:
             raise skill_error(
@@ -365,10 +366,13 @@ class AutoSyncSkillWorkspace(_StableSkillWorkspace):
 
     async def _materialize_once(self, bundle, run_id, destination):
         async with self._lock_for(destination):
-            actual, directories = await self._tree(destination, run_id)
-            current = _hashes(actual)
-            desired = _hashes(bundle.files)
-            state = await self._state(destination, run_id)
+            # Only inspect the workspace here. Archiving or saving pending
+            # state below can already mutate it before any Skill file is copied.
+            with errors_before_side_effect("skill.load_preflight_failed"):
+                actual, directories = await self._tree(destination, run_id)
+                current = _hashes(actual)
+                desired = _hashes(bundle.files)
+                state = await self._state(destination, run_id)
             # A completed copy of this version can be shared even after Agents
             # create working files or edit it. Joining Runs must not reset a
             # directory that other members are still using. Interrupted syncs
@@ -462,7 +466,8 @@ class FixedCopySkillWorkspace(_StableSkillWorkspace):
         self._check(bundle)
         destination = self.sandbox.filesystem.normalize_path(destination)
         async with self._lock_for(destination):
-            actual, _ = await self._tree(destination, run_id)
+            with errors_before_side_effect("skill.load_preflight_failed"):
+                actual, _ = await self._tree(destination, run_id)
             if actual:
                 self._claim(destination, files_digest(actual))
                 return destination

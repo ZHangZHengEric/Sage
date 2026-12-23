@@ -14,9 +14,29 @@ from weakref import WeakValueDictionary
 class WorkspaceAccounting:
     def __init__(self):
         self.lock = asyncio.Lock()
+        self._monitor_scan: asyncio.Future[int] | None = None
         self._shell_generation = 0
         self._pending: dict[str, tuple[int, asyncio.Event]] = {}
         self._headroom = 0
+
+    async def monitor_usage(self, measure: Callable[[], Awaitable[int]]) -> int:
+        """Join only a live background scan of this physical workspace.
+
+        A monitor may disappear when its process exits. Keep the scan alive for
+        other monitors. Admission, writes and final checks always measure afresh.
+        """
+        task = self._monitor_scan
+        if task is None or task.done():
+            task = asyncio.ensure_future(measure())
+            self._monitor_scan = task
+            task.add_done_callback(self._finish_monitor_scan)
+        return await asyncio.shield(task)
+
+    def _finish_monitor_scan(self, task: asyncio.Future[int]) -> None:
+        if self._monitor_scan is task:
+            self._monitor_scan = None
+        if not task.cancelled():
+            task.exception()  # The last observer may have left before a failure.
 
     @staticmethod
     def path_key(relative):

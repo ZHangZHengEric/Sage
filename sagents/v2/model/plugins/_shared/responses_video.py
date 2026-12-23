@@ -210,7 +210,28 @@ def _parse_jpegs(raw, start, end, fps):
 
 
 async def _audio(command, start, duration, source):
-    command = (*command, "-t", str(duration))
+    # Edited tracks can have overlapping timestamps at joins. -t alone limits
+    # timestamps, while the provider checks the number of decoded samples.
+    # Align at 24 kHz before capping samples so we keep the end of the clip.
+    rate = 24000
+    # Subtracting nonzero timestamps can put an exact sample boundary just
+    # below an integer. Allow one end-timestamp ULP before flooring the cap.
+    sample_limit = int((duration + math.ulp(start + duration)) * rate)
+    command = (
+        *command,
+        "-t",
+        str(duration),
+        "-map",
+        "0:a:0",
+        "-vn",
+        "-ac",
+        "1",
+        "-af",
+        (
+            f"aresample={rate}:async=1:first_pts=0:min_hard_comp=0.001,"
+            f"atrim=end_sample={sample_limit}"
+        ),
+    )
     if duration > 30:
         # A long WAV would exceed the audio data URL limit. Encode AAC in
         # a seekable M4A container so the duration excludes encoder padding.
@@ -218,13 +239,6 @@ async def _audio(command, start, duration, source):
             path = Path(folder) / "clip.m4a"
             await _run(
                 *command,
-                "-map",
-                "0:a:0",
-                "-vn",
-                "-ac",
-                "1",
-                "-ar",
-                "24000",
                 "-c:a",
                 "aac",
                 "-b:a",
@@ -246,13 +260,6 @@ async def _audio(command, start, duration, source):
 
     pcm = await _run(
         *command,
-        "-map",
-        "0:a:0",
-        "-vn",
-        "-ac",
-        "1",
-        "-ar",
-        "24000",
         "-f",
         "s16le",
         "pipe:1",
@@ -263,7 +270,7 @@ async def _audio(command, start, duration, source):
         raise ValueError("Audio is shorter than 12.5 ms")
     buf = io.BytesIO()
     with wave.open(buf, "wb") as wav:
-        wav.setparams((1, 2, 24000, 0, "NONE", "NONE"))
+        wav.setparams((1, 2, rate, 0, "NONE", "NONE"))
         wav.writeframes(pcm)
     return {"start_seconds": start, "audio_url": _data_url("audio/wav", buf.getvalue())}
 

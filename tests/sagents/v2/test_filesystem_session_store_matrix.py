@@ -2020,3 +2020,75 @@ async def test_reopen_finishes_tree_delete_intent_and_keeps_unrelated_start_rece
             assert missing.value.info.code == "session.not_found"
     finally:
         await reopened.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("bad_session", ["{}", "invalid JSON"])
+async def test_polling_rebuilds_invalid_cold_child_head(tmp_path, bad_session):
+    import sqlite3
+    from contextlib import closing
+
+    from sagents.v2.runtime.session.plugins.filesystem.history import HISTORY_FILENAME
+
+    store = FilesystemSessionStore(tmp_path)
+    try:
+        parent = (await store.create_run(command("parent"), CONTEXT)).handle
+        child = await store.create_run(
+            command("child", session_id=parent.session_id, mode=SessionConcurrencyMode.FORK),
+            CONTEXT,
+        )
+        await _cancel(store, child, "cancel-child")
+        expected = await store.get_session(child.handle.session_id)
+        path = await store.session_directory(expected.session_id) / HISTORY_FILENAME
+    finally:
+        await store.close()
+
+    # Only the derived head is damaged. Its source fingerprint still matches.
+    with closing(sqlite3.connect(path)) as db, db:
+        assert db.execute("UPDATE head SET session=? WHERE id=1", (bad_session,)).rowcount == 1
+
+    reopened = FilesystemSessionStore(tmp_path)
+    try:
+        assert await reopened.list_descendant_sessions(parent.session_id) == (expected,)
+        assert expected.session_id not in reopened._sessions
+        with closing(sqlite3.connect(path)) as db:
+            (restored,) = db.execute("SELECT session FROM head WHERE id=1").fetchone()
+            assert json.loads(restored) == expected.model_dump(mode="json")
+    finally:
+        await reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_polling_cold_descendants_does_not_rehydrate_ledgers(tmp_path):
+    store = FilesystemSessionStore(tmp_path)
+    try:
+        parent = (await store.create_run(command("parent"), CONTEXT)).handle
+        children = []
+        for key in ("first", "second"):
+            child = (await store.create_run(
+                command(key, session_id=parent.session_id, mode=SessionConcurrencyMode.FORK),
+                CONTEXT,
+            )).handle
+            await store.commit_run(
+                run_id=child.run_id, expected_revision=child.run_revision,
+                expected_states={RunState.QUEUED}, new_state=RunState.CANCELLED,
+                drafts=(), context=CONTEXT, idempotency_key=f"cancel-{key}",
+            )
+            children.append(await store.get_session(child.session_id))
+    finally:
+        await store.close()
+
+    unrelated = store.sessions_root / "unrelated"
+    unrelated.mkdir()
+    (unrelated / "state.json").write_text("invalid")
+    reopened = FilesystemSessionStore(tmp_path, max_cached_bytes=1)
+    try:
+        assert reopened._unreadable_snapshots
+        async with reopened.retain_session_tree() as pin:
+            for head in children:
+                pin(head.session_id)
+            for _ in range(5):
+                assert await reopened.list_descendant_sessions(parent.session_id) == tuple(children)
+                assert all(head.session_id not in reopened._sessions for head in children)
+    finally:
+        await reopened.close()
