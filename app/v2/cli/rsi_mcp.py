@@ -10,6 +10,7 @@ import argparse
 import asyncio
 import ipaddress
 import json
+import sys
 from contextlib import asynccontextmanager, suppress
 from pathlib import Path
 from typing import Annotated, Literal
@@ -20,7 +21,6 @@ import httpx
 from mcp.server.fastmcp import FastMCP
 from pydantic import Field
 
-from app.v2.desktop.backend.rsi import RsiApply, RsiStart
 from app.v2.cli.rsi_visibility import review_view
 from sagents.v2.optimization.contracts import (
     OptimizationStoppingPolicy,
@@ -205,7 +205,48 @@ def _compact(value):
     return compact
 
 
+# Top-level modules provided only by the ``desktop`` extra in pyproject.toml.
+DESKTOP_EXTRA_MODULES = frozenset(
+    {"ijson", "fastapi", "uvicorn", "uvloop", "starlette", "pptx"}
+)
+
+
+class DesktopExtraMissing(RuntimeError):
+    """A module from the Desktop extra is not installed."""
+
+    def __init__(self, module: str):
+        super().__init__(module)
+        self.module = module
+
+
+def _load_desktop_rsi_models():
+    # Imported lazily: these models depend on the Desktop extra (e.g. ijson),
+    # which a base install of the package does not provide.
+    try:
+        from app.v2.desktop.backend.rsi import RsiApply, RsiStart
+    except ModuleNotFoundError as exc:
+        top_level = (exc.name or "").partition(".")[0]
+        if top_level not in DESKTOP_EXTRA_MODULES:
+            raise
+        raise DesktopExtraMissing(top_level) from exc
+    return RsiApply, RsiStart
+
+
+def _desktop_extra_hint(prog: str, module: str) -> str:
+    return (
+        f"{prog}: missing dependency {module!r} from the Sage Desktop extra.\n"
+        "Install it in the same Python environment as this command.\n"
+        "From a Sage checkout:\n"
+        f'  "{sys.executable}" -m pip install -e ".[desktop]"\n'
+        "From a wheel, use the official release wheel with the extra:\n"
+        f'  "{sys.executable}" -m pip install "path/to/sage-<version>-py3-none-any.whl[desktop]"\n'
+        "  (wheels: https://github.com/ZHangZHengEric/Sage/releases)\n"
+    )
+
+
 def create_server(data_root: Path, *, bridge: DesktopBridge | None = None) -> FastMCP:
+    RsiApply, RsiStart = _load_desktop_rsi_models()
+
     bridge = bridge or DesktopBridge(data_root)
 
     @asynccontextmanager
@@ -428,7 +469,11 @@ def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--data-root", type=Path, default=Path.home() / "sage")
     args = parser.parse_args(argv)
-    create_server(args.data_root).run(transport="stdio")
+    try:
+        server = create_server(args.data_root)
+    except DesktopExtraMissing as exc:
+        parser.exit(1, _desktop_extra_hint(parser.prog, exc.module))
+    server.run(transport="stdio")
 
 
 if __name__ == "__main__":
