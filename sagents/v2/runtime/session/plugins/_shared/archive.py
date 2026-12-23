@@ -406,10 +406,16 @@ class SqlSessionArchive:
                                 }
                         await self._write_archive_history_index(cursor, sid, index)
                 await connection.commit()
-                return current
             except BaseException as exc:
                 await self._rollback_archive_write(connection, exc)
                 raise
+        # The snapshot reader must see the committed terminal mutation.
+        if closed_revision and current - compact_revision > _MAX_ARCHIVE_COMPACTION_REVISIONS:
+            self._schedule_segment(sid)
+        return current
+
+    def _schedule_segment(self, sid):
+        pass
 
     async def _archive_replay_boundary(self, cursor, sid, current):
         # The first journal row follows the compact snapshot immediately.

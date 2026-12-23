@@ -357,3 +357,50 @@ async def test_offline_packet_limit_does_not_retire_checkpoints(monkeypatch):
     connection.rollback.assert_awaited_once()
     connection.commit.assert_not_awaited()
     assert all(call.args[0].startswith("SELECT") for call in cursor.execute.await_args_list)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mysql_archive", ["mysql"], indirect=True)
+async def test_mysql_closed_segment_survives_racing_backfills_and_cold_replay(mysql_archive, monkeypatch):
+    from unittest.mock import AsyncMock
+
+    monkeypatch.setenv("SAGE_V2_REDIS_ARCHIVE_BASE_REFERENCES", "1")
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    value = store(redis, mysql_archive)
+    try:
+        first = await value.create_run(command("first"), CONTEXT)
+        sid = first.handle.session_id
+        await transition(value, first, RunState.CANCELLED, "stop")
+        await value._archive_session(sid)
+        base = mysql_archive._compact_state(await value.export_session_state(sid))
+        async with mysql_archive._writer_connection() as connection:
+            async with connection.cursor() as cursor:
+                await mysql_archive._write_execution_snapshot(cursor, sid, base, long_journal=True)
+            await connection.commit()
+
+        # Simulate a compact_state already too large to rewrite in one packet.
+        monkeypatch.setattr(mysql_archive, "_read_compaction_base", AsyncMock(return_value=None))
+        mysql_archive._segment_pending = {}
+        mysql_archive._segment_wake = asyncio.Event()
+        created = await value.create_run(command("long").model_copy(update={"session_id": sid}), CONTEXT)
+        for i in range(130):
+            await transition(value, created, RunState.RUNNING, f"run-{i}")
+        await transition(value, created, RunState.CANCELLED, "terminal")
+        expected = await value.export_session_state(sid)
+        head, = expected["sessions"]
+        await value._archive_session(sid)
+        assert sid in mysql_archive._segment_pending
+        assert (sid, 1) in await mysql_archive._segment_candidates("")
+        advances = await asyncio.gather(*(mysql_archive.advance_serial_segment(sid) for _ in range(2)))
+        assert sorted(advances) == [0, head["revision"]]
+        assert await mysql_archive.advance_serial_segment(sid) == 0
+        cold = await mysql_archive._fetch_execution_session_for_install(sid)
+        assert cold["_mutation_count"] == 0 and not cold["runs"]
+        assert cold["sessions"][0]["revision"] == head["revision"]
+        replayed = await mysql_archive._fetch_session(sid)
+        replayed.pop("_mutation_count")
+        assert expand_command_event_references(replayed) == expected
+        revision = head["revision"] - 50
+        assert await mysql_archive._query_revision_sequence(sid, revision) == head["revision_sequences"][str(revision)]
+    finally:
+        await value.close()

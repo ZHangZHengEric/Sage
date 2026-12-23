@@ -60,6 +60,26 @@ above that target is processed alone. Event inserts are limited by both bytes an
 retries resume after the committed SQL revision. No audit tables are added. A newer
 Redis revision prevents acknowledgement or expiry of the newer data.
 
+With `SAGE_V2_REDIS_ARCHIVE_BASE_REFERENCES=1`, the Redis + MySQL worker checks
+archived execution snapshots. A snapshot without active Runs can advance over
+independent serial Runs at terminal boundaries. Runs exceeding the foreground
+window of 128 revisions replay in a background consistent snapshot. Long journals
+use a 4 MiB page target based on MySQL JSON storage size, with oversized rows read
+individually. Before publishing, the worker rechecks the Session revision, creation
+time, event sequence and original execution snapshot. A concurrent change cancels
+the plan. A rolling scan revisits lagging snapshots.
+
+Each segment keeps all revision boundaries and consolidates final state, attachment
+references, checkpoints and command receipts in its closing revision. If the
+replacement exceeds the MySQL packet limit, the original mutations remain intact.
+Events, attachment bytes and historical Runs still consume storage. Cold installs
+read the execution snapshot and uncovered suffix. Full exports still replay history.
+Redis guards coordinate same-Session cache fills across instances. Each store allows
+two simultaneous single-Session cold fills. Track progress with
+`session.mysql.segment_compacted` and errors with `session.mysql.segment_retry`.
+The execution snapshot can lag committed MySQL state even after the Redis archive
+queue drains.
+
 Run commits no longer rewrite a full snapshot every 256 mutations. Background
 archival compacts Redis snapshots into chunks of at most 16K characters (64 KiB
 in UTF-8), then atomically publishes the base pointer and removes old deltas.

@@ -624,6 +624,12 @@ class SqlSessionPersistence(SqlSessionCommit, SqlRunReads):
 
     async def _replay_sql_journal(self, cursor, session_id, compact, through_revision):
         replay = await asyncio.to_thread(SessionJournalReplay, compact)
+        async for rows in self._journal_pages(cursor, session_id, replay, through_revision):
+            await asyncio.to_thread(replay.apply_rows, rows)
+            del rows
+        return replay
+
+    async def _journal_pages(self, cursor, session_id, replay, through_revision):
         while replay.revision < through_revision:
             page_end = min(replay.revision + 32, through_revision)
             await cursor.execute(
@@ -634,9 +640,8 @@ class SqlSessionPersistence(SqlSessionCommit, SqlRunReads):
             rows = await cursor.fetchall()
             if not rows:
                 break  # finish() reports a missing journal suffix.
-            await asyncio.to_thread(replay.apply_rows, rows)
+            yield rows
             del rows
-        return replay
 
     async def _load_session_row(
         self, cursor, session_id, row, *, validate_events=False,

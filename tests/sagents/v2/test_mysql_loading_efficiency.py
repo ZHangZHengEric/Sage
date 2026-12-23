@@ -184,11 +184,16 @@ async def test_large_archive_compacts_old_checkpoints_in_pages():
         if statement.startswith("SELECT compact_state"):
             cursor.fetchone.return_value = (json.dumps(base),)
             return
-        if "SELECT revision, mutation" not in statement:
+        if "SELECT revision,JSON_STORAGE_SIZE(mutation)" in statement:
+            _, start, end = parameters
+            cursor.fetchall.return_value = [(n, len(checkpoint_body)) for n in range(start + 1, end + 1)]
+            return
+        if "SELECT revision,mutation" not in statement:
             writes.append((statement, parameters))
             return
-        _, start, end = parameters
-        pages.append((start + 1, end))
+        _, begin, end = parameters
+        start = begin - 1
+        pages.append((begin, end))
         cursor.fetchall.return_value = [
             (
                 revision,
@@ -217,7 +222,8 @@ async def test_large_archive_compacts_old_checkpoints_in_pages():
     cursor.execute.side_effect = execute
     compact = await archive._compact_archive_metadata(cursor, sid, last + 1, last)
     assert len(checkpoint_body) * (last - first + 1) > 16 * 1024**2
-    assert pages == [(first, first + 31), (first + 32, first + 63), (last, last)]
+    assert [n for begin, end in pages for n in range(begin, end + 1)] == list(range(first, last + 1))
+    assert all((end - begin + 1) * len(checkpoint_body) <= 4 * 1024**2 for begin, end in pages)
     assert compact["sessions"][0]["revision"] == last
     assert compact["runs"][0]["checkpoint_id"] == f"checkpoint-{last}"
     checkpoint, = compact["checkpoints"]

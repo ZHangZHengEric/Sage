@@ -2,18 +2,19 @@
 import asyncio
 import os
 
-from .._shared.archive import SqlSessionArchive
+from .._shared.archive import SqlSessionArchive, _MAX_ARCHIVE_COMPACTION_REVISIONS
 from .._shared import archive_history_index
 from .._shared.aggregate import SessionJournalReplay, _decode_json, _json
 from sagents.v2.contracts.run_state import TERMINAL_RUN_STATES
 from sagents.v2.runtime.session.journal import RunRowSnapshot
 from .state import _MysqlSessionState
+from .segments import SerialSegments
 
 _RUN_NAMESPACE = "sage.session.archived-run.v1"
 _EARLY_EXECUTION_HEAD_RUNS = 8
 
 
-class MysqlSessionArchive(SqlSessionArchive, _MysqlSessionState):
+class MysqlSessionArchive(SerialSegments, SqlSessionArchive, _MysqlSessionState):
     async def _rollback_archive_write(self, connection, error):
         # A rejected packet (1153) can close the socket. A secondary 2013
         # must not replace the actual write failure or recycle this connection.
@@ -230,6 +231,12 @@ class MysqlSessionArchive(SqlSessionArchive, _MysqlSessionState):
         if base["sessions"][0]["revision"] != compact_revision or base["runs"]:
             return False
 
+        # Replaying the same truncated prefix under the writer lock cannot
+        # reach a long Run's terminal row. Hand it to the snapshot reader.
+        if (revision - compact_revision > _MAX_ARCHIVE_COMPACTION_REVISIONS
+                and self._segment_pending is not None):
+            return True
+
         replay = SessionJournalReplay(base)
         admitted, checkpoints = set(), set()
 
@@ -241,44 +248,68 @@ class MysqlSessionArchive(SqlSessionArchive, _MysqlSessionState):
                 replay.apply_rows(((number, delta),))
             return True
 
-        while replay.revision < through_revision:
-            await cursor.execute(
-                f"SELECT revision, mutation FROM {self._table('session_mutations')} "
-                "WHERE session_id = %s AND revision > %s AND revision <= %s ORDER BY revision",
-                (sid, replay.revision, min(through_revision, replay.revision + 32)),
-            )
-            rows = await cursor.fetchall()
-            if not rows or not await asyncio.to_thread(apply_page, rows):
+        async for rows in self._journal_pages(cursor, sid, replay, through_revision):
+            if not await asyncio.to_thread(apply_page, rows):
                 return False
+            del rows
         compact = self._compact_state(replay.finish(through_revision, replay.last_sequence))
-        if not admitted or any(run["state"] not in TERMINAL_RUN_STATES for run in compact["runs"]):
+        if not admitted:
             return False
-        if archive_history_index.execution_snapshot(compact, long_journal=True) is None:
+        if any(run["state"] not in TERMINAL_RUN_STATES for run in compact["runs"]):
+            # Keep an independently admitted Run outside the sparse head
+            # until it closes, even when the full base would still fit.
+            return self._segment_pending is not None
+        return await self._publish_segment(cursor, sid, compact_revision, through_revision, compact)
+
+    async def _publish_segment(self, cursor, sid, compact_revision, through_revision, compact):
+        # Foreground archival may continue if the optional projection cannot fit.
+        execution = archive_history_index.execution_snapshot(compact, long_journal=True)
+        if execution is None or execution["runs"]:
             return False
+        await cursor.execute("SAVEPOINT serial_projection")
+        for run in compact["runs"]:
+            if not await self._try_compaction_update(
+                cursor,
+                f"INSERT INTO {self._table('derived_state')} (value, session_id, namespace, `key`) "
+                "VALUES (CAST(%s AS JSON),%s,%s,%s)",
+                (await asyncio.to_thread(_json, run), sid, _RUN_NAMESPACE, run["run_id"]),
+            ):
+                await cursor.execute("ROLLBACK TO SAVEPOINT serial_projection")
+                return False
         # Older readers replay the same contiguous revision numbers. Retain
         # each revision head and place the final rows of the newly admitted
         # Runs in the last mutation, including the original receipt references.
+        # Intermediate heads need only their sequence boundary. The closing
+        # head carries the full attachment manifest. Blob rows never change.
         # No command or checkpoint belonging to the prefix is overwritten.
         upserts = {key: value for key, value in compact.items() if isinstance(value, list) and value}
         replacements = {key: compact[key] for key in ("steer_inbox", "fork_base_events") if compact.get(key)}
-        final = _json({"upserts": upserts, "replacements": replacements,
+        final = await asyncio.to_thread(_json, {"upserts": upserts, "replacements": replacements,
                        "patches": {}, "deletes": {}, "appends": {}, "map_deletes": {}})
         # Write the replacement first. If it cannot fit, keep every original
         # journal row, including the rows that would otherwise be stripped.
-        if len(final.encode()) <= 4 * 1024**2 and await self._try_compaction_update(
+        if await self._try_compaction_update(
             cursor,
             f"UPDATE {self._table('session_mutations')} SET mutation = CAST(%s AS JSON) "
             "WHERE session_id = %s AND revision = %s", (final, sid, through_revision),
         ):
             await cursor.execute(
                 f"UPDATE {self._table('session_mutations')} SET mutation = JSON_OBJECT("
-                "'upserts', JSON_OBJECT('sessions', JSON_EXTRACT(mutation, '$.upserts.sessions')), "
+                "'upserts', JSON_OBJECT('sessions', JSON_REMOVE(JSON_EXTRACT(mutation, '$.upserts.sessions'), "
+                "'$[0].attachments')), "
                 "'patches', JSON_OBJECT(), 'deletes', JSON_OBJECT(), 'appends', JSON_OBJECT(), "
                 "'replacements', JSON_OBJECT(), 'map_deletes', JSON_OBJECT()) "
                 "WHERE session_id = %s AND revision > %s AND revision < %s",
                 (sid, compact_revision, through_revision),
             )
-        await self._write_execution_snapshot(cursor, sid, compact, append=True)
+        if not await self._try_compaction_update(
+            cursor,
+            f"UPDATE {self._table('derived_state')} SET value=CAST(%s AS JSON) "
+            f"WHERE session_id=%s AND namespace=%s AND {self.key_column}=%s",
+            (_json(execution), sid, archive_history_index.EXECUTION_NAMESPACE, archive_history_index.EXECUTION_KEY),
+        ):
+            await cursor.execute("ROLLBACK TO SAVEPOINT serial_projection")
+            return False
         return True
 
     @staticmethod

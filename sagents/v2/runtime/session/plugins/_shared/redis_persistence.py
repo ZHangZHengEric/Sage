@@ -100,6 +100,7 @@ class RedisSessionPersistence(RedisArchiveProtocol, RedisManagedSessionHeads):
         self._redis_ready = False
         self._redis_init_lock = asyncio.Lock()
         self._archive_lock = asyncio.Lock()
+        self._cold_slots = asyncio.Semaphore(2)
         self._worker = None
         self._wake = asyncio.Event()
         self._recovery_required = set()
@@ -733,34 +734,21 @@ class RedisSessionPersistence(RedisArchiveProtocol, RedisManagedSessionHeads):
         # before a revision refresh. Keep those ledgers resident on refresh.
         if callable(fetch) and (sid not in self._loaded_session_ids or previous_deferred is not None):
             header = await self._read_hot_header(self._session_key(sid), include_archive=True)
-            try:
-                if (not header and previous_deferred is None
-                        and not await self._redis.sismember(self._key("resident"), sid)):
-                    cold_fetch = fetch
-                    if self._archive_base_writes_enabled():
-                        cold_fetch = getattr(self._archive, "_fetch_execution_session_for_install", fetch)
-                    payload = await cold_fetch(sid)
-                    if payload is not None:
-                        installed = await self._seed_archived_session(sid, payload)
-                        if installed is payload:
-                            self._mark_indexed_revision_boundaries(payload)
-                            # The legacy wire baseline included these receipts.
-                            # They can be fetched from SQL for this local cache.
-                            deferred = payload.get("_deferred_run_events", ())
-                            if (
-                                deferred and not payload.get("_deferred_command_receipts")
-                                and callable(getattr(self._archive, "_read_run_command_receipts", None))
-                            ):
-                                historical = set(deferred)
-                                payload["command_results"] = [
-                                    row for row in payload["command_results"] if row["run_id"] not in historical
-                                ]
-                                payload["_deferred_command_receipts"] = True
-                        return installed
-                    # A writer can create the Redis head while SQL is queried.
+            # A timeout acquiring the restore guard must not start a second
+            # unbounded full replay through the optional hot-view fallback.
+            if (not header and previous_deferred is None
+                    and not await self._redis.sismember(self._key("resident"), sid)):
+                async with self._guard("cold:" + sid, "cold_session_restore"), self._cold_slots:
+                    # A different instance may have seeded Redis while we waited.
                     header = await self._read_hot_header(self._session_key(sid), include_archive=True)
-                    if not header:
-                        return None
+                    if not header and not await self._redis.sismember(self._key("resident"), sid):
+                        installed = await self._install_cold_archive(sid, fetch)
+                        if installed is not None:
+                            return installed
+                        header = await self._read_hot_header(self._session_key(sid), include_archive=True)
+                        if not header:
+                            return None
+            try:
                 for attempt in range(2):
                     try:
                         payload = await self._read_archived_session_for_install(
@@ -785,6 +773,30 @@ class RedisSessionPersistence(RedisArchiveProtocol, RedisManagedSessionHeads):
                 return payload
             return await self._fetch_session(sid, initial_header=header)
         return await self._fetch_session(sid)
+
+    async def _install_cold_archive(self, sid, fetch):
+        cold_fetch = fetch
+        if self._archive_base_writes_enabled():
+            cold_fetch = getattr(self._archive, "_fetch_execution_session_for_install", fetch)
+        payload = await cold_fetch(sid)
+        if payload is not None:
+            installed = await self._seed_archived_session(sid, payload)
+            if installed is payload:
+                self._mark_indexed_revision_boundaries(payload)
+                # The legacy wire baseline included these receipts.
+                # They can be fetched from SQL for this local cache.
+                deferred = payload.get("_deferred_run_events", ())
+                if (
+                    deferred and not payload.get("_deferred_command_receipts")
+                    and callable(getattr(self._archive, "_read_run_command_receipts", None))
+                ):
+                    historical = set(deferred)
+                    payload["command_results"] = [
+                        row for row in payload["command_results"] if row["run_id"] not in historical
+                    ]
+                    payload["_deferred_command_receipts"] = True
+            return installed
+        return None
 
     def _mark_indexed_revision_boundaries(self, payload):
         if callable(getattr(self._archive, "_query_revision_sequence", None)):
