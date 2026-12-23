@@ -34,6 +34,9 @@ async def test_segment_crosses_128_stops_at_terminal_and_rejects_partial_or_fore
         base = archive_history_index.execution_snapshot(snapshot, long_journal=True)
         start = base["sessions"][0]["revision"]
         created = await value.create_run(command("next").model_copy(update={"session_id": sid}), CONTEXT)
+        mid_run = archive_history_index.execution_snapshot(
+            archive._compact_state(await value.export_session_state(sid)), long_journal=True,
+        )
         for i in range(130):
             await transition(value, created, RunState.RUNNING, f"running-{i}")
         await transition(value, created, RunState.CANCELLED, "terminal")
@@ -48,20 +51,25 @@ async def test_segment_crosses_128_stops_at_terminal_and_rejects_partial_or_fore
             rows.append((number, delta))
         assert len(rows) > 128
 
-        async def read(items):
+        async def read(items, source_base=base):
             cursor = AsyncMock()
             pages = []
             for i in range(0, len(items), 128):
                 chunk = items[i:i+128]
                 pages.extend(([(n, 1) for n, _ in chunk], chunk))
             cursor.fetchall.side_effect = [*pages, []]
-            source = (end, expected["sessions"][0]["last_sequence"], None, base)
+            source = (end, expected["sessions"][0]["last_sequence"], None, source_base)
             return await archive._read_segment(cursor, sid, source)
 
         assert not await read(rows[:-1])
         result = await read([*rows, (end + 1, {})])
         assert result["runs"] == expected["runs"][1:]
         assert result["sessions"][0]["revision"] == end
+        assert not await read(rows[1:-1], mid_run)
+        inherited = await read(rows[1:], mid_run)
+        assert inherited["runs"] == result["runs"]
+        mid_run["sessions"][0]["active_serial_run_id"] = "unrelated"
+        assert not await read(rows[1:], mid_run)
         rows[0][1]["upserts"]["runs"][0]["concurrency_mode"] = "fork"
         assert not await read(rows)
     finally:
@@ -154,3 +162,20 @@ async def test_segment_packet_overflow_preserves_replayable_source(monkeypatch, 
     else:
         assert not published
         assert statements[-1] == "ROLLBACK TO SAVEPOINT serial_projection"
+
+
+@pytest.mark.asyncio
+async def test_inherited_run_publishes_index_without_rewriting_mutations(monkeypatch):
+    archive = DistributedMysqlSessionArchive("mysql://unused/test")
+    cursor = AsyncMock()
+    compact = {
+        "sessions": [{"owner": {}, "revision": 140, "revision_sequences": {"140": 50}}],
+        "runs": [{"run_id": "inherited", "concurrency_mode": "serial", "state": "failed"}],
+    }
+    writes = AsyncMock(return_value=True)
+    monkeypatch.setattr(archive, "_try_compaction_update", writes)
+    monkeypatch.setattr(archive, "_fold_segment", AsyncMock())
+    assert await archive._publish_segment(cursor, "sid", 1, 140, compact, projection_only=True)
+    archive._fold_segment.assert_not_awaited()
+    assert writes.await_count == 2
+    assert all("derived_state" in call.args[1] for call in writes.await_args_list)

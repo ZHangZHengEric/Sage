@@ -2,6 +2,7 @@
 import asyncio
 import time
 
+from sagents.v2.contracts.run_state import TERMINAL_RUN_STATES
 from sagents.v2.runtime.observability.logs import get_logger
 from .._shared import archive_history_index as history
 from .._shared.aggregate import SessionJournalReplay, _decode_json
@@ -31,7 +32,9 @@ class SerialSegments:
 
     async def _segment_source(self, cursor, sid, *, lock=False):
         await cursor.execute(
-            f"SELECT s.revision,s.last_sequence,s.created_at,d.value FROM {self._table('sessions')} s "
+            "SELECT s.revision,s.last_sequence,s.created_at,"
+            "IF(JSON_LENGTH(d.value,'$.runs')=1,JSON_REMOVE(d.value,'$.checkpoints','$.command_results'),d.value) "
+            f"FROM {self._table('sessions')} s "
             f"JOIN {self._table('derived_state')} d ON d.session_id=s.session_id "
             f"WHERE s.session_id=%s AND d.namespace=%s AND d.{self.key_column}=%s"
             + (" FOR UPDATE" if lock else ""),
@@ -41,15 +44,27 @@ class SerialSegments:
 
     async def _read_segment(self, cursor, sid, source):
         current, last, _, encoded = source
-        base = _decode_json(encoded)
-        if base["runs"] or base["sessions"][0]["session_id"] != sid:
+        base = await asyncio.to_thread(_decode_json, encoded)
+        if base["sessions"][0]["session_id"] != sid or len(base["runs"]) > 1:
             return None
-        replay = SessionJournalReplay(base)
+        # Older snapshots can bisect a serial Run. Its checkpoints and
+        # receipts stay in the canonical journal and never enter the terminal
+        # execution view. This path must never rewrite even one mutation.
+        inherited = bool(base["runs"])
         admitted, checkpoints = set(), set()
+        if inherited:
+            run, = base["runs"]
+            if (run["concurrency_mode"] != "serial" or run["state"] in TERMINAL_RUN_STATES
+                    or run["session_id"] != sid or base["sessions"][0].get("active_serial_run_id") != run["run_id"]):
+                return None
+            admitted.add(run["run_id"])
+        replay = await asyncio.to_thread(SessionJournalReplay, base)
 
         def apply(rows):
             for revision, raw in rows:
                 delta = _decode_json(raw)
+                if inherited and delta["upserts"].get("runs"):
+                    return False
                 if not self._new_serial_rows(delta, admitted, checkpoints):
                     return False
                 replay.apply_rows(((revision, delta),))
@@ -63,18 +78,24 @@ class SerialSegments:
                     return compact
             return None
 
-        async for rows in self._journal_pages(cursor, sid, replay, current):
+        async for rows in self._journal_pages(cursor, sid, replay, current, inherited=inherited):
             result = await asyncio.to_thread(apply, rows)
             del rows
             if result is not None:
                 return result
         return None
 
-    async def _journal_pages(self, cursor, sid, replay, current):
-        if current - replay.revision <= 32:
+    async def _journal_pages(self, cursor, sid, replay, current, *, inherited=False):
+        if not inherited and current - replay.revision <= 32:
             async for rows in super()._journal_pages(cursor, sid, replay, current):
                 yield rows
             return
+        mutation = "mutation"
+        if inherited:
+            mutation = (
+                "JSON_REMOVE(mutation,'$.upserts.checkpoints','$.patches.checkpoints','$.deletes.checkpoints',"
+                "'$.upserts.command_results','$.patches.command_results','$.deletes.command_results')"
+            )
         while replay.revision < current:
             await cursor.execute(
                 f"SELECT revision,JSON_STORAGE_SIZE(mutation) FROM {self._table('session_mutations')} "
@@ -86,7 +107,7 @@ class SerialSegments:
                 return
             for start, end in page_ranges(sizes):
                 await cursor.execute(
-                    f"SELECT revision,mutation FROM {self._table('session_mutations')} "
+                    f"SELECT revision,{mutation} FROM {self._table('session_mutations')} "
                     "WHERE session_id=%s AND revision BETWEEN %s AND %s ORDER BY revision",
                     (sid, start, end),
                 )
@@ -108,7 +129,8 @@ class SerialSegments:
                 compact = await self._read_segment(cursor, sid, source)
         if not compact:
             return 0
-        start = _decode_json(source[3])["sessions"][0]["revision"]
+        base = await asyncio.to_thread(_decode_json, source[3])
+        start = base["sessions"][0]["revision"]
         end = compact["sessions"][0]["revision"]
         async with self.session_guard(sid):
             async with self._writer_connection() as connection:
@@ -117,7 +139,9 @@ class SerialSegments:
                         if await self._segment_source(cursor, sid, lock=True) != source:
                             await connection.rollback()
                             return 0
-                        if not await self._publish_segment(cursor, sid, start, end, compact):
+                        if not await self._publish_segment(
+                            cursor, sid, start, end, compact, projection_only=bool(base["runs"]),
+                        ):
                             await connection.rollback()
                             return 0
                     await connection.commit()

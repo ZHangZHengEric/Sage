@@ -261,7 +261,7 @@ class MysqlSessionArchive(SerialSegments, SqlSessionArchive, _MysqlSessionState)
             return self._segment_pending is not None
         return await self._publish_segment(cursor, sid, compact_revision, through_revision, compact)
 
-    async def _publish_segment(self, cursor, sid, compact_revision, through_revision, compact):
+    async def _publish_segment(self, cursor, sid, compact_revision, through_revision, compact, *, projection_only=False):
         # Foreground archival may continue if the optional projection cannot fit.
         execution = archive_history_index.execution_snapshot(compact, long_journal=True)
         if execution is None or execution["runs"]:
@@ -276,6 +276,19 @@ class MysqlSessionArchive(SerialSegments, SqlSessionArchive, _MysqlSessionState)
             ):
                 await cursor.execute("ROLLBACK TO SAVEPOINT serial_projection")
                 return False
+        if not projection_only:
+            await self._fold_segment(cursor, sid, compact_revision, through_revision, compact)
+        if not await self._try_compaction_update(
+            cursor,
+            f"UPDATE {self._table('derived_state')} SET value=CAST(%s AS JSON) "
+            f"WHERE session_id=%s AND namespace=%s AND {self.key_column}=%s",
+            (_json(execution), sid, archive_history_index.EXECUTION_NAMESPACE, archive_history_index.EXECUTION_KEY),
+        ):
+            await cursor.execute("ROLLBACK TO SAVEPOINT serial_projection")
+            return False
+        return True
+
+    async def _fold_segment(self, cursor, sid, compact_revision, through_revision, compact):
         # Older readers replay the same contiguous revision numbers. Retain
         # each revision head and place the final rows of the newly admitted
         # Runs in the last mutation, including the original receipt references.
@@ -302,15 +315,6 @@ class MysqlSessionArchive(SerialSegments, SqlSessionArchive, _MysqlSessionState)
                 "WHERE session_id = %s AND revision > %s AND revision < %s",
                 (sid, compact_revision, through_revision),
             )
-        if not await self._try_compaction_update(
-            cursor,
-            f"UPDATE {self._table('derived_state')} SET value=CAST(%s AS JSON) "
-            f"WHERE session_id=%s AND namespace=%s AND {self.key_column}=%s",
-            (_json(execution), sid, archive_history_index.EXECUTION_NAMESPACE, archive_history_index.EXECUTION_KEY),
-        ):
-            await cursor.execute("ROLLBACK TO SAVEPOINT serial_projection")
-            return False
-        return True
 
     @staticmethod
     def _new_serial_rows(delta, admitted, checkpoints):

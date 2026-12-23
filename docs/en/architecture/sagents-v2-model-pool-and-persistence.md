@@ -69,6 +69,10 @@ individually. Before publishing, the worker rechecks the Session revision, creat
 time, event sequence and original execution snapshot. A concurrent change cancels
 the plan. A rolling scan revisits lagging snapshots.
 
+If a legacy snapshot contains a single in-progress serial Run, the worker checks
+its identity and replays it to a terminal state. Only the execution snapshot and
+Run index change. The journal spanning the legacy snapshot stays intact.
+
 Each segment keeps all revision boundaries and consolidates final state, attachment
 references, checkpoints and command receipts in its closing revision. If the
 replacement exceeds the MySQL packet limit, the original mutations remain intact.
