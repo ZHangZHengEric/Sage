@@ -147,19 +147,19 @@ def import_workspace_file(paths: ServerPaths, tenant_id: str, agent_id: str,
         os.close(root)
 
 
-def decode_workspace_files(directory: str, encoded_files: dict[str, str], *, replace_project: bool = False):
+def decode_workspace_files(directory: str, encoded_files: dict[str, str], *, overwrite: bool = False):
     """Validate an import completely before either storage backend writes files."""
     root_parts = workspace_parts(directory)
-    if replace_project and (len(root_parts) != 2 or root_parts[0] != "projects"):
-        raise ValueError("workspace replacement requires one project directory")
     if len(encoded_files) > MAX_FILES:
         raise ValueError("too many workspace files")
     decoded: dict[tuple[str, ...], bytes] = {}
     total = 0
     for name, encoded in encoded_files.items():
         parts = workspace_parts(name)
+        if overwrite:
+            workspace_parts(f"{directory}/{name}")
         limit = MAX_FILE_BYTES
-        if replace_project and len(parts) > 1 and parts[0] == "assets" and parts[-1].lower().endswith((".mp3", ".ogg")):
+        if overwrite and parts[-1].lower().endswith((".mp3", ".ogg")):
             limit = MAX_AUDIO_FILE_BYTES
         if not isinstance(encoded, str) or len(encoded) > (limit * 4 // 3 + 8):
             raise ValueError("invalid workspace file")
@@ -221,7 +221,7 @@ def replace_workspace_files(paths: ServerPaths, tenant_id: str, agent_id: str,
                             directory: str, encoded_files: dict[str, str],
                             *, validate_only: bool = False) -> int:
     """Preflight or replace a batch of regular files sharing one parent."""
-    root_parts, decoded = decode_workspace_files(directory, encoded_files, replace_project=True)
+    root_parts, decoded = decode_workspace_files(directory, encoded_files, overwrite=True)
     parents = {root_parts + parts[:-1] for parts in decoded}
     if len(parents) != 1:
         raise ValueError("workspace replacement files must share one parent")

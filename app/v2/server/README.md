@@ -324,6 +324,7 @@ CREATE INDEX sessions_parent_id ON sessions (parent_session_id);
 - `POST /api/agents/{agent_id}/workspace/files/stat`：请求体为 `{"paths":["projects/site/index.html","missing.txt"]}`，一次 1–128 个相对路径。返回 `data.files`，按输入顺序逐项给出 `path`、`exists`、`type`、`size`、`sha256`。文件 SHA-256 为 64 位小写十六进制；目录的大小和摘要均为 `null`，缺失项的类型、大小和摘要均为 `null`。列表和 stat 都不暴露隐藏路径、符号链接、硬链接或特殊文件。列表扫描超过 2000 个条目，或一次 stat 需哈希超过 1 GiB 时返回 413。
 - `DELETE /api/agents/{agent_id}/tenant-data`：清理当前租户在此 Agent 下的完整 workspace（含隐藏文件）、会话树和 thread 索引，以及长期记忆和会话检索索引。保留用于防止其他租户认领同一会话 ID 的归属记录。全部完成才返回 `data: {"deleted":true}`；重复调用仍成功。有未结束 Run 时返回 409 `workspace_busy`；清理中断或存储故障时返回 503 `tenant_data_cleanup_incomplete`。部分数据可能已删除，可用相同请求重试。历史数据如果没有可验证的租户归属，不会猜测归属并删除。
 
+- `PUT /api/agents/{agent_id}/workspace/files` 接收相对目录 `directory` 和以相对文件名为键、Base64 内容为值的 `files`。默认仅创建，已有相同内容可重试。使用本地存储时可设置 `overwrite: true` 批量替换同一父目录的普通文件，或传 `validate_paths` 预检。调用方决定目录结构和文件组合。覆盖时完整路径最多 12 层，单文件最大 4 MiB（MP3、OGG 最大 12 MiB），总计最大 16 MiB。
 - `PUT /api/agents/{agent_id}/workspace/file?path=projects/example/user-uploads/clip.mp4`：将请求体中的原始二进制写入当前租户和 Agent 的 workspace。每个请求单文件，最大 64 MiB；相同文件可幂等重试，路径已存在且内容不同时返回 409。
 - `GET /api/agents/{agent_id}/runs/{thread_id}/{run_id}/files?exclude=user-uploads`：下载当前 Run 的工作区归档，可选排除归档根下一个指定条目。
 - `DELETE /api/agents/{agent_id}/workspace/files?path=assets/site&recursive=true`：删除该租户、该 Agent workspace 内的相对文件或目录。`recursive` 默认 false，仅能删除文件、链接或空目录；true 可递归删除目录。不绑定业务实体或目录前缀。

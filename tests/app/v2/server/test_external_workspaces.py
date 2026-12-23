@@ -9,7 +9,7 @@ import pytest
 from app.v2.server.storage import downloads
 from app.v2.server.storage.downloads import SnapshotChangedError, prepare_download
 from app.v2.server.storage.external_workspaces import (
-    ensure_workspace_directory, import_workspace_files, workspace_parts,
+    ensure_workspace_directory, import_workspace_files, replace_workspace_files, workspace_parts,
 )
 from app.v2.server.storage.paths import prepare_server_v2_storage
 
@@ -187,3 +187,28 @@ def test_workspace_delete_rejects_invalid_paths(tmp_path, value):
     paths = prepare_server_v2_storage(tmp_path)
     with pytest.raises(ValueError):
         delete_workspace_path(paths, "a", "one", value, recursive=True)
+
+
+@pytest.mark.parametrize("directory", ["notes", "data/groups/alpha/2026"])
+def test_generic_workspace_replacement(tmp_path, directory):
+    paths = prepare_server_v2_storage(tmp_path)
+    root = paths.workspace_dir("viewer", "agent")
+    for names in (["first.txt"], ["first.txt", "second.txt", "third.txt"]):
+        files = {name: base64.b64encode(bytes([len(names)])).decode() for name in names}
+        assert replace_workspace_files(paths, "viewer", "agent", directory, files) == len(names)
+        for name in names:
+            assert (root / directory / name).read_bytes() == bytes([len(names)])
+    assert not paths.workspace_path("another", "agent").exists()
+
+
+def test_workspace_replacement_rejects_unsafe_or_mixed_targets(tmp_path):
+    paths = prepare_server_v2_storage(tmp_path)
+    root = paths.workspace_dir("viewer", "agent")
+    (root / "link").symlink_to(tmp_path)
+    for folder, names in [
+        ("../outside", ["a"]), ("notes", ["../a"]), ("notes", ["a", "sub/b"]),
+        ("notes", [".hidden"]), ("a/" * 11 + "b", ["extra"]), ("link", ["a"]),
+    ]:
+        with pytest.raises((ValueError, OSError)):
+            replace_workspace_files(paths, "viewer", "agent", folder, dict.fromkeys(names, "YQ=="))
+    assert not (tmp_path / "a").exists()

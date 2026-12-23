@@ -139,8 +139,10 @@ async def test_upload_spooling_uses_worker_and_closes_on_failure(tmp_path, monke
     monkeypatch.setattr(conversations, 'SpooledTemporaryFile', Spool)
     monkeypatch.setattr(conversations, 'MAX_BINARY_BYTES', 4)
     service = SimpleNamespace(runs=RunService(application=None, session_access=None, execution=None))
+    changed = []
+    indexes = SimpleNamespace(changed=lambda *update: changed.append(update))
     args = (Request(), SimpleNamespace(tenant_id='tenant', agent_id='agent'),
-            SimpleNamespace(paths=paths), service)
+            SimpleNamespace(paths=paths, workspace_indexes=indexes), service)
     if mode == 'success':
         await conversations.put_workspace_file(*args, path='clip')
         assert (paths.workspace_path('tenant', 'agent') / 'clip').read_bytes() == b'data'
@@ -150,5 +152,6 @@ async def test_upload_spooling_uses_worker_and_closes_on_failure(tmp_path, monke
         if mode == 'oversize':
             assert error.value.status_code == 413
         assert not paths.workspace_path('tenant', 'agent').exists()
+    assert changed == ([('tenant', 'agent', ['clip'])] if mode == 'success' else [])
     assert writes and all(thread != loop_thread for thread in writes)
     assert all(stream.closed for stream in spools)
