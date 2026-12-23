@@ -14,6 +14,48 @@ _EARLY_EXECUTION_HEAD_RUNS = 8
 
 
 class MysqlSessionArchive(SqlSessionArchive, _MysqlSessionState):
+    async def _rollback_archive_write(self, connection, error):
+        # A rejected packet (1153) can close the socket. A secondary 2013
+        # must not replace the actual write failure or recycle this connection.
+        try:
+            await connection.rollback()
+        except Exception as cleanup_error:
+            connection.close()
+            error.add_note(f"MySQL archive rollback failed: {type(cleanup_error).__name__}")
+
+    async def _read_compaction_base(self, cursor, sid):
+        # Avoid downloading and replaying a near-limit snapshot on every
+        # batch. Binary JSON size is only a heuristic, not a wire-size check.
+        await cursor.execute(
+            "SELECT JSON_STORAGE_SIZE(compact_state), @@SESSION.max_allowed_packet "
+            f"FROM {self._table('sessions')} WHERE session_id = %s", (sid,),
+        )
+        stored, limit = await cursor.fetchone()
+        if stored * 4 >= limit * 3:
+            return None
+        return await super()._read_compaction_base(cursor, sid)
+
+    async def _compaction_packet_limit(self, cursor):
+        await cursor.execute("SELECT @@SESSION.max_allowed_packet")
+        limit, = await cursor.fetchone()
+        return limit
+
+    async def _try_compaction_update(self, cursor, statement, params):
+        limit = await self._compaction_packet_limit(cursor)
+        # aiomysql uses the text protocol. Count the COM_QUERY byte and
+        # the driver's actual escaping, including quotes and multibyte text.
+        def render():
+            if len(params[0]) >= limit:
+                return None
+            sql = cursor.mogrify(statement, params)
+            return sql if 1 + len(sql.encode("utf-8")) < limit else None
+
+        sql = await asyncio.to_thread(render)
+        if sql is None:
+            return False
+        await cursor.execute(sql)
+        return True
+
     def _archive_attachment_sql(self):
         return f"INSERT IGNORE INTO {self._table('attachments')} (session_id, artifact_id, payload) VALUES (%s, %s, UNHEX(%s))"
 
@@ -221,7 +263,13 @@ class MysqlSessionArchive(SqlSessionArchive, _MysqlSessionState):
         replacements = {key: compact[key] for key in ("steer_inbox", "fork_base_events") if compact.get(key)}
         final = _json({"upserts": upserts, "replacements": replacements,
                        "patches": {}, "deletes": {}, "appends": {}, "map_deletes": {}})
-        if len(final.encode()) <= 4 * 1024**2:
+        # Write the replacement first. If it cannot fit, keep every original
+        # journal row, including the rows that would otherwise be stripped.
+        if len(final.encode()) <= 4 * 1024**2 and await self._try_compaction_update(
+            cursor,
+            f"UPDATE {self._table('session_mutations')} SET mutation = CAST(%s AS JSON) "
+            "WHERE session_id = %s AND revision = %s", (final, sid, through_revision),
+        ):
             await cursor.execute(
                 f"UPDATE {self._table('session_mutations')} SET mutation = JSON_OBJECT("
                 "'upserts', JSON_OBJECT('sessions', JSON_EXTRACT(mutation, '$.upserts.sessions')), "
@@ -229,10 +277,6 @@ class MysqlSessionArchive(SqlSessionArchive, _MysqlSessionState):
                 "'replacements', JSON_OBJECT(), 'map_deletes', JSON_OBJECT()) "
                 "WHERE session_id = %s AND revision > %s AND revision < %s",
                 (sid, compact_revision, through_revision),
-            )
-            await cursor.execute(
-                f"UPDATE {self._table('session_mutations')} SET mutation = CAST(%s AS JSON) "
-                "WHERE session_id = %s AND revision = %s", (final, sid, through_revision),
             )
         await self._write_execution_snapshot(cursor, sid, compact, append=True)
         return True

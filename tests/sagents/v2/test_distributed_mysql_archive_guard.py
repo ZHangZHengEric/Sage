@@ -242,3 +242,18 @@ async def test_history_retry_releases_lease_and_never_replays_a_guarded_transact
         assert failed.value.info.metadata["mysql_errno"] == 2013
         assert query.await_count == 3
         assert connection.rollbacks == 2
+
+
+@pytest.mark.asyncio
+async def test_archive_rollback_disconnect_preserves_the_original_write_failure():
+    driver = pytest.importorskip("aiomysql")
+    value, connection = archive()
+    connection.rollback = AsyncMock(side_effect=driver.OperationalError(2013, "lost connection"))
+    failure = driver.OperationalError(1153, "packet too large")
+    value._archive_replay_boundary = AsyncMock(side_effect=failure)
+    with pytest.raises(driver.OperationalError) as raised:
+        async with value.session_guard("sid"):
+            await value.archive_batch("sid", [])
+    assert raised.value is failure
+    assert connection.closed
+    connection.rollback.assert_awaited_once()

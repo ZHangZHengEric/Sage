@@ -252,3 +252,108 @@ async def test_live_chunked_snapshot_survives_hot_and_cold_reopen_and_active_run
         if keys:
             await monitor.delete(*keys)
         await monitor.aclose()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mysql_archive", ["mysql"], indirect=True)
+async def test_mysql_packet_limited_compaction_preserves_archive_and_cold_replay(mysql_archive, monkeypatch):
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    value = store(redis, mysql_archive)
+    monkeypatch.setenv("SAGE_V2_REDIS_ARCHIVE_BASE_REFERENCES", "1")
+    packet_limit = mysql_archive._compaction_packet_limit
+
+    async def test_limit(cursor):
+        return min(await packet_limit(cursor), 1 << 20)
+
+    monkeypatch.setattr(mysql_archive, "_compaction_packet_limit", test_limit)
+    try:
+        created = await value.create_run(command("base"), CONTEXT)
+        sid = created.handle.session_id
+        await transition(value, created, RunState.CANCELLED, "stop-base")
+        await value._archive_session(sid)
+        # Keep the first 16 journal rows in the same compaction window.
+        # Each individual SQL mutation fits, the full escaped UPDATE does not.
+        value.archive_batch_rows = 32
+        for number in range(6):
+            start = command(f"large-{number}").model_copy(update={
+                "session_id": sid,
+                "input": (InputItem(role="user", content=(TextBlock(text="'" * 115_000),)),),
+            })
+            created = await value.create_run(start, CONTEXT)
+            await transition(value, created, RunState.RUNNING, f"start-{number}")
+            await transition(value, created, RunState.CANCELLED, f"stop-{number}")
+        expected = await value.export_session_state(sid)
+        revision = expected["sessions"][0]["revision"]
+        await value._archive_session(sid)
+        assert await mysql_archive.revision(sid) == revision
+        assert not await redis.sismember(value._key("pending"), sid)
+        restored = await mysql_archive._fetch_session(sid)
+        assert restored.pop("_mutation_count") >= 16
+        assert expand_command_event_references(restored) == expected
+    finally:
+        await value.close()
+
+
+@pytest.mark.asyncio
+async def test_large_mysql_base_skips_replay_before_loading_json():
+    from unittest.mock import AsyncMock
+
+    archive = MysqlSessionArchive("mysql://unused/test")
+    cursor = AsyncMock()
+    cursor.fetchone.return_value = (64_388_973, 64 << 20)
+    assert await archive._compact_archive_metadata(cursor, "sid", 4628, 4628) is None
+    cursor.execute.assert_awaited_once()
+    assert "JSON_STORAGE_SIZE(compact_state)" in cursor.execute.await_args.args[0]
+
+
+@pytest.mark.asyncio
+async def test_mysql_compaction_counts_escaped_utf8_and_preserves_the_prefix():
+    from unittest.mock import AsyncMock, Mock
+
+    archive = MysqlSessionArchive("mysql://unused/test")
+    cursor = AsyncMock()
+    # Quotes double on the wire. The driver also sends one COM_QUERY byte.
+    rendered = "UPDATE sessions SET compact_state = '中文" + "''" * 128 + "'"
+    cursor.mogrify = Mock(return_value=rendered)
+    size = len(rendered.encode("utf-8")) + 1
+    cursor.fetchone.return_value = (size,)
+    args = (cursor, "sid", 32, 16, "中文" + "'" * 128)
+    assert not await archive._write_compacted_prefix(*args)
+    cursor.execute.assert_awaited_once_with("SELECT @@SESSION.max_allowed_packet")
+    cursor.fetchone.return_value = (size + 1,)
+    assert await archive._write_compacted_prefix(*args)
+    assert cursor.execute.await_args_list[-2].args == (rendered,)
+    assert cursor.execute.await_args.args[0].startswith("DELETE FROM")
+    assert cursor.execute.await_args.args[1] == ("sid", 16)
+
+
+@pytest.mark.asyncio
+async def test_offline_packet_limit_does_not_retire_checkpoints(monkeypatch):
+    from contextlib import asynccontextmanager
+    from unittest.mock import AsyncMock, MagicMock
+
+    archive = MysqlSessionArchive("mysql://unused/test")
+    cursor = AsyncMock()
+    cursor.fetchone.side_effect = [
+        (17, 34, {"sessions": [{"session_id": "sid", "revision": 16}]}),
+        (1024,),
+    ]
+    cursor.fetchall.return_value = [(17,)]
+    connection = MagicMock()
+    connection.cursor.return_value.__aenter__.return_value = cursor
+    connection.rollback = AsyncMock()
+    connection.commit = AsyncMock()
+
+    @asynccontextmanager
+    async def writer():
+        yield connection
+
+    monkeypatch.setattr(archive, "_writer_connection", writer)
+    monkeypatch.setattr(archive, "_replay_sql_journal", AsyncMock())
+    monkeypatch.setattr(archive, "_compact_offline_prefix", lambda *args: (
+        {}, "a" * 1024, ["retained-checkpoint"], True,
+    ))
+    assert await archive.compact_session_mutations("sid") == 0
+    connection.rollback.assert_awaited_once()
+    connection.commit.assert_not_awaited()
+    assert all(call.args[0].startswith("SELECT") for call in cursor.execute.await_args_list)

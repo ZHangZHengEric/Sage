@@ -49,7 +49,9 @@ class SqlSessionArchive:
                 compact, encoded, removed, released = await asyncio.to_thread(
                     self._compact_offline_prefix, replay, through, revision, last_sequence,
                 )
-                await self._write_compacted_prefix(cursor, sid, revision, through, encoded)
+                if not await self._write_compacted_prefix(cursor, sid, revision, through, encoded):
+                    await connection.rollback()
+                    return 0
                 for start in range(0, len(removed), self.batch_rows):
                     ids = removed[start:start + self.batch_rows]
                     placeholders = ", ".join(["%s"] * len(ids))
@@ -82,6 +84,9 @@ class SqlSessionArchive:
                 run["checkpoint_id"] = None
                 released = True
         return compact, _json(compact), sorted(removed), released
+
+    async def _rollback_archive_write(self, connection, error):
+        await connection.rollback()
 
     async def _retry_archive_deadlock(self, operation, *args):
         for attempt in range(_ARCHIVE_DEADLOCK_ATTEMPTS):
@@ -193,8 +198,8 @@ class SqlSessionArchive:
                             self._archive_attachment_params(sid, artifact_id, content),
                         )
                     await connection.commit()
-                except BaseException:
-                    await connection.rollback()
+                except BaseException as exc:
+                    await self._rollback_archive_write(connection, exc)
                     raise
 
     async def _insert_batches(self, cursor, statement, rows):
@@ -402,8 +407,8 @@ class SqlSessionArchive:
                         await self._write_archive_history_index(cursor, sid, index)
                 await connection.commit()
                 return current
-            except BaseException:
-                await connection.rollback()
+            except BaseException as exc:
+                await self._rollback_archive_write(connection, exc)
                 raise
 
     async def _archive_replay_boundary(self, cursor, sid, current):
@@ -417,11 +422,19 @@ class SqlSessionArchive:
     async def _compact_serial_suffix(self, cursor, sid, revision, compact_revision, through_revision):
         return False
 
-    async def _compact_archive_metadata(self, cursor, sid, revision, through_revision):
+    async def _read_compaction_base(self, cursor, sid):
         await cursor.execute(
             f"SELECT compact_state FROM {self._table('sessions')} WHERE session_id = %s", (sid,),
         )
         base, = await cursor.fetchone()
+        return base
+
+    async def _compact_archive_metadata(self, cursor, sid, revision, through_revision):
+        # Compaction is optional. The committed base and contiguous mutation
+        # journal remain authoritative until the replacement fits and is stored.
+        base = await self._read_compaction_base(cursor, sid)
+        if base is None:
+            return None
         replay = await self._replay_sql_journal(cursor, sid, base, through_revision)
         if not replay.count and replay.revision >= through_revision:
             return None
@@ -432,16 +445,25 @@ class SqlSessionArchive:
 
         compact, compact_json = await asyncio.to_thread(compact_prefix, replay)
         del replay
-        await self._write_compacted_prefix(cursor, sid, revision, through_revision, compact_json)
+        if not await self._write_compacted_prefix(cursor, sid, revision, through_revision, compact_json):
+            return None
         await self._write_execution_snapshot(cursor, sid, compact)
         return compact
 
+    async def _try_compaction_update(self, cursor, statement, params):
+        await cursor.execute(statement, params)
+        return True
+
     async def _write_compacted_prefix(self, cursor, sid, revision, through_revision, compact_json):
-        await cursor.execute(
+        written = await self._try_compaction_update(
+            cursor,
             f"UPDATE {self._table('sessions')} SET compact_state = CAST(%s AS {self.json_type}) "
             "WHERE session_id = %s AND revision = %s", (compact_json, sid, revision),
         )
+        if not written:
+            return False
         await self._delete_compacted_prefix(cursor, sid, through_revision)
+        return True
 
     async def _delete_compacted_prefix(self, cursor, sid, through_revision):
         await cursor.execute(
@@ -624,8 +646,8 @@ class SqlSessionArchive:
                             self._archive_attachment_params(sid, artifact_id, content),
                         )
                 await connection.commit()
-            except BaseException:
-                await connection.rollback()
+            except BaseException as exc:
+                await self._rollback_archive_write(connection, exc)
                 raise
 
     async def delete_archived_sessions(self, session_ids):

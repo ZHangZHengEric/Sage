@@ -172,12 +172,20 @@ async def test_large_archive_compacts_old_checkpoints_in_pages():
     checkpoint_body = "history" * 45_000
     pages, writes = [], []
     cursor = AsyncMock()
-    cursor.fetchone.return_value = (json.dumps(base),)
+    cursor.mogrify = MagicMock(side_effect=lambda sql, params: sql % params)
 
     async def execute(statement, parameters=()):
+        if statement.startswith("SELECT JSON_STORAGE_SIZE"):
+            cursor.fetchone.return_value = (len(json.dumps(base)), 64 << 20)
+            return
+        if statement.startswith("SELECT @@SESSION.max_allowed_packet"):
+            cursor.fetchone.return_value = (64 << 20,)
+            return
+        if statement.startswith("SELECT compact_state"):
+            cursor.fetchone.return_value = (json.dumps(base),)
+            return
         if "SELECT revision, mutation" not in statement:
-            if not statement.startswith("SELECT compact_state"):
-                writes.append((statement, parameters))
+            writes.append((statement, parameters))
             return
         _, start, end = parameters
         pages.append((start + 1, end))
