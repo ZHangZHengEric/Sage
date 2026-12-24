@@ -1766,6 +1766,13 @@ class AgentLoopEngine:
             step_id = state.pending_response_step_id
             response = self._pending_response(state)
             system_requirements = state.pending_response_system_requirements
+            system_layout = state.pending_response_system_layout
+            projected_messages = None
+            if not response.tool_calls and isinstance(self.context_assembler, DefaultContextAssembler):
+                before = state.messages[:-1] if state.pending_response_has_message else state.messages
+                projected_messages = await self.context_assembler.restore_response_history(
+                    command, before, run_id=run.run_id,
+                )
             available_tools = state.pending_response_tool_names or tuple(
                 tool.name
                 for tool in await self.tool_catalog.list_tools(run_id=run.run_id)
@@ -1855,7 +1862,9 @@ class AgentLoopEngine:
             with measure_framework_phase("model_dispatch_control_read"):
                 run = await self.runtime.get_run(run.run_id)
             tools = prepared_step.tools
+            projected_messages = request.messages
             system_requirements = self._system_requirements(request.messages)
+            system_layout = self._system_layout(request.messages)
             available_tools = tuple(tool.name for tool in tools)
             request_size = None
             reads = _ACTIVE_DRIVE_READS.get()
@@ -1920,12 +1929,13 @@ class AgentLoopEngine:
                 state = response_checkpoint[1].model_copy(update={
                     **next_call,
                     "pending_response_system_requirements": system_requirements,
+                    "pending_response_system_layout": system_layout,
                     "pending_response_tool_names": available_tools,
                 })
             else:
                 state = self._state_after_model_response(
                     state.model_copy(update=next_call), response, step_id,
-                    system_requirements, available_tools,
+                    system_requirements, available_tools, system_layout,
                 )
             response_checkpoint = None
 
@@ -2195,6 +2205,8 @@ class AgentLoopEngine:
             max_steps=max_steps,
             response=response,
             ledger=await self._windowed_ledger(command, run.run_id, state.messages),
+            projected_messages=projected_messages,
+            system_layout=system_layout,
             language=run_prompt_language(command.config.metadata),
             agent_system_requirements=system_requirements,
             available_tools=available_tools,
@@ -2376,6 +2388,7 @@ class AgentLoopEngine:
             update={
                 "pending_response_step_id": None,
                 "pending_response_system_requirements": "",
+                "pending_response_system_layout": (),
                 "pending_response_tool_names": (),
                 "pending_questionnaire_completed": False,
             }
@@ -2448,10 +2461,11 @@ class AgentLoopEngine:
         ):
             continuation_reason = self._normalized_continuation_reason(
                 decision.reason,
-                limit=6000
-                if decision.reason_code
-                in {"openui.validation_retry", "output.self_check_retry"}
-                else 240,
+                limit={
+                    "openui.validation_retry": 6000,
+                    "output.self_check_retry": 6000,
+                    "goal.incomplete": 768,
+                }.get(decision.reason_code, 240),
             )
         continuation_drafts: tuple[EventDraft, ...] = ()
         if continuation_reason and decision.reason_code.startswith("judge."):
@@ -2494,7 +2508,7 @@ class AgentLoopEngine:
         )
 
     def _state_after_model_response(
-        self, state, response, step_id, requirements, tools
+        self, state, response, step_id, requirements, tools, system_layout=()
     ) -> AgentLoopCheckpointState:
         messages = state.messages
         if response.text or response.tool_calls or response.provider_state:
@@ -2532,6 +2546,7 @@ class AgentLoopEngine:
                     response.text or response.tool_calls or response.provider_state
                 ),
                 "pending_response_system_requirements": requirements,
+                "pending_response_system_layout": system_layout,
                 "pending_response_tool_names": tuple(tools),
             }
         )
@@ -2577,6 +2592,23 @@ class AgentLoopEngine:
             provider_metadata={} if message is None else media_evidence(message.metadata),
             provider_state={} if message is None else message.provider_state,
         )
+
+    @staticmethod
+    def _system_layout(messages: tuple[ModelMessage, ...]) -> tuple[tuple[str, int], ...]:
+        layout = []
+        for message in messages:
+            if message.role not in {"system", "developer"}:
+                continue
+            meta = message.metadata
+            ids, lengths = meta.get("context_segment_ids", ()), meta.get("context_segment_lengths", ())
+            if ids and len(ids) == len(lengths):
+                layout.extend(zip(ids, lengths, strict=True))
+                continue
+            kind = ("context_summary" if meta.get("context_summary") else
+                    "runtime_tool_index" if meta.get("runtime_tool_index") else "instructions")
+            layout.extend((kind, len(b.text)) for b in message.content
+                          if isinstance(b, TextBlock) and b.text.strip())
+        return tuple(layout)
 
     @staticmethod
     def _system_requirements(messages: tuple[ModelMessage, ...]) -> str:
@@ -3188,7 +3220,7 @@ class AgentLoopEngine:
         )
         recovery_state = self._state_after_model_response(
             state, response, step_id, self._system_requirements(request.messages),
-            tuple(tool.name for tool in request.tools),
+            tuple(tool.name for tool in request.tools), self._system_layout(request.messages),
         )
         run = await self.persistence.commit_model_response(
             run, context, tuple(drafts), recovery_state

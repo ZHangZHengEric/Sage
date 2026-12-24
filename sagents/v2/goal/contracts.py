@@ -2,11 +2,20 @@
 
 from __future__ import annotations
 
-from typing import Literal
+from typing import Annotated, Literal
 
 from pydantic import Field
 
 from sagents.v2.contracts.common import Identifier, StrictModel
+
+
+class GoalBlock(StrictModel):
+    """What prevented delivery and what would allow a new attempt."""
+
+    reason: str = Field(min_length=1)
+    attempted_alternatives: tuple[Annotated[str, Field(min_length=1)], ...]
+    remaining_work: str = Field(min_length=1)
+    resume_conditions: str = Field(min_length=1)
 
 
 class GoalState(StrictModel):
@@ -18,3 +27,9 @@ class GoalState(StrictModel):
     completed: bool = False
     completion_summary: str | None = None
     completed_tool_call_id: Identifier | None = None
+    blocker: GoalBlock | None = None
+    blocked_tool_call_id: Identifier | None = None
+
+    @property
+    def blocked(self) -> bool:
+        return self.blocker is not None

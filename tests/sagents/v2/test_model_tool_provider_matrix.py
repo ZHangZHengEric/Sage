@@ -244,7 +244,7 @@ async def test_filtered_catalog_hides_and_rejects_tools_outside_resolved_run_set
     [
         ("normal", {"sum"}),
         ("plan", {"sum", "goal_submit"}),
-        ("goal", {"sum", "goal_submit", "goal_complete"}),
+        ("goal", {"sum", "goal_submit", "goal_complete", "goal_blocked"}),
     ],
 )
 async def test_invocation_grant_catalog_enforces_goal_controls_for_list_and_lookup(
@@ -253,6 +253,7 @@ async def test_invocation_grant_catalog_enforces_goal_controls_for_list_and_look
     controls = (
         TOOL.model_copy(update={"name": "goal_submit"}),
         TOOL.model_copy(update={"name": "goal_complete"}),
+        TOOL.model_copy(update={"name": "goal_blocked"}),
     )
 
     async def command_reader(run_id):
@@ -261,13 +262,13 @@ async def test_invocation_grant_catalog_enforces_goal_controls_for_list_and_look
 
     catalog = InvocationGrantToolCatalog(
         InMemoryToolCatalog((TOOL, *controls)),
-        ("sum", "goal_submit", "goal_complete"),
+        ("sum", "goal_submit", "goal_complete", "goal_blocked"),
         command_reader,
     )
     assert {
         value.name for value in await catalog.list_tools(run_id="run_1")
     } == expected
-    for control in {"goal_submit", "goal_complete"} - expected:
+    for control in {"goal_submit", "goal_complete", "goal_blocked"} - expected:
         with pytest.raises(SageV2Error) as denied:
             await catalog.get_tool(control, run_id="run_1")
         assert denied.value.info.code == "tool.not_enabled"

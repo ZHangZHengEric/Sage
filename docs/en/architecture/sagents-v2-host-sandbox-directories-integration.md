@@ -74,6 +74,8 @@ Builder accepts host policies through public agent.continuation-policy without c
 
 While Goal is incomplete or Plan unsubmitted, existing CONTINUE_STEP, FAIL and REQUEST_INTERACTION decisions pass through with reason_code, reason, metadata and usage intact. Premature COMPLETE_RUN/COMPLETE_TURN/HANDOFF becomes continuation while preserving metadata and usage. goal_complete, user-approved Plan submission and final explanation remain required.
 
+For an active Goal, the gate uses the Judge verdict to guide the next step. The agent resolves routine choices within its authority, tries viable alternatives and verifies delivery against the acceptance criteria. After three consecutive checks confirm the same unavoidable blocker without progress and no independent work remains, the agent can call `goal_blocked` with the reason, attempted alternatives, remaining work and conditions to resume. The agent evaluates these checks. A successful call records the blocked goal and ends the Run as failed with code `goal.blocked`. A host can start a new Run when the conditions are met.
+
 Host recovery markers such as metadata.host_autonomous_replan persist in continuation.decided.data.details, while usage goes to usage.recorded. Count recoveries from canonical Run events so context reduction/restarts do not reset them. Existing judge.continue guidance enters the next inference normally.
 
 Public Builder regressions cover real goal_submit, three consecutive autonomous recoveries, Goal/Plan counters across Python restarts and gates rejecting premature completion before finishing normally.

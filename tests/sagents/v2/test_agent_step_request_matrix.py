@@ -50,7 +50,7 @@ async def test_step_request_builder_owns_mode_projection_and_request_metadata():
     builder = DefaultAgentStepRequestBuilder(
         context_assembler=cast('ContextAssembler', PassthroughContextAssembler()),
         tool_catalog=InMemoryToolCatalog(
-            (_tool("read_value"), _tool("goal_submit"), _tool("goal_complete"))
+            (_tool("read_value"), _tool("goal_submit"), _tool("goal_complete"), _tool("goal_blocked"))
         ),
         tool_selection_policy=DirectToolSelectionPolicy(),
     )
@@ -111,7 +111,7 @@ async def test_step_request_builder_hides_goal_tools_outside_goal_modes():
     builder = DefaultAgentStepRequestBuilder(
         context_assembler=cast('ContextAssembler', PassthroughContextAssembler()),
         tool_catalog=InMemoryToolCatalog(
-            (_tool("read_value"), _tool("goal_submit"), _tool("goal_complete"))
+            (_tool("read_value"), _tool("goal_submit"), _tool("goal_complete"), _tool("goal_blocked"))
         ),
         tool_selection_policy=DirectToolSelectionPolicy(),
     )

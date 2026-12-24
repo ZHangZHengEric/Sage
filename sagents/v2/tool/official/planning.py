@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
+from sagents.v2.goal.contracts import GoalBlock
 from sagents.v2.i18n import tr
 from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
 from sagents.v2.tool import SideEffectLevel, ToolInvocation, tool
@@ -201,6 +202,8 @@ class PlanningTools:
         state = await goals.get(invocation.call.owner_run_id)
         if state is None:
             raise ValueError("call goal_submit before goal_complete")
+        if state.blocked:
+            raise ValueError("a blocked goal cannot be completed")
         if state.completed:
             return {
                 "status": "completed",
@@ -223,6 +226,61 @@ class PlanningTools:
                 "goal.explanation_required", invocation.request_context.language
             ),
         }
+
+    @tool(
+        description=(
+            "Stop an active goal without claiming completion after three consecutive "
+            "checks confirm the same unavoidable blocker and no meaningful progress. "
+            "Preserve partial results and explain what would allow work to resume."
+        ),
+        input_schema={
+            "type": "object",
+            "properties": {
+                "reason": {"type": "string", "minLength": 1},
+                "attempted_alternatives": {
+                    "type": "array",
+                    "items": {"type": "string", "minLength": 1},
+                },
+                "remaining_work": {"type": "string", "minLength": 1},
+                "resume_conditions": {"type": "string", "minLength": 1},
+                "session_id": {"type": ["string", "null"]},
+            },
+            "required": [
+                "reason", "attempted_alternatives", "remaining_work",
+                "resume_conditions", "session_id",
+            ],
+            "additionalProperties": False,
+        },
+        strict=True,
+    )
+    async def goal_blocked(
+        self,
+        reason: str,
+        attempted_alternatives: list[str],
+        remaining_work: str,
+        resume_conditions: str,
+        invocation: ToolInvocation,
+        session_id: str | None = None,
+    ) -> dict[str, Any]:
+        del session_id
+        goals = self.runtime.goal_state_service
+        if goals is None:
+            raise RuntimeError("goal state service is unavailable")
+        run_id = invocation.call.owner_run_id
+        if not await goals.is_goal_mode(run_id):
+            raise ValueError("goal_blocked is available only in goal mode")
+        state = await goals.get(run_id)
+        if state is None:
+            raise ValueError("call goal_submit before goal_blocked")
+        if state.completed or state.blocked:
+            raise ValueError("goal_blocked requires an active goal")
+        blocker = GoalBlock(
+            reason=reason,
+            attempted_alternatives=tuple(attempted_alternatives),
+            remaining_work=remaining_work,
+            resume_conditions=resume_conditions,
+        )
+        return {"status": "blocked", **blocker.model_dump(mode="json")}
 
     @tool(
         description=(

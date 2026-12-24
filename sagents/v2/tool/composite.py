@@ -82,10 +82,10 @@ class InvocationGrantToolCatalog:
     composed Agent is still cached.
     """
 
-    _CONTROL_TOOLS = frozenset({"goal_submit", "goal_complete"})
+    _CONTROL_TOOLS = frozenset({"goal_submit", "goal_complete", "goal_blocked"})
     _MODE_GRANTS = {
         "plan": frozenset({"goal_submit"}),
-        "goal": frozenset({"goal_submit", "goal_complete"}),
+        "goal": frozenset({"goal_submit", "goal_complete", "goal_blocked"}),
     }
 
     def __init__(
