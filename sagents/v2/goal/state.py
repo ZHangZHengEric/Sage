@@ -15,7 +15,7 @@ from sagents.v2.contracts.items import ToolCallItemData
 from sagents.v2.contracts.run_state import RunSnapshot, RunState
 from sagents.v2.context.plan_execution import preceding_plan
 
-from .contracts import GoalState
+from .contracts import GoalBlock, GoalState
 
 
 class GoalStateReader(Protocol):
@@ -80,8 +80,8 @@ class GoalStateService:
                     source="plan",
                 )
         for entry in reversed(chain):
-            # A completed goal is never resurrected by a later user answer.
-            if state is not None and state.completed:
+            # A terminal goal is never resurrected by a later user answer.
+            if state is not None and (state.completed or state.blocked):
                 state = None
             state = await self._apply_run(entry, state)
         return state
@@ -128,7 +128,7 @@ class GoalStateService:
                 and data.item is not None
                 and isinstance(data.item.data, ToolCallItemData)
                 and data.item.data.tool_name
-                in {"goal_submit", "goal_create", "plan_submit", "goal_complete"}
+                in {"goal_submit", "goal_create", "plan_submit", "goal_complete", "goal_blocked"}
             ):
                 calls.append(data.item.data)
             if (
@@ -141,6 +141,9 @@ class GoalStateService:
         command = await self.reader.get_start_command(run_id)
         mode = command.invocation_mode or "normal"
         for call in calls:
+            # Keep the first terminal decision even if calls shared a batch.
+            if state is not None and (state.completed or state.blocked):
+                break
             if call.tool_call_id not in succeeded:
                 continue
             arguments = call.arguments or {}
@@ -156,6 +159,13 @@ class GoalStateService:
                         if mode == "plan" or call.tool_name == "plan_submit"
                         else "direct"
                     ),
+                )
+            elif call.tool_name == "goal_blocked" and state is not None:
+                blocker = GoalBlock.model_validate({
+                    key: arguments[key] for key in GoalBlock.model_fields if key in arguments
+                })
+                state = state.model_copy(
+                    update={"blocker": blocker, "blocked_tool_call_id": call.tool_call_id}
                 )
             elif call.tool_name == "goal_complete" and state is not None:
                 state = state.model_copy(

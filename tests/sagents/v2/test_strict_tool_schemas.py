@@ -22,7 +22,7 @@ from sagents.v2.model.plugins.openai_responses import (
 from sagents.v2.contracts.items import TextBlock
 
 
-STRICT_TOOL_NAMES = {"load_skill", "goal_submit", "goal_complete"}
+STRICT_TOOL_NAMES = {"load_skill", "goal_submit", "goal_complete", "goal_blocked"}
 
 
 def assert_strict_schema(node, path="parameters"):

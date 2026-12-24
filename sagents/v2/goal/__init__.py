@@ -4,12 +4,13 @@ from .context import (
     GoalCompletionGatePolicy,
     GoalContextProvider,
 )
-from .contracts import GoalState
+from .contracts import GoalBlock, GoalState
 from .state import GoalStateReader, GoalStateService
 
 __all__ = [
-    "GoalContextProvider",
+    "GoalBlock",
     "GoalCompletionGatePolicy",
+    "GoalContextProvider",
     "GoalState",
     "GoalStateReader",
     "GoalStateService",

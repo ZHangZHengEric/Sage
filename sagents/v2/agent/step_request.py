@@ -254,9 +254,9 @@ def tools_for_invocation_mode(
 
     visible_mode_tools = {
         "plan": {"goal_submit"},
-        "goal": {"goal_submit", "goal_complete"},
+        "goal": {"goal_submit", "goal_complete", "goal_blocked"},
     }.get(invocation_mode, set()) if invocation_mode is not None else set()
-    mode_tools = {"goal_submit", "goal_complete"}
+    mode_tools = {"goal_submit", "goal_complete", "goal_blocked"}
     return tuple(
         tool
         for tool in tools

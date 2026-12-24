@@ -22,6 +22,7 @@ DEFAULT_ALWAYS_VISIBLE_TOOLS = (
     "goal_submit",
     "goal_create",
     "goal_complete",
+    "goal_blocked",
     "sys_spawn_agent",
     "sys_delegate_task",
     "sys_team_delegate_task",

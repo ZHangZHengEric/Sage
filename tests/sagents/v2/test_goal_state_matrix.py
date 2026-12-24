@@ -19,6 +19,7 @@ from sagents.v2.contracts.events import (
 )
 from sagents.v2.contracts.items import ItemSnapshot, ItemStatus, ToolCallItemData
 from sagents.v2.contracts.run_state import RunState
+from sagents.v2.goal.contracts import GoalBlock, GoalState
 from sagents.v2.goal.state import GoalStateService
 from sagents.v2.goal.context import GoalCompletionGatePolicy
 from sagents.v2.agent.policy import ContinuationAction, ContinuationContext
@@ -200,7 +201,7 @@ async def test_exiting_goal_mode_does_not_inherit_questionnaire_goal():
 async def test_completed_goal_waits_for_post_tool_summary(tool_name, text, expected):
     goals = SimpleNamespace(
         is_goal_mode=AsyncMock(return_value=True),
-        get=AsyncMock(return_value=SimpleNamespace(completed=True)),
+        get=AsyncMock(return_value=SimpleNamespace(completed=True, blocker=None)),
     )
     base = SimpleNamespace(decide=AsyncMock())
     response = ModelResponse(
@@ -227,6 +228,7 @@ async def test_goal_complete_returns_summary_guidance_including_repeated_call(
 ):
     state = SimpleNamespace(
         completed=completed,
+        blocked=False,
         content="Deliver the page",
         completion_summary="Saved summary",
     )
@@ -247,7 +249,7 @@ async def test_goal_complete_returns_summary_guidance_including_repeated_call(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "mode,state",
-    [("goal", None), ("goal", SimpleNamespace(completed=False)), ("plan", None)],
+    [("goal", None), ("goal", SimpleNamespace(completed=False, blocker=None)), ("plan", None)],
 )
 @pytest.mark.parametrize("action", list(ContinuationAction))
 async def test_completion_gate_preserves_host_decisions_and_only_blocks_completion(
@@ -301,3 +303,51 @@ async def test_completion_gate_preserves_host_decisions_and_only_blocks_completi
         )
         assert decision.reason != original.reason
     base.decide.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_goal_blocked_requires_active_goal_and_valid_evidence():
+    invocation = SimpleNamespace(call=SimpleNamespace(owner_run_id="run"))
+    active = GoalState(content="Deliver", created_tool_call_id="submit")
+    blocker = GoalBlock(
+        reason="No permission", attempted_alternatives=(),
+        remaining_work="Publish", resume_conditions="Grant permission",
+    )
+    goals = SimpleNamespace(
+        is_goal_mode=AsyncMock(return_value=False), get=AsyncMock(return_value=active)
+    )
+    tools = PlanningTools(
+        cast("OfficialToolRuntime", SimpleNamespace(goal_state_service=goals))
+    )
+    args = blocker.model_dump(mode="json")
+    with pytest.raises(ValueError, match="only in goal mode"):
+        await tools.goal_blocked(invocation=invocation, **args)
+    goals.is_goal_mode.return_value = True
+    with pytest.raises(ValueError):
+        await tools.goal_blocked(invocation=invocation, **{**args, "reason": " "})
+    for state in (
+        None,
+        active.model_copy(update={"completed": True}),
+        active.model_copy(update={"blocker": blocker}),
+    ):
+        goals.get.return_value = state
+        with pytest.raises(ValueError):
+            await tools.goal_blocked(invocation=invocation, **args)
+    with pytest.raises(ValueError, match="blocked"):
+        await tools.goal_complete("Verified", invocation)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("succeeded", [False, True])
+async def test_goal_replay_respects_first_successful_terminal_call(succeeded):
+    journal = Journal()
+    journal.add("run", "goal", [
+        *tool_events("run", "goal_submit", {"content": "Original task"}),
+        *tool_events("run", "goal_blocked", {
+            "reason": "Missing license", "attempted_alternatives": [],
+            "remaining_work": "Publish", "resume_conditions": "Get license",
+        }, succeeded=succeeded),
+        *tool_events("run", "goal_complete", {"summary": "Verified"}),
+    ])
+    state = await GoalStateService(cast("GoalStateReader", journal)).get("run")
+    assert state and state.blocked == succeeded and state.completed != succeeded
