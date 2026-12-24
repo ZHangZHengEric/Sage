@@ -21,12 +21,15 @@ from sagents.v2.model.provider import (
 )
 
 
-def memory_recall_query_request(source: str, *, run_id: str, language: str) -> ModelRequest:
+def memory_recall_query_request(
+    source: str, *, run_id: str, language: str, session_id: str | None = None
+) -> ModelRequest:
     system = prompt_text("memory_system", language)
     prompt = prompt_text("memory_request", language)
     return ModelRequest(
         request_id=new_id("memory_query"),
         run_id=run_id,
+        session_id=session_id,
         model_binding="fast",
         messages=(
             ModelMessage(role="system", content=(TextBlock(text=system),)),
@@ -71,13 +74,16 @@ class LLMMemoryRecallQueryGenerator:
 
     @scoped_recovery
     async def generate(
-        self, user_input: str, *, run_id: str, language: str | None = None
+        self, user_input: str, *, run_id: str, language: str | None = None,
+        session_id: str | None = None,
     ) -> str:
         source = user_input.strip()
         if not source:
             return ""
         language = prompt_language(language if language is not None else self.language)
-        request = memory_recall_query_request(source, run_id=run_id, language=language)
+        request = memory_recall_query_request(
+            source, run_id=run_id, language=language, session_id=session_id
+        )
         response = None
         stream = stream_auxiliary_model(
             self.model, request, timeout_seconds=self.timeout_seconds,

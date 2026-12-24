@@ -147,6 +147,11 @@ class DefaultAgentStepRequestBuilder:
         request = ModelRequest(
             request_id=new_id("model_request"),
             run_id=run_id,
+            session_id=(
+                run_snapshot.session_id
+                if run_snapshot is not None and run_snapshot.run_id == run_id
+                else command.session_id
+            ),
             model_binding=model_binding,
             messages=prepared_messages,
             tools=request_tools,
@@ -254,9 +259,9 @@ def tools_for_invocation_mode(
 
     visible_mode_tools = {
         "plan": {"goal_submit"},
-        "goal": {"goal_submit", "goal_complete", "goal_blocked"},
+        "goal": {"goal_submit", "goal_update"},
     }.get(invocation_mode, set()) if invocation_mode is not None else set()
-    mode_tools = {"goal_submit", "goal_complete", "goal_blocked"}
+    mode_tools = {"goal_submit", "goal_update"}
     return tuple(
         tool
         for tool in tools

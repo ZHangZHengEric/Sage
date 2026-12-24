@@ -155,6 +155,8 @@ async def test_recording_sink_keeps_requests_and_redacts_secrets(tmp_path):
     )
 
     assert events[-1].response == response
+    assert request.session_id is None
+    assert provider.requests[0].session_id == "session_1"
     assert record["format_version"] == "sage.model-diagnostics/v2"
     assert record["index"] == 0
     assert record["kind"] == "agent"

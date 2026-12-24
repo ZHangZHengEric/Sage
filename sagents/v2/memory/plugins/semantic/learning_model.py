@@ -6,7 +6,8 @@ async def stream_learning_model(model, source, system, payload, schema):
     from sagents.v2.context.plugins.summarizer_model.auxiliary import stream_auxiliary_model
     from sagents.v2.model.contracts import ModelMessage, ModelRequest
     from sagents.v2.model.provider import auxiliary_model_timeout_error
-    request = ModelRequest(request_id=new_id("memory_learning"), run_id=source.run_id, model_binding="fast",
+    request = ModelRequest(request_id=new_id("memory_learning"), run_id=source.run_id,
+        session_id=source.session_id, model_binding="fast",
         messages=(ModelMessage(role="system", content=(TextBlock(text=system),)), ModelMessage(role="user", content=(TextBlock(text=payload),))),
         tools=(), tool_choice="none", metadata={"purpose": "memory_learning", "output_validation_schema": schema})
     response = None

@@ -196,6 +196,7 @@ async def test_user_cancel_without_tool_reply_allows_next_turn_after_restart(tmp
         assert len(received) == 1
         assert cast(TextBlock, received[0].content[0]).text == "actual result"
         assert received[0].metadata["tool_result_received"] is True
+        assert received[0].metadata["runtime_tool_status"] == "completed"
         second = await runtime.start_run(
             command("new question", "after-cancel", session_id=first.session_id), CONTEXT,
         )
@@ -611,6 +612,7 @@ async def test_provider_state_survives_tool_round_trip_and_session_rebuild():
         handlers={"lookup": lookup},
     )
 
+    assert first_model.requests[1].messages[-1].metadata["runtime_side_effect_level"] == "read"
     assert first_model.requests[1].messages[-2].provider_state == state
     assert first_model.requests[1].messages[-1].metadata[
         "context_reference"
@@ -635,6 +637,7 @@ async def test_provider_state_survives_tool_round_trip_and_session_rebuild():
         for message in second_model.requests[0].messages
         if message.role == "tool" and message.tool_call_id == "call_reasoning"
     )
+    assert replayed_tool.metadata["runtime_side_effect_level"] == "read"
     assert replayed_tool.metadata["context_reference"]["uri"] == (
         "artifact://tool-result/call_reasoning"
     )

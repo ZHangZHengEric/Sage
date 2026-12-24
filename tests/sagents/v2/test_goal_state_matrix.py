@@ -29,7 +29,7 @@ from sagents.v2.i18n import tr
 
 
 def tool_events(run_id, name, arguments, *, succeeded=True):
-    call_id = f"{run_id}_{name}"
+    call_id = f"{run_id}_{name}_{arguments.get('status', 'call')}"
     item = ItemSnapshot(
         item_id=call_id,
         run_id=run_id,
@@ -190,8 +190,8 @@ async def test_exiting_goal_mode_does_not_inherit_questionnaire_goal():
 @pytest.mark.parametrize(
     "tool_name,text,expected",
     [
-        ("goal_complete", "调用 goal_complete。", ContinuationAction.CONTINUE_STEP),
-        ("goal_complete", "", ContinuationAction.CONTINUE_STEP),
+        ("goal_update", "调用 goal_update。", ContinuationAction.CONTINUE_STEP),
+        ("goal_update", "", ContinuationAction.CONTINUE_STEP),
         ("file_read", "正在检查文件。", ContinuationAction.CONTINUE_STEP),
         (None, "", ContinuationAction.CONTINUE_STEP),
         (None, "已交付网页，完成代码检查。", ContinuationAction.COMPLETE_RUN),
@@ -223,7 +223,7 @@ async def test_completed_goal_waits_for_post_tool_summary(tool_name, text, expec
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("completed", [False, True])
-async def test_goal_complete_returns_summary_guidance_including_repeated_call(
+async def test_goal_update_returns_summary_guidance_including_repeated_call(
     completed,
 ):
     state = SimpleNamespace(
@@ -241,7 +241,7 @@ async def test_goal_complete_returns_summary_guidance_including_repeated_call(
     )
     result = await PlanningTools(
         cast('OfficialToolRuntime', SimpleNamespace(goal_state_service=goals))
-    ).goal_complete("Verified summary", invocation)
+    ).goal_update("completed", invocation, summary="Verified summary")
     assert result["summary"] == ("Saved summary" if completed else "Verified summary")
     assert result["next_step"] == tr("goal.explanation_required", "zh")
 
@@ -306,7 +306,7 @@ async def test_completion_gate_preserves_host_decisions_and_only_blocks_completi
 
 
 @pytest.mark.asyncio
-async def test_goal_blocked_requires_active_goal_and_valid_evidence():
+async def test_goal_update_blocked_requires_active_goal_and_valid_evidence():
     invocation = SimpleNamespace(call=SimpleNamespace(owner_run_id="run"))
     active = GoalState(content="Deliver", created_tool_call_id="submit")
     blocker = GoalBlock(
@@ -321,10 +321,20 @@ async def test_goal_blocked_requires_active_goal_and_valid_evidence():
     )
     args = blocker.model_dump(mode="json")
     with pytest.raises(ValueError, match="only in goal mode"):
-        await tools.goal_blocked(invocation=invocation, **args)
+        await tools.goal_update("blocked", invocation=invocation, **args)
     goals.is_goal_mode.return_value = True
     with pytest.raises(ValueError):
-        await tools.goal_blocked(invocation=invocation, **{**args, "reason": " "})
+        await tools.goal_update("blocked", invocation=invocation, **{**args, "reason": " "})
+    for invalid in (
+        {"status": "paused"},
+        {"status": "completed"},
+        {"status": "completed", "summary": "  "},
+        {"status": "completed", "summary": "ok", "attempted_alternatives": []},
+        {"status": "blocked", **args, "summary": "ok"},
+        *({"status": "blocked", **args, key: None} for key in args),
+    ):
+        with pytest.raises(ValueError):
+            await tools.goal_update(invocation=invocation, **invalid)
     for state in (
         None,
         active.model_copy(update={"completed": True}),
@@ -332,22 +342,26 @@ async def test_goal_blocked_requires_active_goal_and_valid_evidence():
     ):
         goals.get.return_value = state
         with pytest.raises(ValueError):
-            await tools.goal_blocked(invocation=invocation, **args)
+            await tools.goal_update("blocked", invocation=invocation, **args)
     with pytest.raises(ValueError, match="blocked"):
-        await tools.goal_complete("Verified", invocation)
+        await tools.goal_update("completed", invocation, summary="Verified")
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("succeeded", [False, True])
-async def test_goal_replay_respects_first_successful_terminal_call(succeeded):
+@pytest.mark.parametrize("legacy", [True, False])
+async def test_goal_replay_respects_first_successful_terminal_call(succeeded, legacy):
     journal = Journal()
     journal.add("run", "goal", [
         *tool_events("run", "goal_submit", {"content": "Original task"}),
-        *tool_events("run", "goal_blocked", {
+        *tool_events("run", "goal_blocked" if legacy else "goal_update", {
+            **({} if legacy else {"status": "blocked"}),
             "reason": "Missing license", "attempted_alternatives": [],
             "remaining_work": "Publish", "resume_conditions": "Get license",
         }, succeeded=succeeded),
-        *tool_events("run", "goal_complete", {"summary": "Verified"}),
+        *tool_events("run", "goal_complete" if legacy else "goal_update", {
+            **({} if legacy else {"status": "completed"}), "summary": "Verified",
+        }),
     ])
     state = await GoalStateService(cast("GoalStateReader", journal)).get("run")
     assert state and state.blocked == succeeded and state.completed != succeeded

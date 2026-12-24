@@ -470,7 +470,7 @@ class DefaultContextAssembler:
             ),
             session_id=run.session_id
             if run is not None
-            else run_id or command.agent_id,
+            else command.session_id or run_id or command.agent_id,
             run_id=run_id or command.agent_id,
             source_sequence=run.base_session_sequence if run is not None else 0,
             canonical_messages=canonical,

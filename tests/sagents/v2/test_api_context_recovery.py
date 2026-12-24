@@ -602,6 +602,7 @@ async def test_auxiliary_recovery_preserves_schema_and_never_executes_tools(
         request_id="req",
         run_id="run",
         model_binding="primary",
+        session_id="aux-session",
         messages=(message("instructions", "system"), message("history " * 500, "user")),
         response_schema={"type": "object"},
     )
@@ -614,6 +615,7 @@ async def test_auxiliary_recovery_preserves_schema_and_never_executes_tools(
         assert len(events) == 1 and cast('ModelResponse', events[0].response).text == "done"
         assert cast(TextBlock, request.messages[-1].content[0]).text == ("history " * 500).strip()
         assert len(model.calls) == (3 if failure == "overflow" else 2)
+    assert all(call.session_id == "aux-session" for call in model.calls)
 
 
 @pytest.mark.asyncio

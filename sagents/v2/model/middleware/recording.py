@@ -169,6 +169,8 @@ class RecordingModelProvider:
         else:
             with measure_framework_phase("model_trace_session_lookup"):
                 session_id = await self.session_id_resolver(request.run_id)
+        if request.session_id != session_id:
+            request = request.model_copy(update={"session_id": session_id})
         started_at = utc_now()
         purpose = (
             request.metadata.get("purpose")

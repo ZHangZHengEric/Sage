@@ -33,6 +33,7 @@ class InteractionDraft(StrictModel):
 
 class ContinuationContext(StrictModel):
     run_id: Identifier
+    session_id: Identifier | None = None
     step_number: int = Field(ge=1)
     max_steps: int = Field(gt=0)
     response: ModelResponse

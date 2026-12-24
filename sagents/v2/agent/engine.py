@@ -435,6 +435,7 @@ class AgentLoopEngine:
                 self._prepare_tool_selection(
                     command=command,
                     run_id=run_id,
+                    session_id=run.session_id,
                     messages=messages,
                     language=context.language,
                 )
@@ -555,7 +556,7 @@ class AgentLoopEngine:
                 self._prepared_tool_selection_runs.discard(run_id)
 
     async def _prepare_tool_selection(
-        self, *, command, run_id: str, messages, language: str | None
+        self, *, command, run_id: str, session_id: str, messages, language: str | None
     ) -> None:
         """Prepare once per Run in this engine, including reconstructed engines."""
 
@@ -578,6 +579,7 @@ class AgentLoopEngine:
             await self.tool_selection_policy.prepare(
                 ToolSelectionPrepareContext(
                     run_id=run_id,
+                    session_id=session_id,
                     tools=catalog_tools,
                     messages=await self._windowed_ledger(command, run_id, messages),
                     language=normalize_language(language),
@@ -610,7 +612,10 @@ class AgentLoopEngine:
             generate = self.memory_recall_query_generator.generate
             # Third-party query generators using the original port remain compatible.
             query_options = {"run_id": run.run_id}
-            if "language" in inspect.signature(generate).parameters:
+            parameters = inspect.signature(generate).parameters
+            if "session_id" in parameters:
+                query_options["session_id"] = run.session_id
+            if "language" in parameters:
                 query_options["language"] = run_prompt_language(command.config.metadata)
             with observe_preparation(
                 run.run_id, "memory_recall_query", "记忆搜索词生成结束",
@@ -1821,6 +1826,7 @@ class AgentLoopEngine:
                 await self._prepare_tool_selection(
                     command=command,
                     run_id=run.run_id,
+                    session_id=run.session_id,
                     messages=state.messages,
                     language=context.language,
                 )
@@ -2201,6 +2207,7 @@ class AgentLoopEngine:
         # or a provider finish_reason.
         continuation_context = ContinuationContext(
             run_id=run.run_id,
+            session_id=run.session_id,
             step_number=state.step_number,
             max_steps=max_steps,
             response=response,
@@ -5429,6 +5436,9 @@ class AgentLoopEngine:
             content = (TextBlock(text=error_diagnostic_message(result.error)),)
         metadata = dict(result.metadata)
         metadata.pop("followup_user_message", None)
+        metadata["runtime_tool_status"] = (
+            ItemStatus.FAILED.value if result.error is not None else ItemStatus.COMPLETED.value
+        )
         return ModelMessage(
             role="tool",
             tool_call_id=result.tool_call_id,
