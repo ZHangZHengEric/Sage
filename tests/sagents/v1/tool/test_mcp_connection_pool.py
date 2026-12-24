@@ -2,6 +2,7 @@ import asyncio
 import os
 import socket
 import sys
+import tempfile
 import unittest
 from pathlib import Path
 from typing import Any, cast
@@ -61,6 +62,39 @@ class _BaseFakeFastMCPClient:
 
 def _stdio_params():
     return StdioServerParameters(command="mcp-server", args=[])
+
+
+# A stdio MCP server that records each tool call. The first process exits either
+# before it answers the call ("in_flight") or before it gets one ("idle").
+_CRASHING_STDIO_SERVER = """
+import json, os, sys
+
+mode, ledger = sys.argv[1:]
+first = not os.path.exists(ledger + ".started")
+open(ledger + ".started", "w").close()
+for line in sys.stdin:
+    message = json.loads(line)
+    method = message["method"]
+    if method == "notifications/initialized" and first and mode == "idle":
+        os._exit(1)
+    if "id" not in message:
+        continue
+    if method == "initialize":
+        result = {
+            "protocolVersion": message["params"]["protocolVersion"],
+            "capabilities": {"tools": {}},
+            "serverInfo": {"name": "ledger", "version": "1"},
+        }
+    elif method == "tools/list":
+        result = {"tools": [{"name": "pay", "inputSchema": {"type": "object"}}]}
+    else:
+        with open(ledger, "a") as f:
+            f.write("paid\\n")
+        if first and mode == "in_flight":
+            os._exit(1)
+        result = {"content": [{"type": "text", "text": "ok"}]}
+    print(json.dumps({"jsonrpc": "2.0", "id": message["id"], "result": result}), flush=True)
+"""
 
 
 class TestMcpStdioConnectionPool(unittest.IsolatedAsyncioTestCase):
@@ -265,6 +299,46 @@ class TestMcpStdioConnectionPool(unittest.IsolatedAsyncioTestCase):
         self.assertIsInstance(result, _FakeResult)
         self.assertEqual(open_count, 2)
         await pool.close_all(drain=False)
+
+    async def _close_connections(self, entry):
+        # A real stdio connection has to be closed by the task that opened it.
+        for connection in list(entry.connections):
+            await entry.discard_connection(connection)
+
+    async def test_call_is_not_replayed_when_server_dies_before_replying(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Path(directory) / "ledger.txt"
+            params = StdioServerParameters(
+                command=sys.executable,
+                args=["-c", _CRASHING_STDIO_SERVER, "in_flight", str(ledger)],
+            )
+            pool = McpConnectionPool()
+            entry = await pool._get_or_create_entry("server", params)
+            with self.assertRaises(McpError):
+                await pool.call_tool("server", params, "pay", {})
+            self.assertEqual(ledger.read_text().splitlines(), ["paid"])
+
+            await pool.call_tool("server", params, "pay", {})
+            self.assertEqual(ledger.read_text().splitlines(), ["paid", "paid"])
+            await self._close_connections(entry)
+
+    async def test_call_reconnects_when_server_died_before_the_call(self):
+        with tempfile.TemporaryDirectory() as directory:
+            ledger = Path(directory) / "ledger.txt"
+            params = StdioServerParameters(
+                command=sys.executable,
+                args=["-c", _CRASHING_STDIO_SERVER, "idle", str(ledger)],
+            )
+            pool = McpConnectionPool()
+            entry = await pool._get_or_create_entry("server", params)
+            async with entry.checkout() as connection:
+                assert connection.session is not None
+                with self.assertRaises((McpError, anyio.ClosedResourceError)):
+                    await connection.session.send_ping()
+
+            await pool.call_tool("server", params, "pay", {})
+            self.assertEqual(ledger.read_text().splitlines(), ["paid"])
+            await self._close_connections(entry)
 
 
 class TestMcpHttpClientPool(unittest.IsolatedAsyncioTestCase):
