@@ -706,6 +706,13 @@ class CodeSearchTools:
         return {"entries": entries, "truncated": True} if truncated else {"entries": entries}
 
 
+def _validate_patch_path(raw_path: str) -> str:
+    path = PurePosixPath(raw_path)
+    if not raw_path or path.is_absolute() or ".." in path.parts:
+        raise ValueError("patch paths must be workspace-relative")
+    return raw_path
+
+
 def _parse_patch(patch: str) -> list[dict[str, Any]]:
     lines = patch.splitlines()
     if (
@@ -752,9 +759,9 @@ def _parse_patch(patch: str) -> list[dict[str, Any]]:
                 operation["hunks"].append(current)
         else:
             raise ValueError(f"invalid patch header: {header}")
-        path = PurePosixPath(operation["path"])
-        if not operation["path"] or path.is_absolute() or ".." in path.parts:
-            raise ValueError("patch paths must be workspace-relative")
+        _validate_patch_path(operation["path"])
+        if "move_to" in operation:
+            _validate_patch_path(operation["move_to"])
         operations.append(operation)
     return operations
 
