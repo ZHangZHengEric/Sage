@@ -18,6 +18,12 @@ from sagents.v2.context.plan_execution import preceding_plan
 from .contracts import GoalBlock, GoalState
 
 
+# Historical journals use separate tool names. New runs only expose goal_update.
+_LEGACY_UPDATES = {"goal_complete": "completed", "goal_blocked": "blocked"}
+_SUBMISSIONS = {"goal_submit", "goal_create", "plan_submit"}
+_GOAL_TOOLS = _SUBMISSIONS | {"goal_update", *_LEGACY_UPDATES}
+
+
 class GoalStateReader(Protocol):
     async def get_start_command(self, run_id: str) -> StartRun: ...
 
@@ -127,8 +133,7 @@ class GoalStateService:
                 and isinstance(data, ItemEventData)
                 and data.item is not None
                 and isinstance(data.item.data, ToolCallItemData)
-                and data.item.data.tool_name
-                in {"goal_submit", "goal_create", "plan_submit", "goal_complete", "goal_blocked"}
+                and data.item.data.tool_name in _GOAL_TOOLS
             ):
                 calls.append(data.item.data)
             if (
@@ -147,7 +152,7 @@ class GoalStateService:
             if call.tool_call_id not in succeeded:
                 continue
             arguments = call.arguments or {}
-            if call.tool_name in {"goal_submit", "goal_create", "plan_submit"}:
+            if call.tool_name in _SUBMISSIONS:
                 content = str(arguments.get("content") or "").strip()
                 if not content:
                     continue
@@ -160,14 +165,18 @@ class GoalStateService:
                         else "direct"
                     ),
                 )
-            elif call.tool_name == "goal_blocked" and state is not None:
+                continue
+            if state is None:
+                continue
+            status = _LEGACY_UPDATES.get(call.tool_name, arguments.get("status"))
+            if status == "blocked":
                 blocker = GoalBlock.model_validate({
                     key: arguments[key] for key in GoalBlock.model_fields if key in arguments
                 })
                 state = state.model_copy(
                     update={"blocker": blocker, "blocked_tool_call_id": call.tool_call_id}
                 )
-            elif call.tool_name == "goal_complete" and state is not None:
+            elif status == "completed":
                 state = state.model_copy(
                     update={
                         "completed": True,

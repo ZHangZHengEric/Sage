@@ -171,95 +171,43 @@ class PlanningTools:
 
     @tool(
         description=(
-            "Complete the active goal after independently verifying every acceptance "
-            "criterion. A goal-mode Run cannot finish successfully until this Tool "
-            "succeeds. After success, send a concise user-facing summary of the "
-            "deliverables, actual verification, and remaining limitations."
+            "Update the active goal. Use completed with a summary after verifying "
+            "every criterion. Use blocked with the reason, alternatives tried, "
+            "remaining work and resume conditions only after three consecutive "
+            "checks find the same unavoidable blocker, no progress and no viable "
+            "work left. Set fields for the other status to null."
         ),
         input_schema={
             "type": "object",
             "properties": {
-                "summary": {"type": "string", "minLength": 1},
-                "session_id": {"type": ["string", "null"]},
-            },
-            "required": ["summary", "session_id"],
-            "additionalProperties": False,
-        },
-        strict=True,
-    )
-    async def goal_complete(
-        self,
-        summary: str,
-        invocation: ToolInvocation,
-        session_id: str | None = None,
-    ) -> dict[str, Any]:
-        del session_id
-        goals = self.runtime.goal_state_service
-        if goals is None:
-            raise RuntimeError("goal state service is unavailable")
-        if not await goals.is_goal_mode(invocation.call.owner_run_id):
-            raise ValueError("goal_complete is available only in goal mode")
-        state = await goals.get(invocation.call.owner_run_id)
-        if state is None:
-            raise ValueError("call goal_submit before goal_complete")
-        if state.blocked:
-            raise ValueError("a blocked goal cannot be completed")
-        if state.completed:
-            return {
-                "status": "completed",
-                "content": state.content,
-                "summary": state.completion_summary,
-                "already_completed": True,
-                "next_step": tr(
-                    "goal.explanation_required", invocation.request_context.language
-                ),
-            }
-        normalized = summary.strip()
-        if not normalized:
-            raise ValueError("completion summary must not be empty")
-        return {
-            "status": "completed",
-            "content": state.content,
-            "summary": normalized,
-            "already_completed": False,
-            "next_step": tr(
-                "goal.explanation_required", invocation.request_context.language
-            ),
-        }
-
-    @tool(
-        description=(
-            "Stop an active goal without claiming completion after three consecutive "
-            "checks confirm the same unavoidable blocker and no meaningful progress. "
-            "Preserve partial results and explain what would allow work to resume."
-        ),
-        input_schema={
-            "type": "object",
-            "properties": {
-                "reason": {"type": "string", "minLength": 1},
+                "status": {"type": "string", "enum": ["completed", "blocked"]},
+                "summary": {"type": ["string", "null"], "minLength": 1},
+                "reason": {"type": ["string", "null"], "minLength": 1},
                 "attempted_alternatives": {
-                    "type": "array",
+                    "type": ["array", "null"],
                     "items": {"type": "string", "minLength": 1},
                 },
-                "remaining_work": {"type": "string", "minLength": 1},
-                "resume_conditions": {"type": "string", "minLength": 1},
+                "remaining_work": {"type": ["string", "null"], "minLength": 1},
+                "resume_conditions": {"type": ["string", "null"], "minLength": 1},
                 "session_id": {"type": ["string", "null"]},
             },
             "required": [
-                "reason", "attempted_alternatives", "remaining_work",
-                "resume_conditions", "session_id",
+                "status", "summary", "reason", "attempted_alternatives",
+                "remaining_work", "resume_conditions", "session_id",
             ],
             "additionalProperties": False,
         },
         strict=True,
     )
-    async def goal_blocked(
+    async def goal_update(
         self,
-        reason: str,
-        attempted_alternatives: list[str],
-        remaining_work: str,
-        resume_conditions: str,
+        status: Literal["completed", "blocked"],
         invocation: ToolInvocation,
+        summary: str | None = None,
+        reason: str | None = None,
+        attempted_alternatives: list[str] | None = None,
+        remaining_work: str | None = None,
+        resume_conditions: str | None = None,
         session_id: str | None = None,
     ) -> dict[str, Any]:
         del session_id
@@ -268,19 +216,44 @@ class PlanningTools:
             raise RuntimeError("goal state service is unavailable")
         run_id = invocation.call.owner_run_id
         if not await goals.is_goal_mode(run_id):
-            raise ValueError("goal_blocked is available only in goal mode")
+            raise ValueError("goal_update is available only in goal mode")
         state = await goals.get(run_id)
         if state is None:
-            raise ValueError("call goal_submit before goal_blocked")
-        if state.completed or state.blocked:
-            raise ValueError("goal_blocked requires an active goal")
-        blocker = GoalBlock(
-            reason=reason,
-            attempted_alternatives=tuple(attempted_alternatives),
-            remaining_work=remaining_work,
-            resume_conditions=resume_conditions,
-        )
-        return {"status": "blocked", **blocker.model_dump(mode="json")}
+            raise ValueError("call goal_submit before goal_update")
+        if state.blocked:
+            raise ValueError("a blocked goal cannot be updated")
+
+        if status == "blocked":
+            if state.completed:
+                raise ValueError("a completed goal cannot be blocked")
+            if summary is not None:
+                raise ValueError("blocked requires a null summary")
+            blocker = GoalBlock.model_validate({
+                "reason": reason,
+                "attempted_alternatives": attempted_alternatives,
+                "remaining_work": remaining_work,
+                "resume_conditions": resume_conditions,
+            })
+            return {"status": status, **blocker.model_dump(mode="json")}
+
+        if status != "completed":
+            raise ValueError("goal_update status must be completed or blocked")
+        if any(value is not None for value in (
+            reason, attempted_alternatives, remaining_work, resume_conditions
+        )):
+            raise ValueError("completed requires null blocker fields")
+        normalized = (summary or "").strip()
+        if not normalized:
+            raise ValueError("completion summary must not be empty")
+        return {
+            "status": status,
+            "content": state.content,
+            "summary": state.completion_summary if state.completed else normalized,
+            "already_completed": state.completed,
+            "next_step": tr(
+                "goal.explanation_required", invocation.request_context.language
+            ),
+        }
 
     @tool(
         description=(

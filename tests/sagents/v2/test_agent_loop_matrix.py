@@ -833,6 +833,7 @@ async def test_tool_selection_preparation_runs_in_parallel_with_memory_recall():
 
     class CoordinatedSelection(RecentToolSelectionPolicy):
         async def prepare(self, context):
+            assert context.session_id == handle.session_id
             selection_started.set()
             await asyncio.wait_for(recall_started.wait(), timeout=1)
             await super().prepare(context)
@@ -1492,6 +1493,7 @@ async def test_judge_usage_and_metadata_are_committed_to_run_events():
 
     assert result.state == RunState.COMPLETED
     assert cast(ContinuationEventData, decision.data).reason_code == "judge.completed"
+    assert judge.requests[0].session_id == model.requests[0].session_id == handle.session_id
     assert cast(ContinuationEventData, decision.data).details == {
         "policy": "llm_judge",
         "implementation": "v1",
@@ -1680,6 +1682,7 @@ async def test_judge_continue_persists_model_only_guidance(monkeypatch):
     assert result.state == RunState.COMPLETED
     assert len(executor.calls) == 1
     assert len(judge.requests) == 2
+    assert all(request.session_id == handle.session_id for request in judge.requests)
     from sagents.v2.contracts.events import ItemEventData
     from sagents.v2.contracts.items import Visibility
     from sagents.v2.context.session_history import SessionEventModelProjector
@@ -2048,6 +2051,8 @@ async def test_write_tool_suspends_before_dispatch_and_approval_resumes_once():
     completed_run = await loop.resume(handle.run_id, CONTEXT)
 
     assert completed_run.state == RunState.COMPLETED
+    receipt = next(m for m in model.requests[-1].messages if m.role == "tool")
+    assert receipt.metadata["runtime_side_effect_level"] == "write"
     assert len(executor.calls) == 1
     types = [
         event.type for event in await runtime.session_store.read_events(handle.run_id)

@@ -159,14 +159,19 @@ class Model:
                     {"content": "Deliver verified output", "session_id": None},
                 )
             elif stage == 3:
-                call = ("goal_complete", {"summary": "Verified output"})
+                call = ("goal_update", {
+                    "status": "completed", "summary": "Verified output",
+                    "reason": None, "attempted_alternatives": None,
+                    "remaining_work": None, "resume_conditions": None, "session_id": None,
+                })
         elif self.mode == "goal" and stage == 0:
             call = (
                 "goal_submit",
                 {"content": "Deliver verified output", "session_id": None},
             )
         elif self.block and stage == 2:
-            call = ("goal_blocked", {
+            call = ("goal_update", {
+                "status": "blocked", "summary": None,
                 "reason": "Missing original clip",
                 "attempted_alternatives": ["Checked archive"],
                 "remaining_work": "Verify final cut",
@@ -351,7 +356,7 @@ async def test_builder_completion_gate_preserves_recovery_budget_guidance_and_us
 
 
 @pytest.mark.asyncio
-async def test_builder_goal_rejects_completion_until_goal_complete_and_summary(
+async def test_builder_goal_rejects_completion_until_goal_update_and_summary(
     tmp_path,
 ):
     model = Model(complete=True)
@@ -411,7 +416,7 @@ async def test_goal_guidance_and_explicit_block_end_the_attempt(tmp_path, verdic
         assert any(tr(key, lang) in text for lang in ("zh", "en"))
         assert "Missing source [clip]" in text and "x" * 241 not in text
         if verdict != "completed":
-            assert "goal_blocked" in text
+            assert "goal_update(status='blocked')" in text
         store = app.runtime.session_store
         goal = await GoalStateService(store).get(result.run_id)
         assert goal and goal.blocked and not goal.completed

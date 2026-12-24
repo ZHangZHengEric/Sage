@@ -61,6 +61,12 @@ class VoiceConfig(BaseModel):
     def validate_enabled_tools(cls, names):
         # Older Voice versions could save this private tool alongside Sage tools.
         enabled = set(names) - {"get_local_time"}
+        # /goal previously required goal_submit and goal_complete. A blocked-only
+        # selection must not start granting permission to complete goals.
+        enabled.discard("goal_blocked")
+        if "goal_complete" in enabled:
+            enabled.remove("goal_complete")
+            enabled.add("goal_update")
         unknown = enabled - SAGE_TOOL_NAMES
         if unknown:
             raise ValueError(

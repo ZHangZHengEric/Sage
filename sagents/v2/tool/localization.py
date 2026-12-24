@@ -141,15 +141,10 @@ _TOOL_DESCRIPTIONS: dict[str, ToolText] = {
         "Load an enabled Skill's instructions and workspace resources into the current Run.",
         "Carregar as instruções e os recursos de um Skill habilitado no Run atual.",
     ),
-    "goal_blocked": _text(
-        "连续三次检查确认同一阻碍且无实质进展、已无可行工作时，保留成果并停止目标，注明原因、已尝试的替代方案、剩余工作和恢复条件。目标仍未完成。",
-        "Stop an unfinished goal after three consecutive checks confirm the same blocker, no meaningful progress and no viable work left. Preserve results and record the reason, alternatives tried, remaining work and conditions for resuming.",
-        "Interrompa o objetivo incompleto após três verificações seguidas do mesmo impedimento, sem progresso significativo nem trabalho viável. Preserve os resultados e registre a causa, as alternativas testadas, as pendências e as condições para retomar.",
-    ),
-    "goal_complete": _text(
-        "在独立验证全部验收标准后完成当前目标。成功后，向用户简洁总结交付物、实际验证结果和剩余限制。",
-        "Complete the active goal after independently verifying every acceptance criterion. After success, give the user a concise summary of deliverables, actual verification, and remaining limitations.",
-        "Concluir o objetivo ativo após verificar de forma independente todos os critérios de aceitação. Após o sucesso, resumir para o usuário as entregas, a verificação realizada e as limitações restantes.",
+    "goal_update": _text(
+        "独立验证全部验收标准后，用 completed 提交总结。连续三次检查确认同一障碍无法解决、无实质进展且已无可行工作时，用 blocked 记录受阻详情并保留成果。另一状态的字段填 null。",
+        "Use completed with a summary after independently verifying every criterion. Use blocked with blocker details only after three consecutive checks confirm the same unavoidable blocker, no progress and no viable work left. Preserve results. Set fields for the other status to null.",
+        "Use completed com um resumo após verificar cada critério de forma independente. Use blocked com os detalhes após três verificações seguidas do mesmo impedimento inevitável, sem progresso nem trabalho viável. Preserve os resultados. Use null nos campos do outro estado.",
     ),
     "sys_spawn_agent": _text(
         "创建一个可在当前会话中复用的通用专家子智能体；system_prompt 用于定义角色与能力，而不是一次性任务。",
@@ -479,18 +474,22 @@ _FIELD_DESCRIPTIONS: dict[str, ToolText] = {
 
 
 _TOOL_FIELD_OVERRIDES: dict[tuple[str, str], ToolText] = {
-    ("goal_blocked", "reason"): _text(
+    ("goal_update", "summary"): _text(
+        "完成时填写交付与验收总结", "Delivery and verification summary for completed",
+        "Resumo da entrega e verificação para completed",
+    ),
+    ("goal_update", "reason"): _text(
         "无法继续的具体原因", "Specific unavoidable blocker", "Impedimento concreto",
     ),
-    ("goal_blocked", "attempted_alternatives"): _text(
+    ("goal_update", "attempted_alternatives"): _text(
         "已尝试的替代方案及结果，无可行方案时传空数组",
         "Alternatives tried and outcomes. Use an empty list if none were viable.",
         "Alternativas testadas e resultados. Use uma lista vazia se nenhuma era viável.",
     ),
-    ("goal_blocked", "remaining_work"): _text(
+    ("goal_update", "remaining_work"): _text(
         "未完成的验收项", "Unmet criteria", "Critérios pendentes",
     ),
-    ("goal_blocked", "resume_conditions"): _text(
+    ("goal_update", "resume_conditions"): _text(
         "恢复所需的最小条件", "Minimum conditions to resume", "Condições mínimas para retomar",
     ),
     ("goal_submit", "content"): _text(

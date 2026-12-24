@@ -402,6 +402,7 @@ class ModelConversationSummarizer:
             model_request = ModelRequest(
                 request_id=new_id("summary_request"),
                 run_id=request.scope.run_id,
+                session_id=request.scope.session_id,
                 model_binding=self.model_binding,
                 messages=(
                     ModelMessage(

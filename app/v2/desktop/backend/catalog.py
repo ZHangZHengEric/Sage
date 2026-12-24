@@ -235,6 +235,13 @@ class JsonDesktopCatalogStore:
                 config = dict(agent.config)
                 if agent.user_id == user_id:
                     tools = config.get("availableTools")
+                    if tools and ("goal_complete" in tools or "goal_blocked" in tools):
+                        # Goal controls are granted by invocation mode.
+                        tools = list(dict.fromkeys(
+                            "goal_update" if name in ("goal_complete", "goal_blocked") else name
+                            for name in tools
+                        ))
+                        config["availableTools"] = tools
                     if "validate_desktop_plugin" in (tools or ()):
                         config["availableTools"] = [
                             name for name in tools if name != "validate_desktop_plugin"

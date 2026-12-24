@@ -79,6 +79,8 @@ class ModelToolCall(StrictModel):
 class ModelRequest(StrictModel):
     request_id: Identifier
     run_id: Identifier
+    # Runtime session identity. Providers control how it is used on the wire.
+    session_id: Identifier | None = None
     model_binding: Identifier
     messages: tuple[ModelMessage, ...]
     tools: tuple[ModelToolDefinition, ...] = ()

@@ -58,7 +58,7 @@ async def stream_auxiliary_model(model, request, *, timeout_seconds=None, timeou
                         SummarizationRequest(
                             scope=ContextReductionScope(
                                 context_key=original.run_id,
-                                session_id=original.run_id,
+                                session_id=original.session_id or original.run_id,
                                 run_id=original.run_id,
                             ),
                             messages=payload,

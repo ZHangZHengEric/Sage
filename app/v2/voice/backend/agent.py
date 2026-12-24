@@ -190,7 +190,7 @@ class SageVoiceTurn:
         self.failure = None
         self.completed = False
         # Goal runs require both Sage control tools to be explicitly enabled.
-        goal_tools = {"goal_submit", "goal_complete"}
+        goal_tools = {"goal_submit", "goal_update"}
         command, _, goal = prompt.partition(" ")
         goal_mode = (
             command == "/goal"
