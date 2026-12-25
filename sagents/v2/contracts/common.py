@@ -21,12 +21,14 @@ class StrictModel(BaseModel):
     )
 
 
+IDENTIFIER_MAX_LENGTH = 192
+
 Identifier = Annotated[
     str,
     StringConstraints(
         strip_whitespace=True,
         min_length=1,
-        max_length=192,
+        max_length=IDENTIFIER_MAX_LENGTH,
         pattern=r"^[A-Za-z0-9][A-Za-z0-9._:@/-]*$",
     ),
 ]

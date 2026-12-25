@@ -256,7 +256,7 @@ async def test_short_session_evicted_only_after_ack_and_last_reader(stores, monk
         monkeypatch.setattr(writer._archive, "_fetch_execution_session_for_install",
                             writer._archive._fetch_session, raising=False)
         monkeypatch.setattr(writer._archive, "_read_run_command_receipts", AsyncMock(), raising=False)
-    start = command("small-release")
+    start = command("background:" + "a" * 181)
     old = (await writer.create_run(start, CONTEXT)).handle
     sid, rid = old.session_id, old.run_id
     await transition(writer, rid, RunState.CANCELLED, "small-release-end")

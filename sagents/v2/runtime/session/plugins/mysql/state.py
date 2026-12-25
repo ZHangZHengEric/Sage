@@ -13,6 +13,7 @@ from contextlib import asynccontextmanager
 from typing import Any
 from urllib.parse import unquote, urlparse
 
+from sagents.v2.contracts.common import IDENTIFIER_MAX_LENGTH
 from sagents.v2.contracts.errors import (
     ErrorCategory,
     RuntimeErrorInfo,
@@ -362,7 +363,7 @@ class _MysqlSessionState(ResourceReads, MysqlManagedSessionHeads, MysqlRunMetada
             CREATE TABLE IF NOT EXISTS {self._table("start_idempotency")} (
                 tenant_id VARCHAR(128) NOT NULL DEFAULT '',
                 principal_id VARCHAR(128) NOT NULL,
-                idempotency_key VARCHAR(128) NOT NULL,
+                idempotency_key VARCHAR({IDENTIFIER_MAX_LENGTH}) NOT NULL,
                 session_id VARCHAR(128) NOT NULL,
                 run_id VARCHAR(128) NOT NULL,
                 request_digest VARCHAR(128) NOT NULL,
@@ -414,6 +415,22 @@ class _MysqlSessionState(ResourceReads, MysqlManagedSessionHeads, MysqlRunMetada
                     continue
                 await cursor.execute(statement)
                 created.append(physical)
+            if self._physical_table("start_idempotency") in existing:
+                await cursor.execute(
+                    """SELECT CHARACTER_MAXIMUM_LENGTH, COLLATION_NAME FROM information_schema.COLUMNS
+                       WHERE TABLE_SCHEMA = DATABASE() AND TABLE_NAME = %s
+                       AND COLUMN_NAME = 'idempotency_key' AND DATA_TYPE = 'varchar'""",
+                    (self._physical_table("start_idempotency"),),
+                )
+                column = await cursor.fetchone()
+                if column and column[0] < IDENTIFIER_MAX_LENGTH:
+                    collation = column[1]
+                    if not re.fullmatch(r"[a-zA-Z0-9_]+", collation):
+                        raise ValueError("Invalid start key collation")
+                    await cursor.execute(
+                        f"ALTER TABLE {self._table('start_idempotency')} MODIFY COLUMN "
+                        f"idempotency_key VARCHAR({IDENTIFIER_MAX_LENGTH}) COLLATE {collation} NOT NULL"
+                    )
         await connection.commit()
         return tuple(created)
 

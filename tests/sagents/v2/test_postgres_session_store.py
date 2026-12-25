@@ -640,3 +640,21 @@ async def test_dispatch_candidates_recover_cold_runs_without_loading_completed_s
         restored = await cold.list_dispatchable_runs()
         assert [intent.run.run_id for intent in restored] == [queued.handle.run_id]
     assert cancelled.handle.session_id not in cold._loaded_session_ids
+
+
+@pytest.mark.parametrize("width", [128, 192, 255, None])
+async def test_postgres_bootstrap_preserves_wider_start_keys(width):
+    from unittest.mock import AsyncMock, MagicMock
+    from sagents.v2.runtime.session.plugins.postgres.schema import bootstrap
+
+    store = PostgresSessionStore("postgresql://localhost/sage", table_prefix="demo")
+    connection = MagicMock(execute=AsyncMock(), commit=AsyncMock())
+    cursor = AsyncMock()
+    connection.cursor.return_value.__aenter__.return_value = cursor
+    cursor.fetchall.return_value = [("demo_start_idempotency",)]
+    cursor.fetchone.return_value = (width,)
+    await bootstrap(store, connection)
+    changes = [call.args[0] for call in cursor.execute.await_args_list if "ALTER COLUMN idempotency_key" in call.args[0]]
+    assert changes == ([
+        'ALTER TABLE "demo_start_idempotency" ALTER COLUMN idempotency_key TYPE VARCHAR(192)'
+    ] if width == 128 else [])

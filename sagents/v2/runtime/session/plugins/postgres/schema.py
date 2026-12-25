@@ -1,6 +1,7 @@
 """Transactional PostgreSQL schema bootstrap, serialized across starters."""
 
 
+from sagents.v2.contracts.common import IDENTIFIER_MAX_LENGTH
 from .read_views import SUSPENDED_MUTATION, SUSPENDED_SNAPSHOT
 
 
@@ -46,7 +47,7 @@ async def bootstrap(store, connection):
             PRIMARY KEY (kind, identity))""",
         "start_idempotency": f"""CREATE TABLE IF NOT EXISTS {table("start_idempotency")} (
             tenant_id VARCHAR(128) NOT NULL DEFAULT '', principal_id VARCHAR(128) NOT NULL,
-            idempotency_key VARCHAR(128) NOT NULL,
+            idempotency_key VARCHAR({IDENTIFIER_MAX_LENGTH}) NOT NULL,
             session_id VARCHAR(128) NOT NULL REFERENCES {table("sessions")} ON DELETE CASCADE,
             run_id VARCHAR(128) NOT NULL, request_digest VARCHAR(128) NOT NULL,
             PRIMARY KEY (tenant_id, principal_id, idempotency_key))""",
@@ -69,6 +70,19 @@ async def bootstrap(store, connection):
             if store._physical_table(name) not in existing:
                 await cursor.execute(statement)
                 created.append(store._physical_table(name))
+        if store._physical_table("start_idempotency") in existing:
+            await cursor.execute(
+                """SELECT character_maximum_length FROM information_schema.columns
+                   WHERE table_schema = current_schema() AND table_name = %s
+                   AND column_name = 'idempotency_key' AND data_type = 'character varying'""",
+                (store._physical_table("start_idempotency"),),
+            )
+            column = await cursor.fetchone()
+            if column and column[0] is not None and column[0] < IDENTIFIER_MAX_LENGTH:
+                await cursor.execute(
+                    f"ALTER TABLE {table('start_idempotency')} ALTER COLUMN "
+                    f"idempotency_key TYPE VARCHAR({IDENTIFIER_MAX_LENGTH})"
+                )
         for name, suffix, columns in (
             ("sessions", "parent_idx", "parent_session_id"),
             ("run_events", "session_seq_idx", "session_id, session_sequence"),

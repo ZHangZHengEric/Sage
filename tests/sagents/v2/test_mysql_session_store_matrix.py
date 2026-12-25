@@ -258,6 +258,7 @@ async def test_mysql_ready_pool_needs_no_dedicated_connection():
 class _FakeCursor:
     def __init__(self, existing: set[str]) -> None:
         self.existing = existing
+        self.width = 192
         self.statements: list[str] = []
 
     async def __aenter__(self):
@@ -269,6 +270,9 @@ class _FakeCursor:
     async def execute(self, statement, params=None):
         del params
         self.statements.append(statement)
+
+    async def fetchone(self):
+        return self.width, "utf8mb4_bin"
 
     async def fetchall(self):
         return [(name,) for name in sorted(self.existing)]
@@ -324,6 +328,20 @@ async def test_bootstrap_skips_existing_tables():
     assert creates == []
 
 
+@pytest.mark.parametrize("width", [128, 192, 255])
+async def test_bootstrap_only_widens_short_start_keys(width):
+    state = _MysqlSessionState("mysql://root@127.0.0.1/sage", table_prefix="demo")
+    connection = _FakeConnection({"demo_start_idempotency"})
+    connection.cursor_obj.width = width
+    await state._bootstrap(connection)
+    changes = [sql for sql in connection.cursor_obj.statements if "ALTER TABLE" in sql]
+    expected = (
+        "ALTER TABLE `demo_start_idempotency` MODIFY COLUMN "
+        "idempotency_key VARCHAR(192) COLLATE utf8mb4_bin NOT NULL"
+    )
+    assert changes == ([expected] if width < 192 else [])
+
+
 async def test_bootstrap_creates_missing_tables_only():
     state = _MysqlSessionState("mysql://root@127.0.0.1/sage", table_prefix="")
     connection = _FakeConnection({"sessions"})
@@ -342,6 +360,7 @@ async def test_bootstrap_creates_missing_tables_only():
         for statement in connection.cursor_obj.statements
         if "CREATE TABLE" in statement
     ]
+    assert any("idempotency_key VARCHAR(192) NOT NULL" in sql for sql in creates)
     assert len(creates) == 7
     assert all("IF NOT EXISTS" in statement for statement in creates)
 
