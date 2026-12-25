@@ -3,6 +3,7 @@ import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.v2.server.main import create_app
@@ -93,7 +94,8 @@ def test_profile_permissions_replay_and_restart(tmp_path):
         assert [m["run_id"] for m in messages.json()["data"]["messages"]] == ["new", "legacy"]
 
 
-def test_concurrent_profiles_and_background_switch(tmp_path):
+@pytest.mark.parametrize("names", [[], ["alpha", "beta", "gamma"]])
+def test_concurrent_profiles_and_background_switch(tmp_path, names):
     from tests.app.v2.server.conftest import make_test_service
     release = threading.Event()
     started = threading.Event()
@@ -110,9 +112,12 @@ def test_concurrent_profiles_and_background_switch(tmp_path):
                         await asyncio.sleep(.025)
                 return _step(5, "账面47件，实盘44件，盘亏3件")
             if cmd.background_delivery_of:
+                assert cmd.config.enabled_skills == ()
                 notices.append(request)
                 return _step(6, "库存盘亏3件")
             rid = cmd.config.metadata["server_v2.external.run_id"]
+            if rid == "inventory":
+                assert set(cmd.config.enabled_skills) == set(names)
             seen[rid] = request
             if rid in ("inventory", "check-file") and not any(
                 m.tool_call_id == "call-8" for m in request.messages
@@ -129,8 +134,14 @@ def test_concurrent_profiles_and_background_switch(tmp_path):
     host = make_test_service(tmp_path, model_provider=Model(()))
     with TestClient(create_app(host)) as client:
         base, owner, profiles = setup(client)
+        for name in names:
+            created = client.post("/api/skills", headers=owner, json={
+                "name": name, "content": f"---\nname: {name}\ndescription: Guide\n---\nBody",
+            })
+            assert created.status_code == 200, created.text
         worker = client.post("/api/agents", headers=owner, json={"name": "Worker", "tools": []}).json()["data"]["id"]
         body = {"name": "Root", "available_sub_agent_ids": [worker], "tools": ["file_read"],
+                "skill_bindings": {"names": names},
                 "tool_approval": {"default": "auto_approve"}, "run_profiles": profiles}
         saved = client.put(base, headers=owner, json=body)
         assert saved.status_code == 200, saved.text

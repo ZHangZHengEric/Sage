@@ -194,3 +194,23 @@ def test_run_composition_rejects_a_user_skill_owned_by_another_tenant():
         load_composition(command, user_id="user")
 
     assert caught.value.info.code == "run.composition_invalid"
+
+
+def test_background_delivery_requires_explicit_empty_grants():
+    from app.v2.server.catalog.records import AgentRecord
+
+    metadata = composition_metadata(agent=AgentRecord(id="main", name="Main"), skills=(), mcp_servers=())
+    config = RunConfig(enabled_tools=(), enabled_skills=(), metadata=metadata)
+    delivery = _command().model_copy(update={"background_delivery_of": "worker", "config": config})
+    assert load_composition(delivery, user_id="user") is not None
+    for change in (
+        {"enabled_tools": None}, {"enabled_skills": None},
+        {"enabled_tools": ("file_read",)}, {"enabled_skills": ("demo",)},
+    ):
+        invalid = delivery.model_copy(update={"config": config.model_copy(update=change)})
+        with pytest.raises(SageV2Error, match="empty Tool and Skill grants"):
+            load_composition(invalid, user_id="user")
+
+    ordinary = _command().model_copy(update={"config": config.model_copy(update={"enabled_skills": ("demo",)})})
+    with pytest.raises(SageV2Error, match="does not match the Run Skill grant"):
+        load_composition(ordinary, user_id="user")
