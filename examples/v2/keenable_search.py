@@ -76,7 +76,7 @@ async def run(query: str, fetch_url: str | None = None, api_key: str | None = No
         tools = {tool.name: tool for tool in await plugin.list_tools(run_id=run_id)}
         requests = [(SEARCH_TOOL, {"query": query})]
         if fetch_url:
-            requests.append((FETCH_TOOL, {"url": fetch_url}))
+            requests.append((FETCH_TOOL, {"urls": [fetch_url]}))
         for name, arguments in requests:
             if name not in tools:
                 raise RuntimeError(f"Keenable did not advertise {name}")
