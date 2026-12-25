@@ -61,6 +61,13 @@ def _create_missing_host_tables(connection) -> None:
         Base.metadata.create_all(connection, tables=missing, checkfirst=False)
     upgrade_identity_schema(connection)
     upgrade_skill_schema(connection)
+    if "agents" in existing and "run_profiles" not in {
+        item["name"] for item in inspect(connection).get_columns("agents")
+    }:
+        column = Base.metadata.tables["agents"].c.run_profiles
+        connection.exec_driver_sql(
+            "ALTER TABLE agents ADD COLUMN " + str(CreateColumn(column).compile(dialect=connection.dialect))
+        )
     if "im_deliveries" in existing:
         columns = {column["name"] for column in inspect(connection).get_columns("im_deliveries")}
         if "run_context" not in columns:

@@ -72,6 +72,49 @@ Agent API Key 可选择所绑定 Agent 的任一租户工作区。调用方后�
 
 `GET /api/agents/{agent_id}/sessions/{session_id}/missing-history-images` 返回已授权 Session 中旧版 WishSeen 用户图片缺失的媒体 ID，结果去重，扫描截止首次读取的会话序号上限。仅识别数字租户及 `wishseen_w_<32 位小写十六进制>` 会话。Run 的 `workspace_path=projects/w_<id>` 匹配时，从 `user-uploads/feedback` 中读取已有文件，仅在最终模型请求里替换对应签名图片 URL；缺失文件替换为文本提示。不下载签名 URL、不跟随符号链接，也不改写规范历史或摘要检查点。
 
+## 按 Run 选择执行配置
+
+使用所有者的登录凭证调用 `GET /api/agents/{agent_id}`，读取 `data.run_profiles` 和 `data.run_profile_versions`。从 `GET /api/keys` 找到绑定该 Agent 的 `key_id`，替换示例中的 `akey_EXAMPLE`。空名单表示不授权任何 Key。密钥明文只用于外部请求的 Authorization 头。
+
+`PUT /api/agents/{agent_id}/run-profiles` 整体替换配置，不改 Agent 的其他字段。首次配置可提交以下请求体。
+
+```json
+{
+  "expected_versions": {},
+  "run_profiles": {
+    "standard": {"mode": "simple", "background_delegation": false, "allowed_key_ids": ["akey_EXAMPLE"]},
+    "async": {"mode": "fibre", "background_delegation": true, "allowed_key_ids": ["akey_EXAMPLE"]}
+  }
+}
+```
+
+更新时将当前完整的 `run_profile_versions` 作为 `expected_versions` 传入，防止覆盖他人修改。省略该字段时以本次提交为准。版本是配置内容的 SHA-256 摘要，包含授权名单和启用状态。设 `enabled: false` 禁用，删除对应条目下线。Agent 创建和完整更新也支持 `run_profiles`，省略时保留已有配置。
+
+最多 64 个配置，名称区分大小写，以英文字母开头，后续可含英文字母、数字、下划线和短横线，总长 1–64。仅支持 ReAct 循环入口。执行项限 `mode`（`simple` 或 `fibre`）和 `background_delegation`（默认关闭，仅 Fibre 可开启）。其余能力沿用原 Package 和权限上限。
+
+调用方服务端选择顶层 `agentProfile`，不得信任客户端直接传入的配置名。未授权升级或状态未知时显式使用 `standard`。省略字段沿用 Agent 默认配置。切换时保留同一 Agent、租户和 threadId，每次新请求生成新 runId。
+
+```bash
+curl -N "$SAGE_URL/api/agents/$AGENT_ID/runs" \
+  -H "Authorization: Bearer $SAGE_KEY" -H "SAGE-TENANT-ID: $TENANT_ID" \
+  -H "Content-Type: application/json" \
+  -d '{"threadId":"existing-thread","runId":"new-run","agentProfile":"async","messages":[{"id":"msg-1","role":"user","content":"分析两份报表，完成后告诉我。"}]}'
+curl "$SAGE_URL/api/agents/$AGENT_ID/runs/existing-thread/new-run" \
+  -H "Authorization: Bearer $SAGE_KEY" -H "SAGE-TENANT-ID: $TENANT_ID"
+```
+
+查询结果的 `data.effectiveProfile` 包含 `name`、`version`、`mode` 和 `background_delegation`。默认配置的前两项为 null，旧版未记录配置的 Run 可能返回 null。使用原 Key、同一请求和 runId 重连会复用原执行，配置变更只影响新请求。原会话的历史、记忆、文件与订阅连续，后台汇报通过下节的消息流接收。
+
+| HTTP | error_detail | 处理方法 |
+|---|---|---|
+| 404 | agent_profile_not_found | 核对配置名和 Agent |
+| 403 | agent_profile_forbidden | 检查 Key 授权，重试使用原 Key |
+| 409 | agent_profile_disabled | 配置已禁用 |
+| 409 | agent_profile_conflict | 同一 runId 显式切换了配置 |
+| 409 | agent_profile_version_conflict | 重新读取配置版本后编辑 |
+| 422 | agent_profile_incompatible | 检查入口、模式及后台开关 |
+| 422 | agent_profile_invalid | 移除执行覆盖和嵌套选择字段，只在顶层传名称 |
+
 ## 跨 Run 订阅会话消息
 
 使用具有 `a2a:read` 权限的 Agent API Key、唯一的 `SAGE-TENANT-ID` 和现有会话的 `threadId`。原 Run 的 SSE 仍按原协议结束。下面的订阅在 Run 暂停和结束后保持连接，接收同一会话的后续主 Agent 回复。Fibre 会等串行会话可写后创建汇报 Run。等待审批期间订阅不会自动批准或恢复任务。
@@ -135,6 +178,7 @@ data: {"type":"message.completed","event_id":"evt_72","session_id":"work","sessi
 | `GET` | `/api/agents/{agent_id}` | `agents` |
 | `PUT` | `/api/agents/{agent_id}` | `agents` |
 | `PUT` | `/api/agents/{agent_id}/guidance` | `agents` |
+| `PUT` | `/api/agents/{agent_id}/run-profiles` | `agents` |
 | `GET` | `/api/agents/{agent_id}/skills` | `agents` |
 | `PUT` | `/api/agents/{agent_id}/skills` | `agents` |
 | `PUT` | `/api/agents/{agent_id}/skills/{skill_id}/version` | `agents` |

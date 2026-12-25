@@ -9,6 +9,7 @@ from sagents.v2.agent.management import AgentPackageBundle
 from sagents.v2.package.manifest.runtime import CapabilitySelection
 
 from app.v2.server.catalog.records import ModelConfiguration
+from app.v2.server.catalog.run_profiles import RunProfiles
 from app.v2.server.runtime.official import default_agent_tools
 from app.v2.server.routers.schemas.skills import SkillBindBody
 
@@ -27,6 +28,7 @@ class AgentBody(BaseModel):
     instructions: str = ""
     model_id: str = ""
     fast_model_id: str | None = None
+    run_profiles: RunProfiles = Field(default_factory=dict)
     agent_mode: Literal["simple", "fibre", "team"] = "simple"
     background_delegation: bool = False
     available_sub_agent_ids: list[str] = Field(default_factory=list)
@@ -42,12 +44,14 @@ class AgentBody(BaseModel):
     skill_bindings: SkillBindBody | None = None
 
 class AgentPublic(BaseModel):
+    run_profile_versions: dict[str, str] = Field(default_factory=dict)
     id: str
     name: str
     description: str = ""
     instructions: str = ""
     model_id: str | None = None
     fast_model_id: str | None = None
+    run_profiles: RunProfiles = Field(default_factory=dict)
     agent_mode: Literal["simple", "fibre", "team"] = "simple"
     background_delegation: bool = False
     available_sub_agent_ids: list[str] = Field(default_factory=list)

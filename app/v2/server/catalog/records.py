@@ -19,6 +19,7 @@ from pydantic import (
 )
 
 from app.v2.server.observability.logging import get_logger
+from app.v2.server.catalog.run_profiles import RunProfiles, validate_entrypoint
 from app.v2.server.runtime.policy import ExecutionPolicy
 from sagents.v2.contracts.common import new_id
 from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
@@ -108,6 +109,7 @@ def _default_agent_tools():
 
 
 class AgentRecord(BaseModel):
+    run_profiles: RunProfiles = Field(default_factory=dict)
     id: str
     name: str
     description: str = ""
@@ -132,6 +134,13 @@ class AgentRecord(BaseModel):
                 self.direct_tools = default_direct_tools((*self.tools, *self.external_tools))
             self.package = build_package(self)
         return project_package(self)
+
+    def profile_payload(self):
+        return {name: profile.model_dump(mode="json") for name, profile in self.run_profiles.items()}
+
+    @property
+    def profile_versions(self):
+        return {name: profile.version for name, profile in self.run_profiles.items()}
 
     @property
     def package_bundle(self) -> AgentPackageBundle:
@@ -190,6 +199,8 @@ class AgentRecord(BaseModel):
             "model_id": self.model_id or None,
             "fast_model_id": self.fast_model_id or None,
             "agent_mode": self.agent_mode,
+            "run_profiles": self.profile_payload(),
+            "run_profile_versions": self.profile_versions,
             "background_delegation": self.package_bundle.manifest.agents[self.id].background_delegation,
             "available_sub_agent_ids": self.available_sub_agent_ids,
             "tools": list(self.tools),
@@ -444,6 +455,7 @@ def upsert_agent(
     record = AgentRecord(
         id=agent_id,
         name=name[:191],
+        run_profiles=payload.get("run_profiles", existing.run_profiles if existing else {}),
         description=str(payload.get("description") or "")[:500],
         instructions=str(payload.get("instructions") or ""),
         model_id=str(payload.get("model_id") or ""),
@@ -459,7 +471,8 @@ def upsert_agent(
         else _unique_names(payload.get("skills")),
     )
     if existing is not None:
-        record = existing.with_configuration(**record.model_dump(exclude={"id", "package"}),
+        record = existing.with_configuration(run_profiles=record.run_profiles,
+                                             **record.model_dump(exclude={"id", "package", "run_profiles"}),
                                              sandbox=payload.get("sandbox"))
     elif payload.get("sandbox") is not None:
         record = record.with_configuration(sandbox=payload["sandbox"])
@@ -517,6 +530,8 @@ def upsert_agent(
     from app.v2.server.catalog.packages import bind_catalog_members
 
     record = record.model_copy(update={"package": bind_catalog_members(record, catalog)}).with_configuration()
+    if record.run_profiles:
+        validate_entrypoint(record.package_bundle.manifest.agents[record.id])
     if record.model_id and not any(
         item.id == record.model_id for item in catalog.models
     ):

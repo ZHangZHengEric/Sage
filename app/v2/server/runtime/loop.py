@@ -105,10 +105,16 @@ async def load_catalog_agent(host, command, user_id):
                                                        command=command, sandbox=frozen.agent.sandbox)
     selected_runtime = runtime.model_copy(update={"capabilities": choices})
     selected_models = command.config.metadata.get("server_v2.models") or app_models(catalog)
+    from app.v2.server.catalog.run_profiles import PROFILE_KEY
+    named_profile = (command.config.metadata.get(PROFILE_KEY) or {}).get("name")
     # Dependency packages are pinned independently; publish updates explicitly.
     async def load(member):
         children = {name: await load(child) for name, child in member.dependencies.items()}
         package = manifest if member is bundle else member.resolved_manifest()
+        if named_profile:
+            return await service.application.load_agent(
+                package, subagents=children, runtime=selected_runtime, models=selected_models, publish=False,
+            )
         current = next((value for value in service.application.loaded_agents if value.package_id == package.metadata.id), None)
         while True:
             try:

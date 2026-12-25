@@ -1,5 +1,7 @@
 import asyncio
 
+import pytest
+
 from ag_ui.core import RunAgentInput, UserMessage
 
 from app.v2.server.config.concurrency import RunConcurrency
@@ -36,7 +38,8 @@ class InterruptedModel:
         await asyncio.Future()
 
 
-async def test_host_restart_recovers_original_run_and_isolates_unavailable_revision(tmp_path):
+@pytest.mark.parametrize("profile", [None, "async"])
+async def test_host_restart_recovers_original_run_and_isolates_unavailable_revision(tmp_path, profile):
     def make_host(model):
         return FixtureServerHost(
             make_settings(tmp_path, log_level="warning"),
@@ -58,6 +61,13 @@ async def test_host_restart_recovers_original_run_and_isolates_unavailable_revis
         broken_agent = await first.catalog.create_agent(user.user_id, {
             "id": "broken", "name": "Broken", "instructions": "Unavailable revision",
         })
+        if profile:
+            from app.v2.server.catalog.run_profiles import RunProfile
+            key, _ = await first.credentials.create(user_id=user.user_id, agent_id=healthy_agent.id,
+                                                    name="recovery", scopes=None)
+            await first.catalog.replace_run_profiles(user.user_id, healthy_agent.id, {
+                profile: RunProfile(mode="fibre", background_delegation=True, allowed_key_ids=(key.key_id,)),
+            }, {})
         source = first.paths.workspace_dir(tenant, healthy_agent.id) / "source.txt"
         source.write_text("durable tool output")
         service = first.conversations
@@ -71,6 +81,7 @@ async def test_host_restart_recovers_original_run_and_isolates_unavailable_revis
                     forwarded_props={},
                 ),
                 user_id=tenant, agent_id=agent.id,
+                **({"api_key": key, "agent_profile": profile} if profile and agent == healthy_agent else {}),
             )
             await stream.aclose()
             found = await service._find_client_run(thread_id, run_id, context, external=True)
@@ -89,7 +100,7 @@ async def test_host_restart_recovers_original_run_and_isolates_unavailable_revis
         first_events = await service.session_access.read_events(healthy_id, context)
         assert any(event.type == "tool.call.succeeded" for event in first_events)
         await first.catalog.update_agent(user.user_id, healthy_agent.id, {
-            "name": "Healthy", "instructions": "New catalog instructions",
+            "name": "Healthy", "instructions": "New catalog instructions", "run_profiles": {},
         })
         # Restore this archived revision under a persisted change in live capacity.
         await first.update_run_concurrency(RunConcurrency(
@@ -130,6 +141,7 @@ async def test_host_restart_recovers_original_run_and_isolates_unavailable_revis
         assert resumed.resolved_spec_hash == healthy.resolved_spec_hash
         (request,) = resumed_model.requests
         assert request.run_id == healthy_id
+        assert ("sys_submit_background_tasks" in {tool.name for tool in request.tools}) == bool(profile)
         assert any("Original recovery instructions" in m.model_dump_json() for m in request.messages)
         assert any(m.role == "tool" and "durable tool output" in m.model_dump_json()
                    for m in request.messages)

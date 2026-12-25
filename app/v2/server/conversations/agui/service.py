@@ -10,6 +10,7 @@ from weakref import WeakValueDictionary
 from sagents.v2.contracts.common import utc_now
 from sagents.v2.context.message_time import FROZEN_TIME_KEY
 
+from app.v2.server.catalog.run_profiles import PROFILE_KEY, freeze_profile, profile_error
 from app.v2.server.conversations.agui.mapping import to_start_run, validate_agui_id
 from app.v2.server.conversations.agui.sse import (
     canonical_agui_sse,
@@ -311,7 +312,7 @@ class ConversationService:
 
     async def start(self, request, *, user_id: str, last_event_id: str | None = None,
                     agent_id: str | None = None, workspace_directory: str | None = None,
-                    runtime_context: dict | None = None, package=None, api_key=None,
+                    runtime_context: dict | None = None, package=None, api_key=None, agent_profile=None,
                     notification_connection_id: str | None = None,
                     wishseen_feedback_root: str | None = None):
         started_at = perf_counter()
@@ -325,6 +326,9 @@ class ConversationService:
                 workspace_directory = "/".join(workspace_parts(workspace_directory))
             except ValueError as exc:
                 raise _error("invalid_workspace_path", "invalid workspace directory") from exc
+        if agent_profile is not None and (api_key is None or agent_id is None or api_key.agent_id != agent_id):
+            raise profile_error("agent_profile_forbidden", "An Agent-bound credential is required",
+                                ErrorCategory.AUTHORIZATION)
         workspace_user_id = user_id
         if notification_connection_id and api_key is not None and api_key.owner_user_id != user_id:
             raise _error("notification_forbidden", "IM 通知仅支持凭证持有人本人的任务", ErrorCategory.AUTHORIZATION)
@@ -392,6 +396,7 @@ class ConversationService:
         if notification_connection_id is not None:
             command = await self.runs.host.im.notifications.bind(command, user_id, notification_connection_id)
         async with self.runs.workspace_guard(workspace_user_id, admitted.agent_id):
+            replay_id = None
             if stream_run_id is not None:
                 # Freeze retries to their original admitted command. Upgrades must
                 # not change its idempotency digest or silently accept new input.
@@ -399,6 +404,16 @@ class ConversationService:
                     self.context_for(user_id), external=True)
                 if previous is not None:
                     _, stored = previous
+                    frozen = stored.config.metadata.get(PROFILE_KEY) or {}
+                    if agent_profile is not None and agent_profile != frozen.get("name"):
+                        raise profile_error("agent_profile_conflict", "runId already uses another profile",
+                                            ErrorCategory.CONFLICT)
+                    if frozen.get("name"):
+                        from app.v2.server.runtime.policy import EXECUTION_METADATA_KEY
+                        if api_key is None or stored.config.metadata[EXECUTION_METADATA_KEY]["key_id"] != api_key.key_id:
+                            raise profile_error("agent_profile_forbidden", "Retry requires the original credential",
+                                                ErrorCategory.AUTHORIZATION)
+                        replay_id = previous[0].run_id
                     old_context = dict(stored.config.metadata.get("system_context") or {})
                     new_context = dict(command.config.metadata.get("system_context") or {})
                     old_context.pop("session_id", None)
@@ -417,6 +432,8 @@ class ConversationService:
                             or old_context != new_context):
                         raise _error("idempotency_conflict", "runId is already bound to a different request", ErrorCategory.CONFLICT)
                     command = stored
+                elif api_key is not None:
+                    command = freeze_profile(command, admitted.agent, agent_profile, api_key.key_id)
             # Validate and claim ownership before Run creation or workspace writes.
             with log_duration(logger, "server.admission.phase", "会话归属绑定结束",
                               session_id=thread_id, attributes={"phase": "thread_bind"}):
@@ -431,7 +448,7 @@ class ConversationService:
                 await self.threads.upsert(
                     thread_id, user_id, title=title, agent_id=admitted.agent_id
                 )
-            if not admitted.model_ready:
+            if replay_id is None and not admitted.model_ready:
                 return single_error_sse(
                     (
                         "请先在「模型」页配置模型后再发送"
@@ -444,7 +461,7 @@ class ConversationService:
             correlation_id = get_request_id()
             context = self.context_for(user_id, correlation_id=correlation_id)
             with structured_log_context(correlation_id=correlation_id):
-                native_run_id = await self.runs.start_detached_run(
+                native_run_id = replay_id or await self.runs.start_detached_run(
                     "ag-ui",
                     command,
                     context,

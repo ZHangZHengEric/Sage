@@ -271,9 +271,11 @@ class SAgentApplication:
         subagents: dict[str, LoadedAgent] | None = None,
         runtime: RuntimeInput | None = None,
         models: ModelCatalogInput | None = None,
+        publish: bool = True,
     ) -> LoadedAgent:
         """Load a Package with an optional detached runtime/model snapshot.
 
+        With publish=False the revision is recoverable but does not replace the current Agent.
         Per-load selections never mutate App defaults. Process store, scheduler
         and security identities remain fixed for the lifetime of the App.
         """
@@ -282,7 +284,7 @@ class SAgentApplication:
         async with self._assembly_operation():
             agent = await self._loaded_agents.load(
                 package, config_text=config_text, base_path=base_path, subagents=subagents,
-                runtime=runtime, models=models,
+                runtime=runtime, models=models, publish=publish,
             )
             had_recovery_issues = bool(self._loaded_agents.recovery_issues)
             await self._loaded_agents.restore_pending()

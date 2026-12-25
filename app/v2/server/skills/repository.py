@@ -192,6 +192,7 @@ class DatabaseSkillStore:
         skill_visibility: dict | None = None,
         configured_names: list[str] | None = None,
         agent_record=None,
+        expected_profiles: dict | None = None,
         expected_package_ref: str | None = None,
     ) -> None:
         from app.v2.server.catalog.orm import AgentRow
@@ -216,6 +217,8 @@ class DatabaseSkillStore:
                 raise ValueError("catalog Agent is missing")
             if agent is not None:
                 require_current_package(agent.package_ref, expected_package_ref)
+                from app.v2.server.catalog.repository import require_current_profiles
+                require_current_profiles(agent, expected_profiles)
             current = (
                 (
                     await session.execute(

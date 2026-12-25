@@ -157,6 +157,7 @@ class CatalogService:
         if isinstance(self.store, DatabaseCatalogStore):
             await self.store.update_agent(
                 user_id, record, expected_package_ref=current.package_bundle.content_hash,
+                expected_profiles=current.profile_payload(),
             )
         else:
             await self.store.update_agent(user_id, record)
@@ -173,6 +174,7 @@ class CatalogService:
             await skill_store.replace_bindings(
                 **args, agent_record=record,
                 expected_package_ref=current.package_bundle.content_hash if current else None,
+                expected_profiles=current.profile_payload() if current else None,
             )
             return
 
@@ -227,6 +229,19 @@ class CatalogService:
         self, user_id: str, agent_id: str, payload: dict
     ) -> AgentRecord:
         return await self._save_agent(user_id, agent_id, payload)
+
+    async def replace_run_profiles(self, user_id, agent_id, profiles, expected_versions):
+        from app.v2.server.catalog.run_profiles import profile_error, validate_entrypoint
+        async with self._lock(user_id, "agents"):
+            current = await self.store.get_agent(user_id, agent_id)
+            if expected_versions is not None and expected_versions != current.profile_versions:
+                raise profile_error("agent_profile_version_conflict", "Reload the current profile versions",
+                                    ErrorCategory.CONFLICT)
+            if profiles:
+                validate_entrypoint(current.package_bundle.manifest.agents[agent_id])
+            updated = current.model_copy(update={"run_profiles": profiles})
+            await self._update_agent_revision(user_id, updated, current)
+            return updated
 
     async def update_agent_instructions(self, user_id: str, agent_id: str, instructions: str) -> AgentRecord:
         """Update one field while preserving current Agent configuration."""

@@ -349,7 +349,7 @@ class LoadedAgents:
 
     async def _load(self, package=None, *, config_text=None, base_path=None,
                    previous=None, subagents=None, historical=False, expected_hash=None,
-                   runtime=None, models=None):
+                   runtime=None, models=None, publish=True):
         self.application._ensure_open()
         from sagents.v2.model.catalog import model_catalog_input
         selected_runtime = self.selected_runtime(runtime)
@@ -378,7 +378,7 @@ class LoadedAgents:
         try:
             async with lock_state[0]:
                 handle = await self._load_resolved(resolved, source=source, previous=previous,
-                    historical=historical, expected_hash=expected_hash)
+                    publish=publish and not historical, historical=historical, expected_hash=expected_hash)
                 if expected_hash is not None and handle.composition_hash != expected_hash:
                     raise ValueError("saved Agent revision no longer matches the runtime composition")
                 self._last_used[key] = monotonic()
@@ -389,7 +389,7 @@ class LoadedAgents:
             if not lock_state[1]:
                 self._load_locks.pop(key, None)
 
-    async def _load_resolved(self, resolved, *, source, previous, historical, expected_hash):
+    async def _load_resolved(self, resolved, *, source, previous, publish, historical, expected_hash):
         agent_id = resolved.entrypoint_agent
         if agent_id not in resolved.agents:
             raise ValueError("Package entrypoint must be its single Agent")
@@ -409,10 +409,11 @@ class LoadedAgents:
                 if current is not previous:
                     raise ValueError("Agent was updated; use its current revision")
             elif key in self.revisions:
-                if not historical and self.sources.get(resolved.package_id) == source:
+                if publish and (current is None or self.sources.get(resolved.package_id) == source):
                     self.current[resolved.package_id] = self.revisions[key]
+                    self.sources[resolved.package_id] = source
                 return self.revisions[key]
-            elif (not historical and current is not None and current.version != revision
+            elif (publish and current is not None and current.version != revision
                   and self.sources.get(resolved.package_id) != source):
                 raise ValueError("Package changed; use update_agent explicitly")
             existing = self.revisions.get(key)
@@ -462,7 +463,7 @@ class LoadedAgents:
             if previous is not None and self.current.get(resolved.package_id) is not previous:
                 await assembled.close()
                 raise ValueError("Agent was updated; use its current revision")
-            if (previous is None and not historical
+            if (previous is None and publish
                     and resolved.package_id in self.current
                     and self.sources.get(resolved.package_id) != source):
                 await assembled.close()
@@ -478,7 +479,7 @@ class LoadedAgents:
                 self.application.composition_hash = assembled.composition_hash
                 self.application.resolved_plan = assembled.resolved_plan
                 self.application.resource_readiness = assembled.resource_readiness
-            if not historical:
+            if publish:
                 self.current[resolved.package_id] = handle
                 self.sources[resolved.package_id] = source
             self.revisions[key] = handle

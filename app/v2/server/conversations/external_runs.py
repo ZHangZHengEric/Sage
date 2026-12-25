@@ -165,11 +165,12 @@ async def _recover_events(access, context, run: RunSnapshot,
 
 async def run_details(service, *, tenant_id: str, agent_id: str,
                       thread_id: str, run_id: str) -> dict:
-    payload, native_run_id, _, _, context, access, _ = await selected_run(
+    payload, native_run_id, _, _, context, access, command = await selected_run(
         service, tenant_id=tenant_id, agent_id=agent_id,
         thread_id=thread_id, run_id=run_id,
     )
-    details = {**payload, "threadId": thread_id, "items": [], "interaction": None}
+    from app.v2.server.catalog.run_profiles import PROFILE_KEY
+    details = {**payload, "effectiveProfile": command.config.metadata.get(PROFILE_KEY), "threadId": thread_id, "items": [], "interaction": None}
     run = await access.get_run(native_run_id, context)
     if run.state in TERMINAL_RUN_STATES:
         result = await access.get_run_result(run.run_id, context)

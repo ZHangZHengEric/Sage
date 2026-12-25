@@ -12,8 +12,9 @@ from sqlalchemy.exc import SQLAlchemyError
 from ag_ui.core import RunAgentInput
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
+from app.v2.server.catalog.run_profiles import ProfileName, profile_error
 from app.v2.server.conversations import external_runs as access, session_messages
 from app.v2.server.conversations.agui.mapping import validate_agui_id
 from app.v2.server.conversations.records import require_owned_thread
@@ -594,10 +595,31 @@ class TenantDataDeletion(BaseModel):
 
 
 class ExternalRunBody(AgentRunBody):
+    agentProfile: ProfileName | None = None
     runtimeContext: dict = Field(default_factory=dict)
 
+    @model_validator(mode="before")
+    @classmethod
+    def reject_execution_overrides(cls, data):
+        if not isinstance(data, dict):
+            return data
+        reserved = {"agentprofile", "runprofiles", "agentmode", "backgrounddelegation", "agentpackage",
+                    "modelbindings", "enabledtools", "enabledskills", "executionpolicy", "runconfig"}
+        for source in (data, data.get("runtimeContext"), data.get("forwardedProps")):
+            if not isinstance(source, dict):
+                continue
+            for key in source:
+                if source is data and key == "agentProfile" and isinstance(source[key], str):
+                    continue
+                normalized = key.replace("_", "").lower()
+                if normalized in reserved or (source is data and normalized in {
+                    "package", "model", "models", "permissions", "mode", "profile", "skills", "toolapproval",
+                }):
+                    raise profile_error("agent_profile_invalid", "Only a top-level agentProfile name is accepted")
+        return data
+
     def to_agui(self) -> RunAgentInput:
-        return RunAgentInput.model_validate(self.model_dump(exclude={"runtimeContext", "session_id", "notification_connection_id"}))
+        return RunAgentInput.model_validate(self.model_dump(exclude={"agentProfile", "runtimeContext", "session_id", "notification_connection_id"}))
 
 
 class InteractionReply(BaseModel):
@@ -1013,7 +1035,7 @@ async def start_run(body: ExternalRunBody, request: Request, caller: CallerDep,
     stream = await service.start(body.to_agui(), user_id=caller.tenant_id,
                                  agent_id=caller.agent_id, api_key=caller.api_key,
                                  workspace_directory=workspace_path,
-                                 runtime_context=body.runtimeContext,
+                                 runtime_context=body.runtimeContext, agent_profile=body.agentProfile,
                                  wishseen_feedback_root=(
                                      _wishseen_feedback_root(host, caller, body.threadId)
                                      if workspace_path == "projects/" + body.threadId.removeprefix("wishseen_")

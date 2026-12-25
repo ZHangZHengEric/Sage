@@ -62,7 +62,7 @@ def composition_metadata(
 
     return {
         RUN_COMPOSITION_METADATA_KEY: {
-            "agent": agent.model_dump(mode="json"),
+            "agent": agent.model_dump(mode="json", exclude={"run_profiles"}),
             **({"package": package.model_dump(mode="json")} if package is not None else {}),
             "skills": [asdict(record) for record in skills],
             **({"member_skills": {

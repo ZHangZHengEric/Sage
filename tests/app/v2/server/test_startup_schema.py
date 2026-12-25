@@ -52,3 +52,19 @@ async def test_existing_im_outbox_is_upgraded_without_losing_deliveries(tmp_path
             assert tuple(row) == ("pending result", None)
     finally:
         await database.stop()
+
+
+async def test_agent_profile_upgrade_preserves_old_rows(tmp_path):
+    from sqlalchemy import text
+    database = Database(DatabaseSettings(url=f"sqlite+aiosqlite:///{tmp_path}/profiles.db"))
+    await database.start()
+    try:
+        async with database._engine.begin() as connection:
+            await connection.execute(text("CREATE TABLE agents (id VARCHAR(64) PRIMARY KEY)"))
+            await connection.execute(text("INSERT INTO agents (id) VALUES ('old')"))
+        await create_host_schema(database)
+        await create_host_schema(database)
+        async with database._engine.connect() as connection:
+            assert tuple((await connection.execute(text("SELECT id, run_profiles FROM agents"))).one()) == ("old", None)
+    finally:
+        await database.stop()

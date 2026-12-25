@@ -4,6 +4,7 @@ from fastapi import APIRouter, File, Form, UploadFile, HTTPException
 from pydantic import BaseModel, ConfigDict
 from sagents.v2.package.manifest.runtime import CapabilitySelection
 
+from app.v2.server.catalog.run_profiles import RunProfiles
 from app.v2.server.routers.deps import ReadUser, CatalogDep, CurrentUser, OptionalUser, AdminUser, HostDep, PackageDep, SkillDep
 from app.v2.server.runtime.official import official_tool_catalog, tool_catalog_item
 from app.v2.server.routers.render import success
@@ -166,7 +167,7 @@ async def agent_tool_options(user: ReadUser, packages: PackageDep, service: Cata
 def _agent_payload(body: AgentBody) -> dict:
     payload = body.model_dump(exclude={
         key for key in ("tool_approval", "fast_model_id", "tools", "external_tools", "direct_tools", "agent_mode", "background_delegation",
-                        "available_sub_agent_ids", "skill_bindings") if key not in body.model_fields_set
+                        "available_sub_agent_ids", "skill_bindings", "run_profiles") if key not in body.model_fields_set
     })
     if body.skill_bindings is not None:
         payload["skill_bindings"] = body.skill_bindings.model_dump(exclude_unset=True)
@@ -197,6 +198,20 @@ async def update_agent(
     record = await service.update_agent(
         user.user_id, agent_id, _agent_payload(body)
     )
+    return success(record.public_dict())
+
+
+class ReplaceRunProfiles(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    run_profiles: RunProfiles
+    expected_versions: dict[str, str] | None = None
+
+
+@agent_router.put("/api/agents/{agent_id}/run-profiles", response_model=ApiResponse[AgentPublic])
+async def replace_run_profiles(
+    agent_id: str, body: ReplaceRunProfiles, user: CurrentUser, service: CatalogDep,
+):
+    record = await service.replace_run_profiles(user.user_id, agent_id, body.run_profiles, body.expected_versions)
     return success(record.public_dict())
 
 

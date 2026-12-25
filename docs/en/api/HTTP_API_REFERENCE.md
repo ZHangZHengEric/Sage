@@ -72,6 +72,49 @@ File downloads snapshot the Run-bound working directory, subject to the export l
 
 `GET /api/agents/{agent_id}/sessions/{session_id}/missing-history-images` returns the unique missing media IDs for legacy WishSeen user images in an authorized Session. It scans up to the initial Session sequence head. Only numeric tenants and `wishseen_w_<32 lowercase hex digits>` sessions are recognized. For matching `workspace_path=projects/w_<id>` Runs, existing feedback files under `user-uploads/feedback` replace matching signed image URLs in the final model request; missing files become a text placeholder. It never downloads signed URLs, follows symlinks, or rewrites canonical history or summary checkpoints.
 
+## Select an execution profile per Run
+
+Use owner credentials for `GET /api/agents/{agent_id}` to read `data.run_profiles` and `data.run_profile_versions`. Replace `akey_EXAMPLE` with the Agent-bound `key_id` from `GET /api/keys`. An empty allowlist grants no access. Keep the secret in the external Authorization header.
+
+`PUT /api/agents/{agent_id}/run-profiles` replaces the profile map without changing other Agent settings. For the first update use this body.
+
+```json
+{
+  "expected_versions": {},
+  "run_profiles": {
+    "standard": {"mode": "simple", "background_delegation": false, "allowed_key_ids": ["akey_EXAMPLE"]},
+    "async": {"mode": "fibre", "background_delegation": true, "allowed_key_ids": ["akey_EXAMPLE"]}
+  }
+}
+```
+
+Supply the complete current version map as `expected_versions` to detect stale edits. Omit it for unconditional replacement. Versions are SHA-256 content digests including the grant list and enabled state. Set `enabled: false` to disable a profile or remove its entry to retire it. Agent creation and full updates also accept `run_profiles`. Omitting it preserves existing settings.
+
+Up to 64 case-sensitive names match `^[A-Za-z][A-Za-z0-9_-]{0,63}$`. Profiles require a ReAct loop. Only `mode` (simple or fibre) and `background_delegation` (off by default, Fibre only) change execution. Package grants and policy ceilings still apply.
+
+The caller's backend selects the top-level `agentProfile`. Explicitly select `standard` for unknown eligibility. Omission uses the default Agent configuration. Keep the Agent, tenant and threadId stable. Use a new runId for each new request.
+
+```bash
+curl -N "$SAGE_URL/api/agents/$AGENT_ID/runs" \
+  -H "Authorization: Bearer $SAGE_KEY" -H "SAGE-TENANT-ID: $TENANT_ID" \
+  -H "Content-Type: application/json" \
+  -d '{"threadId":"existing-thread","runId":"new-run","agentProfile":"async","messages":[{"id":"msg-1","role":"user","content":"分析两份报表，完成后告诉我。"}]}'
+curl "$SAGE_URL/api/agents/$AGENT_ID/runs/existing-thread/new-run" \
+  -H "Authorization: Bearer $SAGE_KEY" -H "SAGE-TENANT-ID: $TENANT_ID"
+```
+
+Read `data.effectiveProfile` for the admitted `name`, `version`, `mode` and `background_delegation`. The default uses null for name and version. Older Runs may return null for the whole field. Retry the same request with its original key and runId to replay. Edits apply to new Runs. History, memory, files and the Session message stream continue across changes, including later background reports.
+
+| HTTP | error_detail | Meaning |
+|---|---|---|
+| 404 | agent_profile_not_found | Unknown name for this Agent |
+| 403 | agent_profile_forbidden | Key lacks access or differs from the original retry key |
+| 409 | agent_profile_disabled | Disabled profile |
+| 409 | agent_profile_conflict | Explicit profile change on the same runId |
+| 409 | agent_profile_version_conflict | Reload profile versions before editing |
+| 422 | agent_profile_incompatible | Unsupported entrypoint or mode combination |
+| 422 | agent_profile_invalid | Invalid override or nested profile selector |
+
 ## Subscribe to Session messages across Runs
 
 Use an Agent API key with `a2a:read`, one `SAGE-TENANT-ID` and the existing Session's `threadId`. The original Run SSE retains its end conditions. This separate connection stays open across suspension and completion for later main Agent replies. Fibre waits for the serial Session to be available before starting a report Run. Subscriptions never approve or resume a waiting Run.
@@ -135,6 +178,7 @@ The inventory below follows the registered router source. Jaeger routes depend o
 | `GET` | `/api/agents/{agent_id}` | `agents` |
 | `PUT` | `/api/agents/{agent_id}` | `agents` |
 | `PUT` | `/api/agents/{agent_id}/guidance` | `agents` |
+| `PUT` | `/api/agents/{agent_id}/run-profiles` | `agents` |
 | `GET` | `/api/agents/{agent_id}/skills` | `agents` |
 | `PUT` | `/api/agents/{agent_id}/skills` | `agents` |
 | `PUT` | `/api/agents/{agent_id}/skills/{skill_id}/version` | `agents` |

@@ -37,6 +37,13 @@ def require_current_package(actual: str | None, expected: str | None) -> None:
         ))
 
 
+def require_current_profiles(row, expected):
+    if expected is not None and (row.run_profiles or {}) != expected:
+        from app.v2.server.catalog.run_profiles import profile_error
+        raise profile_error("agent_profile_version_conflict", "Reload the current profile versions",
+                            ErrorCategory.CONFLICT)
+
+
 class CatalogStore(Protocol):
     async def get_for_run(self, user_id: str, agent_id: str | None = None) -> UserCatalog: ...
     async def get_execution_policy(self, user_id: str, agent_id: str) -> ExecutionPolicy | None: ...
@@ -272,6 +279,7 @@ class DatabaseCatalogStore:
 
     async def update_agent(
         self, user_id: str, record: AgentRecord, *, expected_package_ref: str | None = None,
+        expected_profiles: dict | None = None,
     ) -> None:
         record = AgentRecord.model_validate(record.model_dump(mode="json"))
         async with self.database.transaction() as session:
@@ -282,6 +290,7 @@ class DatabaseCatalogStore:
             if row is None or row.owner_user_id != user_id:
                 raise _not_found("agent not found")
             require_current_package(row.package_ref, expected_package_ref)
+            require_current_profiles(row, expected_profiles)
             row.package_ref = await self.packages.save_in_transaction(session, package_owner(user_id), record.package)
             for key, value in _agent_values(record).items():
                 setattr(row, key, value)
@@ -297,7 +306,11 @@ class DatabaseCatalogStore:
             if row.package_ref != expected_ref:
                 raise ValueError("Agent package conflict; reload before applying the candidate")
             current = AgentRecord(id=agent_id, name=package.manifest.agents[agent_id].name,
-                                  package=package, execution_policy=ExecutionPolicy.model_validate(row.execution_policy))
+                                  package=package, execution_policy=ExecutionPolicy.model_validate(row.execution_policy),
+                                  run_profiles=row.run_profiles or {})
+            if current.run_profiles:
+                from app.v2.server.catalog.run_profiles import validate_entrypoint
+                validate_entrypoint(package.manifest.agents[agent_id])
             row.package_ref = await self.packages.save_in_transaction(session, package_owner(user_id), package)
             for key, value in _agent_values(current).items():
                 setattr(row, key, value)
@@ -440,6 +453,7 @@ def _agent_row(user_id: str, record: AgentRecord) -> AgentRow:
 def _agent_record(row: AgentRow, *, package: AgentPackageBundle) -> AgentRecord:
     return AgentRecord(
         id=row.id,
+        run_profiles=row.run_profiles or {},
         package=package,
         name=package.manifest.metadata.name,
         execution_policy=ExecutionPolicy.model_validate(row.execution_policy),
