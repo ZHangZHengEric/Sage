@@ -82,6 +82,11 @@ class LocalExecutionPolicy(StrictModel):
         for key, value in overrides.items():
             if key not in source or not isinstance(value, dict):
                 raise ValueError(f"unknown execution policy section: {key}")
+            if key == "network" and value.get("mode") == "public_only" and source[key]["mode"] == "unrestricted":
+                value = {"deny_private_networks": True, "allowed_schemes": ["http", "https"], **value}
+            if key == "network" and value.get("mode") == "none":
+                value = {"allowed_hosts": [], "allowed_ports": [], "proxy_url": None,
+                         "deny_private_networks": True, **value}
             source[key] = {**source[key], **value}
         selected = LocalExecutionPolicy.model_validate(source)
         _require_narrower(self.model_dump(mode="json"), selected.model_dump(mode="json"))
@@ -104,6 +109,13 @@ def _require_narrower(ceiling: dict, selected: dict) -> None:
         for name, upper in values.items():
             lower = selected[section][name]
             valid = lower == upper
+            if (section == "network" and selected[section]["mode"] == "none"
+                    and name in {"allowed_hosts", "allowed_ports", "proxy_url"}):
+                continue
+            if (section == "network" and values["mode"] == "unrestricted"
+                    and selected[section]["mode"] == "public_only"
+                    and name in {"mode", "allowed_schemes", "allowed_hosts", "allowed_ports"}):
+                continue
             if isinstance(upper, bool):
                 if name in permissions:
                     valid = not lower or upper

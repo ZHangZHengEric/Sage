@@ -57,7 +57,7 @@ class AgentEntrypoint(StrictModel):
 
 class AgentSandboxConfig(StrictModel):
     # A request to the host, never an authorization to exceed host policy.
-    network: Literal["none", "unrestricted"] = "none"
+    network: Literal["none", "public_only", "unrestricted"] = "none"
 
 
 DEFAULT_VISIBLE_SKILLS_LIMIT = 20

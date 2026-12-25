@@ -154,8 +154,8 @@ class ServerSettings:
             self.session_cache_max_bytes < 1 or not self.session_database_url
         ):
             raise ValueError("session_cache_max_bytes requires SQL storage and a positive byte limit")
-        if self.sandbox_network_mode not in {"none", "unrestricted"}:
-            raise ValueError("sandbox_network_mode must be none or unrestricted")
+        if self.sandbox_network_mode not in {"none", "public_only", "unrestricted"}:
+            raise ValueError("sandbox_network_mode must be none, public_only or unrestricted")
         ids = (self.linux_execution_uid, self.linux_execution_gid)
         if any(value is not None for value in ids) and not all(
             type(value) is int and 0 < value < 2**32 - 1 for value in ids
@@ -277,6 +277,8 @@ class ServerSettings:
             max_managed_applications=int(_env("SAGE_SERVER_MAX_MANAGED_APPLICATIONS", "32")),
             max_managed_builds=int(_env("SAGE_SERVER_MAX_MANAGED_BUILDS", "4")),
             execution_shell_mode=_choice_env("SAGE_SERVER_EXECUTION_SHELL_MODE", "sandboxed", frozenset({"ask", "sandboxed", "deny"})),
+            sandbox_network_mode=_choice_env("SAGE_SERVER_SANDBOX_NETWORK_MODE", "unrestricted",
+                                             frozenset({"none", "public_only", "unrestricted"})),
             sandbox_plugin=_env("SAGE_SERVER_SANDBOX_PLUGIN", "sage.sandbox.local-workspace"),
             cube_api_url=_env("SAGE_SERVER_CUBE_API_URL"),
             cube_template_id=_env("SAGE_SERVER_CUBE_TEMPLATE_ID"),

@@ -30,7 +30,43 @@ from sagents.v2.runtime.execution.sandbox.contracts import (
 )
 
 _HEADER_LIMIT = 32 * 1024
-_PROXY_MODES = {NetworkMode.ALLOWLIST, NetworkMode.PROXY}
+_PROXY_MODES = {NetworkMode.PUBLIC_ONLY, NetworkMode.ALLOWLIST, NetworkMode.PROXY}
+# Restrict v6 to native global unicast. In particular do not rely on the
+# interpreter version's is_global classification for translation prefixes.
+_GLOBAL_V6 = ipaddress.ip_network("2000::/3")
+_SPECIAL = tuple(map(ipaddress.ip_network, (
+    "168.63.129.16/32", "192.0.0.0/24", "192.88.99.0/24",
+    "2001::/23", "2001:db8::/32", "2002::/16", "3fff::/20",
+)))
+
+
+def _excluded_networks():
+    import psutil
+
+    # A host may have publicly numbered interfaces or public service VIPs.
+    networks = list(_SPECIAL)
+    for entries in psutil.net_if_addrs().values():
+        for entry in entries:
+            if entry.family in (socket.AF_INET, socket.AF_INET6):
+                address = entry.address.split("%")[0]
+                networks.append(ipaddress.ip_network(address))
+                if entry.netmask:
+                    bits = int(ipaddress.ip_address(entry.netmask)).bit_count()
+                    if bits:
+                        networks.append(ipaddress.ip_network(f"{address}/{bits}", strict=False))
+    for value in os.environ.get("SAGE_SANDBOX_DENY_CIDRS", "").split(","):
+        if value.strip():
+            networks.append(ipaddress.ip_network(value.strip()))
+    return networks
+
+
+def _public_address(ip, excluded):
+    return (
+        ip.is_global and not ip.is_multicast and not ip.is_reserved
+        and (ip.version == 4 or ip in _GLOBAL_V6)
+        and not any(ip in network for network in excluded)
+    )
+
 _TOKEN = re.compile(r"^[!#$%&'*+.^_`|~0-9A-Za-z-]+$")
 
 
@@ -63,6 +99,11 @@ def validate_shell_network(policy: NetworkPolicy) -> None:
                 "unrestricted Shell networking does not support additional network constraints"
             )
         return
+    if policy.mode == NetworkMode.PUBLIC_ONLY and (
+        not policy.deny_private_networks or policy.proxy_url is not None
+        or not set(policy.allowed_ports) <= {80, 443}
+    ):
+        raise ValueError("public_only requires direct filtered HTTP(S) egress")
     if policy.mode not in _PROXY_MODES:
         raise ValueError("unsupported Shell network mode")
     if policy.allow_listen:
@@ -106,11 +147,12 @@ async def _resolve_address(host: str, port: int, *, public_only: bool) -> str:
     answers = await asyncio.get_running_loop().getaddrinfo(
         host, port, type=socket.SOCK_STREAM, proto=socket.IPPROTO_TCP
     )
+    excluded = await asyncio.to_thread(_excluded_networks) if public_only else ()
     for _, _, _, _, address in answers:
         ip = ipaddress.ip_address(address[0])
         if isinstance(ip, ipaddress.IPv6Address) and ip.ipv4_mapped:
             ip = ip.ipv4_mapped
-        if not public_only or (ip.is_global and not ip.is_multicast):
+        if not public_only or _public_address(ip, excluded):
             return str(ip)
     raise PermissionError("destination has no permitted IP address")
 
@@ -146,6 +188,8 @@ async def request_http(request: NetworkRequest, policy: NetworkPolicy) -> Networ
                 for pattern in policy.allowed_hosts
             ):
                 raise PermissionError("destination host is outside network policy")
+            if policy.mode == NetworkMode.PUBLIC_ONLY and port != (443 if url.scheme == "https" else 80):
+                raise PermissionError("sandbox.network_access_denied: destination port")
             address = await _resolve_address(
                 host, port, public_only=policy.deny_private_networks
             )
@@ -262,9 +306,10 @@ async def _tls_prefix(reader: asyncio.StreamReader, host: str) -> bytes:
 
 
 class ShellNetworkBroker:
-    def __init__(self, policy: NetworkPolicy) -> None:
+    def __init__(self, policy: NetworkPolicy, *, run_id: str | None = None) -> None:
         validate_shell_network(policy)
         self.policy = policy
+        self.run_id = run_id
         self.server: asyncio.AbstractServer | None = None
         self.server6: asyncio.AbstractServer | None = None
         self.port: int | None = None
@@ -334,7 +379,7 @@ class ShellNetworkBroker:
     def _allowed(self, host: str) -> bool:
         patterns = self.policy.allowed_hosts
         if not patterns:
-            return self.policy.mode == NetworkMode.PROXY
+            return self.policy.mode in {NetworkMode.PROXY, NetworkMode.PUBLIC_ONLY}
         for pattern in patterns:
             wildcard = pattern.startswith("*.")
             normalized = _host(pattern[2:] if wildcard else pattern)
@@ -483,6 +528,10 @@ class ShellNetworkBroker:
                     )
                 host = _host(parsed.hostname)
                 port = parsed.port or (443 if scheme == "https" else 80)
+                if self.policy.mode == NetworkMode.PUBLIC_ONLY and parsed.port not in (
+                    None, 443 if is_tunnel else 80
+                ):
+                    raise PermissionError("destination port is outside network policy")
                 address = await self._resolve(host, port)
                 remote_reader, remote_writer = await self._connect(address, port)
                 self._writers.add(remote_writer)
@@ -569,11 +618,22 @@ class ShellNetworkBroker:
             TimeoutError,
             asyncio.IncompleteReadError,
             asyncio.LimitOverrunError,
-        ):
+        ) as exc:
+            denied = isinstance(exc, PermissionError) and self.policy.mode == NetworkMode.PUBLIC_ONLY
+            if denied:
+                from sagents.v2.runtime.observability.logs import get_logger
+
+                get_logger(__name__).warning(
+                    "sandbox.network_access_denied", "Sandbox rejected outbound connection", run_id=self.run_id,
+                    attributes={"mode": "public_only", "reason": str(exc) if exc.errno is None else "OS policy"},
+                )
             if not connected:
                 with contextlib.suppress(OSError):
                     writer.write(
-                        b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                        b"HTTP/1.1 403 sandbox.network_access_denied\r\nConnection: close\r\n"
+                        b"Content-Type: text/plain\r\n\r\nsandbox.network_access_denied\n"
+                        if denied else b"HTTP/1.1 502 Bad Gateway\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
+                        if self.policy.mode == NetworkMode.PUBLIC_ONLY else b"HTTP/1.1 403 Forbidden\r\nConnection: close\r\nContent-Length: 0\r\n\r\n"
                     )
                     await writer.drain()
         finally:

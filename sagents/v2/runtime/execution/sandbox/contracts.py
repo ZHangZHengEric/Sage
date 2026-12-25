@@ -35,6 +35,7 @@ class NetworkMode(str, Enum):
     HTTP_REQUESTS = "http_requests"
     ALLOWLIST = "allowlist"
     PROXY = "proxy"
+    PUBLIC_ONLY = "public_only"
     UNRESTRICTED = "unrestricted"
 
 
@@ -261,6 +262,12 @@ class NetworkPolicy(StrictModel):
 
     @model_validator(mode="after")
     def validate_none_mode(self) -> "NetworkPolicy":
+        if self.mode == NetworkMode.PUBLIC_ONLY:
+            if (not self.deny_private_networks or self.allow_listen or self.proxy_url is not None
+                    or not set(self.allowed_ports) <= {80, 443}):
+                raise ValueError("public_only requires direct public HTTP(S) egress on ports 80/443")
+            if "allowed_schemes" not in self.model_fields_set:
+                object.__setattr__(self, "allowed_schemes", ("http", "https"))
         if self.mode == NetworkMode.NONE and (
             self.allowed_hosts
             or self.allowed_ports

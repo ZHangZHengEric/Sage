@@ -64,7 +64,7 @@ def _add_v2_common_args(parser: argparse.ArgumentParser, *, default_user_id: str
     )
     parser.add_argument(
         "--network-mode",
-        choices=["none", "unrestricted", "allowlist", "proxy"],
+        choices=["none", "public_only", "unrestricted", "allowlist", "proxy"],
         default="none",
         help="Shell network access (default: none; unrestricted allows public and private addresses)",
     )

@@ -139,8 +139,8 @@ async def test_skill_index_and_package_commit_and_rollback_together(store, monke
     assert (await store.get("alice")).agents[0].package.content_hash == ref
 
 
-@pytest.mark.parametrize("requested", ["none", "unrestricted"])
-@pytest.mark.parametrize("ceiling", ["none", "unrestricted"])
+@pytest.mark.parametrize("requested", ["none", "public_only", "unrestricted"])
+@pytest.mark.parametrize("ceiling", ["none", "public_only", "unrestricted"])
 def test_existing_external_runs_use_persisted_package_sandbox(
     tmp_path, monkeypatch, requested, ceiling
 ):
@@ -197,7 +197,7 @@ def test_existing_external_runs_use_persisted_package_sandbox(
         )
         assert response.status_code == 200, response.text
         assert "RUN_FINISHED" in response.text
-        expected = "unrestricted" if requested == ceiling == "unrestricted" else "none"
+        expected = min(requested or "none", ceiling, key=("none", "public_only", "unrestricted").index)
         assert specs and all(spec.network.mode.value == expected for spec in specs)
         assert all(spec.filesystem.allowed_roots == (spec.workspace_root,) for spec in specs)
 

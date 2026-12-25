@@ -105,6 +105,7 @@ def test_concurrent_profiles_and_background_switch(tmp_path, names):
     class Model(ScriptedModelProvider):
         async def _claim_step(self, request):
             cmd = await host.application.runtime.session_store.get_start_command(request.run_id)
+            assert cmd.config.execution_snapshot.policy["network"]["mode"] == "public_only"
             if cmd.background_of_run_id:
                 started.set()
                 async with asyncio.timeout(20):
@@ -139,9 +140,9 @@ def test_concurrent_profiles_and_background_switch(tmp_path, names):
                 "name": name, "content": f"---\nname: {name}\ndescription: Guide\n---\nBody",
             })
             assert created.status_code == 200, created.text
-        worker = client.post("/api/agents", headers=owner, json={"name": "Worker", "tools": []}).json()["data"]["id"]
+        worker = client.post("/api/agents", headers=owner, json={"name": "Worker", "tools": [], "sandbox": {"network": "unrestricted"}}).json()["data"]["id"]
         body = {"name": "Root", "available_sub_agent_ids": [worker], "tools": ["file_read"],
-                "skill_bindings": {"names": names},
+                "sandbox": {"network": "public_only"}, "skill_bindings": {"names": names},
                 "tool_approval": {"default": "auto_approve"}, "run_profiles": profiles}
         saved = client.put(base, headers=owner, json=body)
         assert saved.status_code == 200, saved.text
@@ -155,6 +156,10 @@ def test_concurrent_profiles_and_background_switch(tmp_path, names):
         (root / "test.txt").write_text("preserved")
         assert not (host.paths.workspace_path("two", agent) / "test.txt").exists()
         assert details(client, base, "private-two", "two")["mode"] == "fibre"
+        detail = client.get(base + "/runs/two-thread/private-two", headers={"SAGE-TENANT-ID": "two"})
+        assert detail.json()["data"]["sandboxNetwork"] == {
+            "requested": "public_only", "serverCeiling": "unrestricted", "effective": "public_only",
+        }
         try:
             submitted = post(client, base, "inventory", "async")
             assert "RUN_FINISHED" in submitted.text, submitted.text

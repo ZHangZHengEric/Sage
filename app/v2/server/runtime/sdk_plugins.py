@@ -305,10 +305,17 @@ def execution_selection(host, *, owner, agent_id, command, sandbox, settings=Non
     from sagents.v2.runtime.execution.configuration import LocalExecutionPolicy
     from sagents.v2.runtime.execution.sandbox import FileOperation
     settings = settings or host.settings
+    network = agent_network_policy(sandbox, settings)
     if settings.sandbox_plugin == "sage.sandbox.cube-volume":
+        if network.mode.value == "public_only":
+            from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
+            raise SageV2Error(RuntimeErrorInfo(
+                code="sandbox.network_isolation_unavailable", category=ErrorCategory.VALIDATION,
+                message="Cube Volume cannot enforce public_only", safe_to_resume=False,
+            ))
         from sagents.v2.runtime.execution.plugins.cube_binding import CubeExecutionPolicy
         policy = CubeExecutionPolicy.model_validate({
-            "network": agent_network_policy(sandbox, settings).model_dump(mode="json"),
+            "network": network.model_dump(mode="json"),
             "process": SERVER_PROCESS_DEFAULTS,
         })
         if command is not None and command.invocation_mode == "plan":
@@ -321,7 +328,7 @@ def execution_selection(host, *, owner, agent_id, command, sandbox, settings=Non
     policy = LocalExecutionPolicy.model_validate({
         **configured_policy,
         "process": {**SERVER_PROCESS_DEFAULTS, **configured_policy.get("process", {})},
-        "network": agent_network_policy(sandbox, settings).model_dump(mode="json"),
+        "network": network.model_dump(mode="json"),
     })
     if command is not None and command.invocation_mode == "plan":
         policy = policy.narrow({"filesystem": {"allowed_operations": [FileOperation.READ, FileOperation.LIST]},

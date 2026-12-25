@@ -580,8 +580,11 @@ class LocalResourceBoundary:
                     "recovery_action": "increase_quota_or_archive_working_files",
                 },
             ))
-        if self.row.spec.network.mode in {NetworkMode.ALLOWLIST, NetworkMode.PROXY}:
-            broker = ShellNetworkBroker(self.row.spec.network)
+        if self.row.spec.network.mode in {NetworkMode.PUBLIC_ONLY, NetworkMode.ALLOWLIST, NetworkMode.PROXY}:
+            if self.row.spec.network.mode == NetworkMode.PUBLIC_ONLY:
+                from .network import _excluded_networks
+                await asyncio.to_thread(_excluded_networks)
+            broker = ShellNetworkBroker(self.row.spec.network, run_id=self.row.ref.owner_run_id)
             try:
                 await broker.start(
                     unix=sys.platform == "linux",
@@ -593,8 +596,47 @@ class LocalResourceBoundary:
                 raise
             self.network_broker = broker
 
+    async def verify_public_egress(self):
+        """Exercise the actual launch path before accepting an isolated sandbox."""
+        import subprocess
+
+        if self.network_broker is None:
+            raise RuntimeError("missing HTTP egress broker")
+        probe = "import os, socket, sys; assert os.environ['HTTPS_PROXY']"
+        if sys.platform == "linux":
+            probe += """
+assert os.readlink('/proc/self/ns/net') != sys.argv[1]
+try:
+    socket.socket(socket.AF_UNIX)
+except PermissionError:
+    pass
+else:
+    sys.exit('missing socket filter')
+"""
+        namespace = os.readlink("/proc/self/ns/net") if sys.platform == "linux" else "-"
+        env = {"PATH": os.defpath}
+        command, job, fds = self.command(
+            str(self.host_python), ["-IS", "-c", probe, namespace], self.row.root, env,
+        )
+        try:
+            result = await asyncio.to_thread(
+                subprocess.run, command, pass_fds=tuple(fds), env=env, cwd=self.row.root,
+                capture_output=True, timeout=10, start_new_session=True,
+            )
+            if result.returncode:
+                raise RuntimeError("isolated network launcher probe failed")
+        finally:
+            for fd in fds:
+                os.close(fd)
+            if job is not None:
+                await self.finish_job(job)
+
     def command(self, executable, argv, cwd, env):
         spec = self.row.spec
+        if spec.network.mode == NetworkMode.PUBLIC_ONLY:
+            if self.network_broker is None:
+                raise RuntimeError("public_only requires an isolated egress broker")
+            env.pop("npm_config_offline", None)
         file_limit = min(
             spec.filesystem.max_file_bytes or spec.resources.disk_mb * 1024**2,
             spec.resources.disk_mb * 1024**2,

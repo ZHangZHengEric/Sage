@@ -211,6 +211,11 @@ class RunAdmission:
             server_ceiling(self.settings) if self.settings else ExecutionPolicy(shell="sandboxed"),
         )
         grant_metadata = execution_metadata(policy, user_id=user_id, agent_id=agent.id, key_id=key_id)
+        if self.settings is not None:
+            grant_metadata["server_v2.network"] = {
+                "requested": agent.sandbox.network,
+                "serverCeiling": self.settings.sandbox_network_mode,
+            }
         if member_grants is not None:
             from app.v2.server.runtime.policy import EXECUTION_METADATA_KEY
             grant_metadata[EXECUTION_METADATA_KEY]["agents"] = member_grants

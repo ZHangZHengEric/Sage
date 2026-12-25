@@ -165,14 +165,14 @@ ServerHost 必须注入 Database；生产库存使用 MySQL / PostgreSQL `manage
 
 页面及 `POST/PUT /api/agents` 保存标准 `AgentPackageBundle` 到现有 `managed_agent_records` 不可变版本库存，`agents.package_ref` 引用当前内容哈希。读取、组装 manifest、Run 受理均以该引用的 package 为准；引用缺失或哈希不符会拒绝操作。`GET /api/agents/{id}` 返回 `package`、`package_ref` 和从 package 投影的 `sandbox`。
 
-编辑产生新的内容版本，旧版本仍可读；不改变 Agent ID、已有 Session、API Key、默认 Agent 或 workspace 路径。Skill 绑定索引和 package 的 Skill 声明在同一数据库事务内更新。Run 受理冻结 package 和 Skill 版本；排队或审批后不会切换到之后编辑的包。网络在创建沙箱时取冻结配置、当前 Agent 上限和 Server 上限的交集。
+编辑产生新的内容版本，旧版本仍可读；不改变 Agent ID、已有 Session、API Key、默认 Agent 或 workspace 路径。Skill 绑定索引和 package 的 Skill 声明在同一数据库事务内更新。Run 受理冻结 package 和 Skill 版本；排队或审批后不会切换到之后编辑的包。网络权限在受理时取包声明、Server 上限与运行时授权的交集。
 
 现有 `POST /api/agents/{id}/runs`、AG-UI 和 A2A 入口均沿用上述来源，无需业务方换接口。每次 Run 只解析配置、复用宿主服务，不重新创建一个托管 Application；目录中的 package 批量读取，避免逐 Agent 查询。
 
 编辑时省略 `sandbox` 字段会保留现有网络配置。API 配置示例：
 
 ```json
-{"name": "Agent", "sandbox": {"network": "unrestricted"}}
+{"name": "Agent", "sandbox": {"network": "public_only"}}
 ```
 
 ### 包沙箱网络
@@ -186,14 +186,23 @@ agents:
     instructions:
       inline: Be helpful.
     sandbox:
-      network: unrestricted
+      network: public_only
 ```
 
-`agents.<id>.sandbox.network` 只接受 `none` 和 `unrestricted`，省略时为 `none`。该字段沿用 package Schema、导入、校验及版本库存机制；其他值或未知沙箱字段会被拒绝。每个 Agent 单独配置，子 Agent 不继承父 Agent 的网络声明。
+权限从低到高为 `none`、`public_only`、`unrestricted`。Agent 默认 `none`。通过 `SAGE_SERVER_SANDBOX_NETWORK_MODE` 或 `ServerSettings.sandbox_network_mode` 设置全局上限，默认 `unrestricted`。子任务只能收紧父 Run 的授权，恢复沿用受理快照。切换 Run Profile 不会更改网络声明。原有 Run 请求无需增加字段。
 
-Server 在受理新 Run 时冻结有效沙箱配置，实际执行时按该快照创建工作区沙箱；子 Run 按标准规则继承，恢复后重建沙箱也使用原快照，不重新读取 Agent 的最新配置。实际权限取包声明与服务端上限的交集：任一为 `none` 即禁网。宿主可在构造 `ServerSettings(sandbox_network_mode="none", ...)` 时收紧全服务上限；默认上限为 `unrestricted`，仅允许包显式申请联网，未配置的包仍禁网。此上限没有环境变量入口。普通页面/API Agent 和托管包使用相同的网络策略；未配置的 Agent 保持禁网。
+`GET /api/agents/{agent_id}/runs/{threadId}/{runId}` 返回新 Run 的 `sandboxNetwork`。例如：
 
-`unrestricted` 允许沙箱进程直接联网（包括私网），不提供域名白名单过滤；`none` 由实际沙箱隔离网络。网络模式参与沙箱 spec/policy 哈希，无法实施策略的宿主不会退化为无隔离执行。该配置控制沙箱内进程，不控制宿主侧模型、MCP、A2A 或可信源码插件的网络。
+```json
+{"sandboxNetwork":{"requested":"public_only","serverCeiling":"unrestricted","effective":"public_only"}}
+```
+
+- `none` 禁止联网。此项与 `unrestricted` 的直接出站行为保持兼容，后者允许访问私网。
+- `public_only` 使用沙箱专属 HTTP 代理，支持 HTTP 80 和 HTTPS 443。代理在每次建立连接时解析并检查地址，然后连接已检查的数字 IP。HTTPS 使用 CONNECT 并核对 TLS SNI。Linux 使用 Bubblewrap 独立网络命名空间与 seccomp，macOS 使用 Seatbelt。直接 TCP、UDP、外部 DNS、SSH 等不可用。使用支持 HTTP_PROXY 和 HTTPS_PROXY 的客户端，Git 请使用 HTTPS。单连接默认限制为 30 秒、上行 1 MiB、下行 10 MiB。
+- 代理拒绝时返回 HTTP 403 和 `sandbox.network_access_denied`，诊断日志提供拒绝原因。绕开代理的直接套接字由操作系统拒绝，客户端可能只显示系统错误。隔离启动探测失败或使用不支持该模式的 Cube Volume 时，返回 `sandbox.network_isolation_unavailable`。
+- 部署时将宿主机公网映射、使用公网地址的内部服务和自定义 NAT64 前缀加入 `SAGE_SANDBOX_DENY_CIDRS`，用逗号分隔。该列表在运行时额外拒绝目标，不能取消私网拦截。宿主路由和防火墙也须禁止把获准公网目的地重新映射到内网。策略检查本机实际出站地址，无法约束第三方公网服务收到请求后发起的独立连接。宿主模型、MCP、A2A 和可信插件的网络需另外管理。
+
+在与生产同配置的临时容器运行 `PYTHONPATH=/app python deploy/public_only_acceptance.py` 可验证沙箱进程、子进程、公开下载、pip、npm 和 GitHub API。请勿挂载生产数据或传入业务凭证。
 
 ## A2A
 

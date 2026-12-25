@@ -571,3 +571,77 @@ async def test_shell_https_through_allowlist_keeps_certificate_validation(
             assert len(requests) == 1
         finally:
             await handle.destroy()
+
+
+@pytest.mark.parametrize("address", [
+    "0.0.0.0", "127.1", "10.0.0.1", "172.17.0.1", "192.168.1.1", "169.254.169.254",
+    "100.100.100.200", "168.63.129.16", "192.0.2.1", "198.18.0.1", "224.0.0.1",
+    "::1", "::ffff:127.0.0.1", "fd00::1", "fe80::1", "ff02::1", "64:ff9b::a00:1",
+    "2002:7f00:1::1", "2001::1", "3fff::1", "2001:db8::1", "8.8.8.8",
+])
+async def test_public_only_rejects_non_public_and_host_routes(address, monkeypatch):
+    monkeypatch.setenv("SAGE_SANDBOX_DENY_CIDRS", "8.8.8.8/32")
+    broker = ShellNetworkBroker(NetworkPolicy(mode="public_only"))
+    with pytest.raises(PermissionError):
+        await broker._resolve(address, 443)
+
+
+async def test_public_only_pins_dns_and_rechecks_redirect(monkeypatch):
+    answers = iter(["1.1.1.1", "127.0.0.1"])
+    async def resolve(host, port, **kwargs):
+        assert host == "public.test"
+        return [(None, None, None, None, (next(answers), port))]
+
+    async with origin() as (port, requests), broker_for(NetworkPolicy(mode="public_only")) as broker:
+        async def connect(address, destination_port):
+            assert (address, destination_port) == ("1.1.1.1", 80)
+            return await asyncio.open_connection("127.0.0.1", port)
+
+        monkeypatch.setattr(asyncio.get_running_loop(), "getaddrinfo", resolve)
+        monkeypatch.setattr(broker, "_connect", connect)
+        assert b"200 OK" in await request(broker, "http://public.test/")
+        assert b"sandbox.network_access_denied" in await request(broker, "http://public.test/next")
+        assert b"sandbox.network_access_denied" in await request(broker, "public.test:80", method="CONNECT")
+        assert len(requests) == 1
+
+
+@pytest.mark.parametrize("options", [
+    {"deny_private_networks": False}, {"proxy_url": "http://proxy.test"},
+    {"allowed_ports": (8080,)}, {"allow_listen": True},
+])
+def test_public_only_does_not_accept_policy_bypasses(options):
+    with pytest.raises(ValueError):
+        NetworkPolicy(mode="public_only", **options)
+
+
+async def test_public_only_http_redirect_is_revalidated(monkeypatch):
+    import httpx
+    from sagents.v2.runtime.execution.sandbox import NetworkRequest
+    from sagents.v2.runtime.execution.sandbox.plugins.local.support.network import request_http
+
+    seen = []
+
+    async def redirect(incoming):
+        seen.append(str(incoming.url))
+        return httpx.Response(302, headers={"Location": "http://169.254.169.254/"})
+
+    client = httpx.AsyncClient
+    monkeypatch.setattr(httpx, "AsyncClient", lambda **kwargs: client(
+        **kwargs, transport=httpx.MockTransport(redirect),
+    ))
+    with pytest.raises(PermissionError, match="no permitted IP"):
+        await request_http(NetworkRequest(url="https://1.1.1.1/"), NetworkPolicy(mode="public_only"))
+    assert seen == ["https://1.1.1.1/"]
+
+
+async def test_public_only_refuses_unavailable_boundary(tmp_path, monkeypatch):
+    from tests.sagents.v2.test_local_workspace_sandbox_matrix import provision
+    from sagents.v2.contracts.errors import SageV2Error
+
+    async def unavailable(*args, **kwargs):
+        raise OSError("no isolated HTTP broker")
+
+    monkeypatch.setattr(ShellNetworkBroker, "start", unavailable)
+    with pytest.raises(SageV2Error) as exc:
+        await provision(tmp_path, network=NetworkPolicy(mode="public_only"))
+    assert exc.value.info.code == "sandbox.network_isolation_unavailable"

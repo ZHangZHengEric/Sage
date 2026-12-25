@@ -24,14 +24,14 @@ def agent(network=None):
     return AgentDefinition.model_validate(data)
 
 
-@pytest.mark.parametrize("network", [None, "none", "unrestricted"])
+@pytest.mark.parametrize("network", [None, "none", "public_only", "unrestricted"])
 def test_package_network_schema_roundtrip(network):
     definition = agent(network)
     assert definition.sandbox.network == (network or "none")
     assert AgentDefinition.model_validate_json(definition.model_dump_json()) == definition
     schema = AgentDefinition.model_json_schema()
     assert schema["$defs"]["AgentSandboxConfig"]["properties"]["network"]["enum"] == [
-        "none", "unrestricted",
+        "none", "public_only", "unrestricted",
     ]
 
 
@@ -52,14 +52,14 @@ def test_package_rejects_unknown_sandbox_options():
         })
 
 
-@pytest.mark.parametrize("ceiling", ["none", "unrestricted"])
-@pytest.mark.parametrize("network", [None, "none", "unrestricted"])
+@pytest.mark.parametrize("ceiling", ["none", "public_only", "unrestricted"])
+@pytest.mark.parametrize("network", [None, "none", "public_only", "unrestricted"])
 async def test_standard_network_policy_is_frozen_for_accepted_run(tmp_path, ceiling, network):
     from tests.sagents.v2.test_standard_execution_configuration import (
         build, package, runtime, run, response, CONTEXT,
     )
     from sagents.v2.testing.plugins import ScriptedModelProvider
-    expected = "unrestricted" if network == ceiling == "unrestricted" else "none"
+    expected = min(network or "none", ceiling, key=("none", "public_only", "unrestricted").index)
     config = runtime(tmp_path)
     binding = config.capabilities["execution.binding"]
     parameters = {**cast(CapabilitySelection, binding).config, "policy": {**cast(CapabilitySelection, binding).config["policy"],
@@ -82,17 +82,20 @@ async def test_standard_network_policy_is_frozen_for_accepted_run(tmp_path, ceil
         await app.close()
 
 
-def test_server_network_ceiling_has_no_environment_binding(tmp_path, monkeypatch):
+def test_server_network_ceiling_from_environment(tmp_path, monkeypatch):
     monkeypatch.setenv("SAGE_SERVER_JWT_SECRET", "tests-only-32-byte-secret-abcdef012345")
     monkeypatch.setenv("SAGE_SERVER_MYSQL_URL", "mysql://unused/unused")
+    monkeypatch.setenv("SAGE_SERVER_SANDBOX_NETWORK_MODE", "public_only")
+    assert ServerSettings.from_env(data_root=tmp_path).sandbox_network_mode == "public_only"
     monkeypatch.setenv("SAGE_SERVER_SANDBOX_NETWORK_MODE", "invalid")
-    assert ServerSettings.from_env(data_root=tmp_path).sandbox_network_mode == "unrestricted"
+    with pytest.raises(ValueError, match="SAGE_SERVER_SANDBOX_NETWORK_MODE"):
+        ServerSettings.from_env(data_root=tmp_path)
     with pytest.raises(ValueError, match="sandbox_network_mode"):
         make_settings(tmp_path, sandbox_network_mode="invalid")
 
 
-@pytest.mark.parametrize("ceiling", ["none", "unrestricted"])
-@pytest.mark.parametrize("network", ["none", "unrestricted"])
+@pytest.mark.parametrize("ceiling", ["none", "public_only", "unrestricted"])
+@pytest.mark.parametrize("network", ["none", "public_only", "unrestricted"])
 def test_saved_package_network_applies_when_server_executes(client, service, monkeypatch, network, ceiling):
     factory = service.agent_management.package_builder_factory
     factory.settings = replace(factory.settings, sandbox_network_mode=ceiling)
@@ -120,7 +123,7 @@ def test_saved_package_network_applies_when_server_executes(client, service, mon
     assert response.status_code == 200, response.text
     assert settled(client, headers, "network")["run"]["state"] == "completed"
     assert specs
-    expected = NetworkMode.UNRESTRICTED if network == ceiling == "unrestricted" else NetworkMode.NONE
+    expected = NetworkMode(min(network, ceiling, key=("none", "public_only", "unrestricted").index))
     assert all(spec.network.mode == expected for spec in specs)
     assert all("sage-frontend-test" in spec.process.allowed_executables for spec in specs)
     assert all("NODE_PATH" in spec.process.allowed_env_names for spec in specs)
@@ -180,3 +183,21 @@ def test_flow_member_uses_own_network_policy(client, service, monkeypatch):
     assert state["run"]["state"] == "completed", __import__("json").dumps(state, default=str)
     assert networks[state["run"]["run_id"]] == NetworkMode.UNRESTRICTED
     assert NetworkMode.NONE in networks.values()
+
+
+def test_public_only_runtime_and_child_ceilings(tmp_path):
+    from app.v2.server.runtime.official import agent_network_policy
+    from sagents.v2.runtime.execution.configuration import LocalExecutionPolicy
+
+    settings = make_settings(tmp_path)
+    unrestricted = agent("unrestricted").sandbox
+    public = agent("public_only").sandbox
+    assert agent_network_policy(unrestricted, settings, live=public).mode == NetworkMode.PUBLIC_ONLY
+    assert agent_network_policy(public, settings, live=agent().sandbox).mode == NetworkMode.NONE
+    policy = LocalExecutionPolicy(network=agent_network_policy(unrestricted, settings))
+    limited = policy.narrow({"network": {"mode": "public_only"}})
+    assert limited.network.deny_private_networks
+    assert limited.network.allowed_schemes == ("http", "https")
+    assert limited.narrow({"network": {"mode": "none"}}).network.mode == NetworkMode.NONE
+    with pytest.raises(ValueError):
+        limited.narrow({"network": {"mode": "unrestricted", "deny_private_networks": False}})

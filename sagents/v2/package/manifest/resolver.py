@@ -345,8 +345,14 @@ class CompositionResolver:
                 metadata["enabled_skills"] = list(enabled_skills)
             config = config.model_copy(update={"enabled_skills": enabled_skills, "metadata": metadata})
         execution_policy = None
-        if parent_config.execution_snapshot is not None and agent.sandbox.network == "none":
-            execution_policy = {"network": {"mode": "none", "deny_private_networks": True}}
+        if parent_config.execution_snapshot is not None:
+            parent_mode = parent_config.execution_snapshot.policy.get("network", {}).get("mode", "none")
+            if agent.sandbox.network == "none":
+                execution_policy = {"network": {"mode": "none", "deny_private_networks": True}}
+            elif agent.sandbox.network == "public_only" and parent_mode not in {"none", "public_only"}:
+                # Other SDK modes may include private destinations or a proxy.
+                mode = "public_only" if parent_mode == "unrestricted" else "none"
+                execution_policy = {"network": {"mode": mode, "deny_private_networks": True}}
         # These are ceilings, not a fresh allocation per child. Runtime checks
         # also account for siblings and the ancestor's original creation time.
         return config.model_copy(update={

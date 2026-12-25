@@ -193,7 +193,7 @@ path 指向 Package 目录内部的文件；越界路径、指向目录或通过
 | `auto_write` | boolean | false | 是否自动写入记忆 |
 | `scope` | string | agent | 记忆作用域标识，由宿主/记忆服务约束 |
 
-`sandbox.network` 只接受 none/unrestricted，默认 none。unrestricted 只是请求，宿主可以拒绝；这里不配置目录映射、密钥或进程执行权限。
+`sandbox.network` 只接受 none/public_only/unrestricted，默认 none。unrestricted 只是请求，宿主可以拒绝；这里不配置目录映射、密钥或进程执行权限。
 
 ToolApprovalConfig：default=auto_approve（也可 ask）；tools 默认 `{}`，每个工具的值为 inherit/ask/auto_approve。inherit 回到 default。null 表示没有显式 Agent 审批配置。批准偏好不会扩大 tools 白名单、模型权限、沙箱范围或已有 Run 的授权。
 

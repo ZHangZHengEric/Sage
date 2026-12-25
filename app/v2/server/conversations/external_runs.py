@@ -171,6 +171,12 @@ async def run_details(service, *, tenant_id: str, agent_id: str,
     )
     from app.v2.server.catalog.run_profiles import PROFILE_KEY
     details = {**payload, "effectiveProfile": command.config.metadata.get(PROFILE_KEY), "threadId": thread_id, "items": [], "interaction": None}
+    snapshot = command.config.execution_snapshot
+    if snapshot is not None and "server_v2.network" in command.config.metadata:
+        details["sandboxNetwork"] = {
+            **command.config.metadata["server_v2.network"],
+            "effective": snapshot.policy["network"]["mode"],
+        }
     run = await access.get_run(native_run_id, context)
     if run.state in TERMINAL_RUN_STATES:
         result = await access.get_run_result(run.run_id, context)

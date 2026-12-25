@@ -107,8 +107,15 @@ def tool_catalog_item(
 
 
 def agent_network_policy(sandbox, settings, *, live=None):
-    mode = NetworkMode.UNRESTRICTED if (
-        sandbox.network == settings.sandbox_network_mode == "unrestricted"
-        and (live is None or live.network == "unrestricted")
-    ) else NetworkMode.NONE
+    levels = ("none", "public_only", "unrestricted")
+    grants = [sandbox.network, settings.sandbox_network_mode]
+    if live is not None:
+        grants.append(live.network)
+    runtime = getattr(settings, "plugin_overrides", {}).get("execution.binding", {}).get("config", {})
+    ceiling = runtime.get("policy", {}).get("network")
+    if ceiling is not None:
+        grants.append(ceiling.get("mode", "none"))
+    mode = NetworkMode(min(grants, key=levels.index))
+    if mode == NetworkMode.PUBLIC_ONLY and ceiling and ceiling.get("mode") == "public_only":
+        return NetworkPolicy.model_validate(ceiling)
     return NetworkPolicy(mode=mode, deny_private_networks=mode != NetworkMode.UNRESTRICTED)

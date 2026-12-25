@@ -12,6 +12,7 @@ import hmac
 import os
 import stat
 import signal
+import subprocess
 import shutil
 import shlex
 import time
@@ -796,7 +797,7 @@ class _LocalNetwork:
         from .support.network import request_http
 
         policy = self.row.spec.network
-        if policy.mode != NetworkMode.HTTP_REQUESTS:
+        if policy.mode not in {NetworkMode.HTTP_REQUESTS, NetworkMode.PUBLIC_ONLY}:
             raise PermissionError("network access is disabled by local-workspace policy")
         parsed = urlsplit(request.url)
         port = parsed.port or (443 if parsed.scheme == "https" else 80)
@@ -808,7 +809,12 @@ class _LocalNetwork:
         ):
             raise PermissionError("sandbox intent does not match the HTTP request")
         self.provider._verify(self.row, "network.request", intent, grant)
-        return await request_http(request, policy)
+        try:
+            return await request_http(request, policy)
+        except PermissionError as exc:
+            if policy.mode != NetworkMode.PUBLIC_ONLY:
+                raise
+            raise PermissionError(f"sandbox.network_access_denied: {exc}") from exc
 
 
 class _LocalHandle:
@@ -828,6 +834,8 @@ class _LocalHandle:
         row = self.filesystem.row
         result = LocalSandboxPaths(row.root, row.spec.workspace_root, sys.platform).describe()
         result["network_mode"] = row.spec.network.mode.value
+        if row.spec.network.mode == NetworkMode.PUBLIC_ONLY:
+            result["network_egress"] = "Public HTTP/HTTPS via HTTP_PROXY and HTTPS_PROXY. Direct sockets are blocked."
         result["process_read_only"] = row.spec.process.read_only
         result["resource_limits"] = row.spec.resources.model_dump(mode="json")
         result["sandbox_id"] = row.ref.sandbox_id
@@ -958,6 +966,7 @@ class LocalWorkspaceSandboxProvider:
                 {
                     NetworkMode.NONE,
                     NetworkMode.HTTP_REQUESTS,
+                    NetworkMode.PUBLIC_ONLY,
                     NetworkMode.UNRESTRICTED,
                     NetworkMode.ALLOWLIST,
                     NetworkMode.PROXY,
@@ -1046,7 +1055,18 @@ class LocalWorkspaceSandboxProvider:
             )
         row.boundary = LocalResourceBoundary(row, **boundary_options)
         try:
-            await row.boundary.prepare()
+            try:
+                await row.boundary.prepare()
+                if spec.network.mode == NetworkMode.PUBLIC_ONLY:
+                    await row.boundary.verify_public_egress()
+            except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as exc:
+                if spec.network.mode != NetworkMode.PUBLIC_ONLY or isinstance(exc, SageV2Error):
+                    raise
+                raise SageV2Error(RuntimeErrorInfo(
+                    code="sandbox.network_isolation_unavailable",
+                    category=ErrorCategory.VALIDATION, safe_to_resume=False,
+                    message=f"Cannot enforce public_only sandbox isolation: {exc}",
+                )) from exc
         except BaseException:
             if row.boundary.network_broker is not None:
                 await row.boundary.network_broker.close()

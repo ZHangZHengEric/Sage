@@ -199,7 +199,7 @@ path must identify a file inside the Package. Traversal, directories and symlink
 | `auto_write` | boolean | false | Enable automatic memory writes |
 | `scope` | string | agent | Scope identifier constrained by host/memory service |
 
-sandbox.network accepts none/unrestricted and defaults to none. unrestricted is a request that the host may deny. It does not configure directory mappings, keys or process grants.
+sandbox.network accepts none/public_only/unrestricted and defaults to none. unrestricted is a request that the host may deny. It does not configure directory mappings, keys or process grants.
 
 ToolApprovalConfig defaults to auto_approve (or ask); tools defaults to `{}` with inherit/ask/auto_approve values. inherit uses default. null means no explicit Agent preference. Preferences cannot expand tool/model grants, sandbox scope or admitted Run permissions.
 
