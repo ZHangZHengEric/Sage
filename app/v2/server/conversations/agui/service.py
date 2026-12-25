@@ -6,6 +6,7 @@ import hashlib
 import json
 import asyncio
 from time import perf_counter
+from weakref import WeakValueDictionary
 from sagents.v2.contracts.common import utc_now
 from sagents.v2.context.message_time import FROZEN_TIME_KEY
 
@@ -60,6 +61,7 @@ class ConversationService:
         self.session_access = session_access
         self.log_sink = log_sink
         self.context_for = context_for
+        self.message_watches = WeakValueDictionary()
 
     async def _legacy_scope_matches(self, session_id, legacy_id, owner_id, user_id, agent_id):
         context = self.context_for(owner_id)

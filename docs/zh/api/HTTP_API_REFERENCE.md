@@ -72,6 +72,28 @@ Agent API Key 可选择所绑定 Agent 的任一租户工作区。调用方后�
 
 `GET /api/agents/{agent_id}/sessions/{session_id}/missing-history-images` 返回已授权 Session 中旧版 WishSeen 用户图片缺失的媒体 ID，结果去重，扫描截止首次读取的会话序号上限。仅识别数字租户及 `wishseen_w_<32 位小写十六进制>` 会话。Run 的 `workspace_path=projects/w_<id>` 匹配时，从 `user-uploads/feedback` 中读取已有文件，仅在最终模型请求里替换对应签名图片 URL；缺失文件替换为文本提示。不下载签名 URL、不跟随符号链接，也不改写规范历史或摘要检查点。
 
+## 跨 Run 订阅会话消息
+
+使用具有 `a2a:read` 权限的 Agent API Key、唯一的 `SAGE-TENANT-ID` 和现有会话的 `threadId`。原 Run 的 SSE 仍按原协议结束。下面的订阅在 Run 暂停和结束后保持连接，接收同一会话的后续主 Agent 回复。Fibre 会等串行会话可写后创建汇报 Run。等待审批期间订阅不会自动批准或恢复任务。
+
+```bash
+curl -N "$SAGE_URL/api/agents/$AGENT_ID/sessions/$SESSION_ID/messages/stream?after_sequence=0" \
+  -H "Authorization: Bearer $SAGE_KEY" -H "SAGE-TENANT-ID: $TENANT_ID"
+```
+
+```text
+id: 72
+data: {"type":"message.completed","event_id":"evt_72","session_id":"work","session_sequence":72,"run_id":"r_report","native_run_id":"r_report","origin_run_id":"request_1","background_delivery":true,"message_id":"item_42","role":"assistant","content":[{"type":"text","text":"44 / 47","mime_type":"text/plain"}],"created_at":"2026-12-25T10:42:13+00:00"}
+```
+
+- `GET /api/agents/{agent_id}/sessions/{session_id}/messages/stream` 默认从连接建立时的会话末尾开始。第一次接入可用 `after_sequence=0` 补齐历史，避免先前已完成的汇报丢失。指定 `follow=false` 只回放到连接时的快照。
+- `GET /api/agents/{agent_id}/sessions/{session_id}/messages?after_sequence=0&limit=64` 返回 `data.messages`、`next_sequence`、`last_sequence`、`has_more`、`waiting`。每页最多扫描 200 个事件，隐藏事件也占用序号。空页仍需按 `has_more` 翻页。若 `waiting=true`，汇报尚未确认可发布，稍后从 `next_sequence` 重试或切换到 SSE。
+- `GET /api/agents/{agent_id}/sessions/messages/stream?session_id=a&session_id=b&after_sequence=0&after_sequence=0` 在一个连接订阅同一 Agent 和租户的 1 到 32 个不同会话。位置参数可全部省略，或每个会话给一个。各会话内有序，跨会话无全局顺序。重连保持会话列表和顺序，原样传回批量游标。任一会话无权读取时整批拒绝。
+
+只消费 `message.completed`。正文支持公开的 text、image、audio、file、resource_ref 块，附件保留 URI 引用。子任务、工具、思考、诊断和未提交输出均不发布。普通回复的 `run_id` 优先使用调用方的 Run ID。后台汇报使用新的原生 ID，并在可用时用 `origin_run_id` 标明原请求。按 `event_id` 做持久化去重，按 `message_id` 与现有 AG-UI 的 `messageId` 合并。
+
+空闲时每 15 秒发送心跳注释。`stream.ready` 和 `stream.cursor` 只更新位置。按顺序处理并持久化成功后保存 SSE 的 `id`，重连时放入 `Last-Event-ID`，优先于 URL 的起点。单会话游标是已处理的会话序号，补拉从下一条开始。连接中断时退避重连，允许重复投递。`stream.error` 不带游标，鉴权失败应先修复权限。消息恢复依赖原会话日志仍可用。
+
 ## 指导与 Skills 同步
 
 `PUT /api/agents/{agent_id}/guidance` 的 ZIP 上传模式使用 multipart `prompt` 与 `files`，接受 1–32 个完整 Skill ZIP，逐项校验并返回结果。该上传分支不要求用户身份，因此只能暴露给受信任的调用方；不要将它与受 Bearer Key 保护的外部 Run 接口混淆。
@@ -140,6 +162,9 @@ Agent API Key 可选择所绑定 Agent 的任一租户工作区。调用方后�
 | `GET` | `/api/agents/{agent_id}/runs/{thread_id}/{run_id}/metrics` | `conversations` |
 | `GET` | `/api/agents/{agent_id}/runs/{thread_id}/{run_id}/recover` | `conversations` |
 | `POST` | `/api/agents/{agent_id}/runs/{thread_id}/{run_id}/reply` | `conversations` |
+| `GET` | `/api/agents/{agent_id}/sessions/messages/stream` | `conversations` |
+| `GET` | `/api/agents/{agent_id}/sessions/{session_id}/messages` | `conversations` |
+| `GET` | `/api/agents/{agent_id}/sessions/{session_id}/messages/stream` | `conversations` |
 | `DELETE` | `/api/agents/{agent_id}/sessions/{session_id}` | `conversations` |
 | `GET` | `/api/agents/{agent_id}/sessions/{session_id}/missing-history-images` | `conversations` |
 | `DELETE` | `/api/agents/{agent_id}/tenant-data` | `conversations` |

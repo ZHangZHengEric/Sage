@@ -14,7 +14,7 @@ from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, R
 from fastapi.responses import JSONResponse, StreamingResponse
 from pydantic import BaseModel, ConfigDict, Field
 
-from app.v2.server.conversations import external_runs as access
+from app.v2.server.conversations import external_runs as access, session_messages
 from app.v2.server.conversations.agui.mapping import validate_agui_id
 from app.v2.server.conversations.records import require_owned_thread
 from app.v2.server.identity.external import authorize_external_agent
@@ -554,7 +554,7 @@ async def workspace_file_caller(request: Request, agent_id: str,
 
 
 CallerDep = Annotated[Caller, Depends(internal_caller)]
-WorkspaceCallerDep = Annotated[Caller, Depends(workspace_file_caller)]
+StrictCallerDep = Annotated[Caller, Depends(workspace_file_caller)]
 
 
 class WorkspaceImport(BaseModel):
@@ -712,7 +712,7 @@ async def _workspace_metadata(caller, host, local, remote, *args):
                      responses={**AUTH_ERRORS, 403: {"model": ErrorBody}, 404: {"model": ErrorBody},
                                 413: {"model": ErrorBody}, 503: {"model": ErrorBody}})
 async def list_agent_workspace_files(
-    caller: WorkspaceCallerDep, host: HostDep, response: Response,
+    caller: StrictCallerDep, host: HostDep, response: Response,
     path: str = Query(default="", max_length=4096),
     depth: int = Query(default=1, ge=0, le=MAX_LIST_DEPTH),
 ):
@@ -729,7 +729,7 @@ async def list_agent_workspace_files(
                       responses={**AUTH_ERRORS, 403: {"model": ErrorBody},
                                  413: {"model": ErrorBody}, 503: {"model": ErrorBody}})
 async def stat_agent_workspace_files(
-    body: WorkspaceStatRequest, caller: WorkspaceCallerDep, host: HostDep, response: Response,
+    body: WorkspaceStatRequest, caller: StrictCallerDep, host: HostDep, response: Response,
 ):
     try:
         for path in body.paths:
@@ -744,7 +744,7 @@ async def stat_agent_workspace_files(
 @external_router.delete("/tenant-data", response_model=ApiResponse[TenantDataDeletion],
                         responses={**AUTH_ERRORS, 403: {"model": ErrorBody}, 409: {"model": ErrorBody},
                                    503: {"model": ErrorBody}})
-async def purge_agent_tenant_data(caller: WorkspaceCallerDep, host: HostDep, service: ConversationDep):
+async def purge_agent_tenant_data(caller: StrictCallerDep, host: HostDep, service: ConversationDep):
     if caller.tenant_id != caller.tenant_id.strip() or "\0" in caller.tenant_id:
         raise HTTPException(422, "invalid tenant ID")
     try:
@@ -946,6 +946,57 @@ async def missing_history_images(session_id: str, caller: CallerDep, host: HostD
                 if not read_wishseen_feedback(root, media_id, read_data=False)]
 
     return success(await asyncio.to_thread(missing))
+
+
+@external_router.get("/sessions/{session_id}/messages")
+async def session_message_history(
+    session_id: str, caller: StrictCallerDep, service: ConversationDep, response: Response,
+    after_sequence: int = Query(0, ge=0), limit: int = Query(64, ge=1, le=200),
+):
+    """Read one bounded page. The limit counts scanned Session events, including hidden ones."""
+    feed = await session_messages.MessageFeed.open(
+        service, caller.tenant_id, caller.agent_id, session_id, after_sequence,
+    )
+    messages = await feed.page(limit)
+    response.headers["Cache-Control"] = "private, no-store"
+    return success({"messages": messages, "next_sequence": feed.position,
+                    "last_sequence": feed.head, "waiting": bool(feed.waiting_for),
+                    "has_more": feed.position < feed.head and not feed.waiting_for})
+
+
+async def _message_response(request, caller, host, service, sessions, after, follow):
+    async def check_key():
+        await external_agent_key(request, host, caller.agent_id)
+
+    stream = await session_messages.open_stream(
+        service, caller, sessions, after, request.headers.get("last-event-id"), follow, check_key,
+    )
+    return StreamingResponse(stream, media_type="text/event-stream", headers={
+        "Cache-Control": "private, no-store", "X-Accel-Buffering": "no",
+    })
+
+
+@external_router.get("/sessions/{session_id}/messages/stream", response_class=StreamingResponse,
+                     responses={200: {"content": {"text/event-stream": {}}}})
+async def stream_session_messages(
+    session_id: str, request: Request, caller: StrictCallerDep, host: HostDep, service: ConversationDep,
+    after_sequence: int | None = Query(None, ge=0), follow: bool = True,
+):
+    """Follow public replies across Runs. Omit the cursor for new messages only."""
+    return await _message_response(request, caller, host, service, [session_id],
+                                   None if after_sequence is None else [after_sequence], follow)
+
+
+@external_router.get("/sessions/messages/stream", response_class=StreamingResponse,
+                     responses={200: {"content": {"text/event-stream": {}}}})
+async def stream_session_batch(
+    request: Request, caller: StrictCallerDep, host: HostDep, service: ConversationDep,
+    session_id: list[str] = Query(..., min_length=1, max_length=session_messages.MAX_SESSIONS),
+    after_sequence: list[int] | None = Query(None, max_length=session_messages.MAX_SESSIONS),
+    follow: bool = True,
+):
+    """Repeat session_id and optional after_sequence in the same order on every reconnect."""
+    return await _message_response(request, caller, host, service, session_id, after_sequence, follow)
 
 
 @external_router.post("/runs", response_class=StreamingResponse)

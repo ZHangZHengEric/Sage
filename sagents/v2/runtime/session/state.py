@@ -95,6 +95,7 @@ from sagents.v2.contracts.items import (
     MessageItemData,
     ReasoningItemData,
     TextBlock,
+    Visibility,
 )
 from sagents.v2.runtime.session.contracts import (
     CommitResult,
@@ -1648,6 +1649,7 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                     item_id=item_id,
                     run_id=run_id,
                     status=ItemStatus.COMPLETED,
+                    visibility=Visibility.MODEL_VISIBLE if command.background_delivery_of else Visibility.PUBLIC,
                     data=data,
                     content_hash=f"sha256:{hashlib.sha256(encoded).hexdigest()}",
                     created_at=now,

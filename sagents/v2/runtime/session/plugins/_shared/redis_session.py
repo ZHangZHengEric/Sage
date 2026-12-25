@@ -558,6 +558,23 @@ class RedisSessionCoordination:
         revision, deleted, commit_id, encoded = await self._redis.hmget(
             self._session_key(session_id), ("revision", "deleted", "commit_id", "session_head"),
         )
+        return self._decode_authorized_head(session_id, context, revision, deleted, commit_id, encoded)
+
+    async def cached_authorized_sequences(self, session_contexts):
+        """Batch polling hints only. Missing or stale Redis heads require a durable read."""
+        await self._ensure_ready()
+        async with self._redis.pipeline(transaction=False) as pipe:
+            for sid in session_contexts:
+                pipe.hmget(self._session_key(sid), ("revision", "deleted", "commit_id", "session_head"))
+            rows = await pipe.execute()
+        result = {}
+        for (sid, context), row in zip(session_contexts.items(), rows, strict=True):
+            head = self._decode_authorized_head(sid, context, *row)
+            if head is not None:
+                result[sid] = head.last_sequence
+        return result
+
+    def _decode_authorized_head(self, session_id, context, revision, deleted, commit_id, encoded):
         if deleted == "1" or not encoded or not commit_id:
             return None
         try:

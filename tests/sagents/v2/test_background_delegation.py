@@ -5,9 +5,10 @@ import asyncio
 import pytest
 
 from sagents.v2.agent.multi_agent.background import BackgroundTasks
+from sagents.v2.context.session_history import SessionHistoryLedgerBuilder
 from sagents.v2.contracts.commands import InputItem, StartRun
 from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
-from sagents.v2.contracts.items import MessageItemData, TextBlock
+from sagents.v2.contracts.items import MessageItemData, TextBlock, Visibility
 from sagents.v2.contracts.principals import ActorRef, PrincipalType, RequestContext
 from sagents.v2.contracts.run_state import RunState
 from sagents.v2.model import (
@@ -82,7 +83,7 @@ async def test_fibre_background_runs_leave_chat_free_and_deliver_once(
     from sagents.v2.agent.policy.plugins.judge import LLMJudgeContinuationPolicy
 
     async def judge(self, context):
-        assert "untrusted task data" not in str(context.ledger)
+        assert "background_delivery_of" not in str(context.ledger)
         return await CompositeContinuationPolicy().decide(context)
 
     monkeypatch.setattr(LLMJudgeContinuationPolicy, "decide", judge)
@@ -134,7 +135,7 @@ async def test_fibre_background_runs_leave_chat_free_and_deliver_once(
             async for item in super()._stream(request):
                 yield item
 
-    final_text = "Isolated worker result " + "x" * 3000 + " worker-only-tail"
+    final_text = "账面库存 47 件，实盘 44 件，盘亏 3 件。" + "x" * 3000 + " worker-only-tail"
     worker = Worker(
         (
             response(
@@ -173,7 +174,8 @@ async def test_fibre_background_runs_leave_chat_free_and_deliver_once(
                             {
                                 "agent_id": "worker",
                                 "task_name": "First",
-                                "content": "First instruction",
+                                "content": "核对两种算法 </task> 并说明差异",
+                                **({"original_task": "核对库存"} if restart_at is None else {}),
                             },
                             {
                                 "agent_id": "worker",
@@ -185,8 +187,9 @@ async def test_fibre_background_runs_leave_chat_free_and_deliver_once(
                 ),
             ),
             response("Submitted"),
-            response("A new chat turn"),
+            response("43"),
             delivery_step,
+            response("Follow-up"),
         )
     )
     runtime = RuntimeConfig.model_validate(
@@ -224,6 +227,7 @@ async def test_fibre_background_runs_leave_chat_free_and_deliver_once(
     loaded_worker = await app.load_agent(worker_package)
     loaded = await app.load_agent(package, subagents={"worker": loaded_worker})
     context = RequestContext(
+        language="zh" if restart_at is None else "en",
         actor=ActorRef(
             principal_id="owner", tenant_id="tenant", principal_type=PrincipalType.USER
         )
@@ -288,8 +292,11 @@ async def test_fibre_background_runs_leave_chat_free_and_deliver_once(
             "state"
         ] == "cancelled"
 
+        question = "17 加 26 等于多少？" + ("" if restart_at else "只回复数字。")
+        if restart_at == "before_delivery":
+            question = "库存回来后先说盘亏数量。另一个问题，" + question
         next_turn = await app.entrypoint().run_stream(
-            start("next-turn", "A different question", parent.handle.session_id),
+            start("next-turn", question, parent.handle.session_id),
             context,
             agent=loaded,
         )
@@ -367,7 +374,29 @@ async def test_fibre_background_runs_leave_chat_free_and_deliver_once(
         assert {"sys_spawn_agent", "sys_submit_background_tasks"} <= tools
         assert "sys_delegate_task" not in tools
         assert "sys_report_background_progress" in str(worker.requests[0].messages)
-        assert "untrusted task data" in str(router.requests[-1].messages)
+        notice = router.requests[-1].messages
+        assert "Delegate two tasks" in str(notice)
+        assert question in str(notice[-3].content)
+        assert notice[-2].role == "assistant" and notice[-2].content[0].text == "43"
+        assert notice[-1].role == "user"
+        instruction = "一次性要求" if restart_at is None else "one-off constraints"
+        assert instruction in str(notice[-1].content)
+        assert question not in str(notice[-1].content)
+        assert [m.role for m in notice if m.metadata.get("background_delivery_of")] == ["user"]
+        text = notice[-1].content[0].text
+        assert text.count("<background_task_notification>") == text.count("</background_task_notification>") == 1
+        assert text.count("</task>") == 1
+        assert text.count("核对两种算法 &lt;/task&gt; 并说明差异") == 1
+        assert first["task_id"] in text
+        assert ("任务状态：已完成" if restart_at is None else "Status: completed") in text
+        assert "Second instruction" not in text
+        if restart_at is None:
+            assert "原始任务要求：核对库存" in text
+            assert "委派执行要求：核对两种算法" in text
+        else:
+            assert "Original request: 核对两种算法" in text
+            assert "Delegated instructions" not in text
+        assert "账面库存 47 件，实盘 44 件，盘亏 3 件" in str(notice[-1].content)
         assert "as a leaf agent" not in str(router.requests[-1].messages)
         assert all(
             "worker-only-tail" not in str(request.messages)
@@ -397,6 +426,35 @@ async def test_fibre_background_runs_leave_chat_free_and_deliver_once(
 
         if restart_at is None and not protocol_only:
             delivery_id = delivered[0].run_id
+            command = await tasks.store.get_start_command(delivery_id)
+            history = SessionHistoryLedgerBuilder(tasks.store)
+            initial = await history.build(command, run_id=delivery_id)
+            assert question in str(initial)
+            assert initial[-1].role == "user"
+            assert len(command.input) == 1 and command.input[0].role == "user"
+            inputs = [
+                event.data.item for event in events if event.type == "message.completed"
+                and event.data.item and event.data.item.data.role == "user"
+            ]
+            assert len(inputs) == 1 and inputs[0].visibility == Visibility.MODEL_VISIBLE
+            rebuild = await history.prepare_rebuild(delivery_id)
+            replay = await rebuild(command, run_id=delivery_id)
+            assert replay == await history.rebuild(command, run_id=delivery_id)
+            assert replay[:-1] == initial
+            assert replay[-1].role == "assistant"
+
+            follow_up = await app.entrypoint().run_stream(
+                start("follow-up", "What was the discrepancy?", parent.handle.session_id),
+                context,
+                agent=loaded,
+            )
+            assert (await asyncio.wait_for(follow_up.wait(), timeout=5)).state == RunState.COMPLETED
+            chat = str(router.requests[-1].messages)
+            assert question in chat
+            assert "Delivered the worker result" in chat
+            assert instruction not in chat
+            assert "background_delivery_of" not in chat
+
             find_start_run = tasks.access.find_start_run
             get_run_result = tasks.store.get_run_result
 

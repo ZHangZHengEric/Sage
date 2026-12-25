@@ -440,7 +440,7 @@ class AgentLoopEngine:
                 )
             )
             try:
-                if self.automatic_memory_recall:
+                if self.automatic_memory_recall and command.background_delivery_of is None:
                     run, state = await self._run_automatic_memory_recall(
                         run, state, command, context, tool_selection_task
                     )

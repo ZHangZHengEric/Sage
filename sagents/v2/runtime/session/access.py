@@ -258,6 +258,13 @@ class AuthorizedSessionAccess:
             session_id, after_sequence=after_sequence, limit=limit
         )
 
+    async def cached_session_sequences(self, session_contexts: dict[str, RequestContext]) -> dict[str, int]:
+        """Optional authorized hints for idle subscriptions. Never advance a cursor from a hint."""
+        query = getattr(self._session_store, "cached_authorized_sequences", None)
+        if not callable(query):
+            return {}
+        return await query(session_contexts)
+
     async def read_session_event_page(
         self, session_id, context, *, after_sequence=None, before_sequence=None, limit=500,
     ) -> SessionEventPage:

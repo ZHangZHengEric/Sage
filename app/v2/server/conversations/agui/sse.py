@@ -4,7 +4,7 @@ import asyncio
 import json
 from collections.abc import AsyncIterator
 from dataclasses import dataclass, field
-from typing import Any
+from typing import Any, TypeVar
 from time import perf_counter
 
 from sagents.v2.contracts.events import RuntimeEvent, ItemEventData
@@ -274,11 +274,14 @@ async def canonical_agui_sse(
             return
 
 
+_Event = TypeVar("_Event")
+
+
 async def events_with_heartbeats(
-    events: AsyncIterator[RuntimeEvent], *, heartbeat_seconds: float
-) -> AsyncIterator[RuntimeEvent | None]:
+    events: AsyncIterator[_Event], *, heartbeat_seconds: float
+) -> AsyncIterator[_Event | None]:
     iterator = events.__aiter__()
-    async def next_event() -> RuntimeEvent:
+    async def next_event() -> _Event:
         return await anext(iterator)
 
     pending = asyncio.create_task(next_event())

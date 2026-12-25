@@ -2,11 +2,11 @@
 
 from __future__ import annotations
 
-import json
 from hashlib import sha256
+from html import escape
 
 from pydantic import Field
-from sagents.v2.prompt_i18n import prompt_text
+from sagents.v2.prompt_i18n import prompt_language, prompt_text
 from sagents.v2.model.delivery_text import clean_delivery_text
 
 from sagents.v2.contracts.commands import (
@@ -42,6 +42,33 @@ BACKGROUND_TOOLS = (
 BACKGROUND_INVOCATION = "background_delegation"
 _LOGGER = get_logger(__name__)
 PROGRESS_TOOL = "sys_report_background_progress"
+
+
+def _delivery_notice(command: StartRun, task: dict, language: str) -> str:
+    brief = task["brief"].strip()
+    original = (command.config.metadata.get("original_task") or "").strip() or brief
+    zh = prompt_language(language) == "zh"
+    state = task["state"]
+    if zh:
+        state = {"completed": "已完成", "failed": "失败", "waiting_for_user": "等待用户"}.get(state, state)
+    fields = [
+        ("任务ID" if zh else "Task ID", task["task_id"]),
+        ("任务名称" if zh else "Task name", task["title"]),
+        ("任务状态" if zh else "Status", state),
+    ]
+    if task["interaction"] is not None:
+        fields.append(("交互类型" if zh else "Interaction type", task["interaction"]["interaction_type"]))
+    fields.append(("原始任务要求" if zh else "Original request", original))
+    if brief and brief != original:
+        fields.append(("委派执行要求" if zh else "Delegated instructions", brief))
+    fields.append(("执行结果" if zh else "Result", task["summary"][:1200]))
+    separator = "：" if zh else ": "
+    data = "\n".join(f"{label}{separator}{escape(value, quote=False)}" for label, value in fields)
+    return (
+        "<background_task_notification>\n"
+        + prompt_text("fibre_background_delivery", language)
+        + f"\n\n<task>\n{data}\n</task>\n</background_task_notification>"
+    )
 
 
 class BackgroundTaskInstruction(StrictModel):
@@ -460,15 +487,9 @@ class BackgroundTasks:
                 await self.access.get_session(origin.session_id, context)
             ).active_serial_run_id:
                 return
-            task = await self._detail(run, command, origin.session_id, context)
+            task = await self._detail(run, command, origin.session_id, context, include_result=True)
             if not terminal and task["interaction"] is None:
                 return
-            facts = {
-                name: task[name] for name in ("task_id", "title", "state", "summary")
-            }
-            facts["summary"] = facts["summary"][:1200]
-            if task["interaction"] is not None:
-                facts["interaction_type"] = task["interaction"]["interaction_type"]
             trusted_context = context.model_copy(
                 update={
                     "deadline": None,
@@ -483,6 +504,7 @@ class BackgroundTasks:
                     ),
                 }
             )
+            language = source.config.metadata.get("response_language") or context.language
             await submit(
                 origin.run_id,
                 StartRun(
@@ -493,16 +515,9 @@ class BackgroundTasks:
                     background_delivery_of=run.run_id,
                     input=(
                         InputItem(
-                            role="developer",
-                            content=(
-                                TextBlock(
-                                    text=prompt_text(
-                                        "fibre_background_delivery",
-                                        source.config.metadata.get("response_language") or context.language,
-                                    ) + "\n"
-                                    + json.dumps(facts, ensure_ascii=False),
-                                ),
-                            ),
+                            role="user",
+                            metadata={"background_delivery_of": run.run_id},
+                            content=(TextBlock(text=_delivery_notice(command, task, language)),),
                         ),
                     ),
                     config=source.config.model_copy(

@@ -200,6 +200,10 @@ class SessionEventModelProjector:
                 # from ToolResultItemData below instead.
                 if source.role == "tool":
                     continue
+                # The delivery instruction belongs only to its StartRun. Future
+                # turns should see the assistant report, including in the judge.
+                if item.visibility == Visibility.MODEL_VISIBLE and source.metadata.get("background_delivery_of"):
+                    continue
                 projected.append(
                     _ProjectedMessage(
                         message=ModelMessage(
@@ -755,13 +759,19 @@ class SessionHistoryLedgerBuilder:
                 event for event in current_events if event.run_sequence <= through_run_sequence
             )
         current_ledger = self.projector.project(current_events)
-        if not current_ledger:
+        # Run-scoped notices are absent from projected events even when a
+        # checkpoint already contains assistant output. Older notices are not.
+        if not current_ledger or (
+            command.background_delivery_of is not None
+            and any(item.metadata.get("background_delivery_of") for item in command.input)
+            and not any(m.metadata.get("background_delivery_of") for m in current_ledger)
+        ):
             current_ledger = tuple(
                 ModelMessage(
                     role=item.role, content=item.content, metadata=item.metadata
                 )
                 for item in command.input
-            )
+            ) + current_ledger
         return (*base_ledger, *current_ledger)
 
     async def _base_events(self, run: RunSnapshot) -> tuple[RuntimeEvent, ...]:

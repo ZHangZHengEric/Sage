@@ -72,6 +72,28 @@ File downloads snapshot the Run-bound working directory, subject to the export l
 
 `GET /api/agents/{agent_id}/sessions/{session_id}/missing-history-images` returns the unique missing media IDs for legacy WishSeen user images in an authorized Session. It scans up to the initial Session sequence head. Only numeric tenants and `wishseen_w_<32 lowercase hex digits>` sessions are recognized. For matching `workspace_path=projects/w_<id>` Runs, existing feedback files under `user-uploads/feedback` replace matching signed image URLs in the final model request; missing files become a text placeholder. It never downloads signed URLs, follows symlinks, or rewrites canonical history or summary checkpoints.
 
+## Subscribe to Session messages across Runs
+
+Use an Agent API key with `a2a:read`, one `SAGE-TENANT-ID` and the existing Session's `threadId`. The original Run SSE retains its end conditions. This separate connection stays open across suspension and completion for later main Agent replies. Fibre waits for the serial Session to be available before starting a report Run. Subscriptions never approve or resume a waiting Run.
+
+```bash
+curl -N "$SAGE_URL/api/agents/$AGENT_ID/sessions/$SESSION_ID/messages/stream?after_sequence=0" \
+  -H "Authorization: Bearer $SAGE_KEY" -H "SAGE-TENANT-ID: $TENANT_ID"
+```
+
+```text
+id: 72
+data: {"type":"message.completed","event_id":"evt_72","session_id":"work","session_sequence":72,"run_id":"r_report","native_run_id":"r_report","origin_run_id":"request_1","background_delivery":true,"message_id":"item_42","role":"assistant","content":[{"type":"text","text":"44 / 47","mime_type":"text/plain"}],"created_at":"2026-12-25T10:42:13+00:00"}
+```
+
+- `GET /api/agents/{agent_id}/sessions/{session_id}/messages/stream` starts at the current tail by default. Use `after_sequence=0` on first connection to include earlier reports. Set `follow=false` for a finite replay up to the initial snapshot.
+- `GET /api/agents/{agent_id}/sessions/{session_id}/messages?after_sequence=0&limit=64` returns `data.messages`, `next_sequence`, `last_sequence`, `has_more` and `waiting`. The page scans at most 200 events including hidden events. Follow `has_more` even on empty pages. When `waiting=true` a pending report holds the cursor. Retry from `next_sequence` later or use SSE.
+- `GET /api/agents/{agent_id}/sessions/messages/stream?session_id=a&session_id=b&after_sequence=0&after_sequence=0` multiplexes 1 to 32 distinct Sessions for the same Agent and tenant. Omit all positions or supply one per Session. Ordering is per Session. On reconnect keep the list in the same order and reuse the opaque batch cursor. An unauthorized Session rejects the entire batch.
+
+Render only `message.completed`. Public text, image, audio, file and resource_ref blocks retain attachment URIs. Internal child messages, tool traffic, reasoning, diagnostics and uncommitted drafts are excluded. Ordinary replies prefer the caller's Run ID for `run_id`. Reports use a fresh native ID and carry the original request ID in `origin_run_id` when available. Deduplicate by `event_id` and reconcile `message_id` with AG-UI `messageId`.
+
+Idle connections send a heartbeat comment every 15 seconds. Treat `stream.ready` and `stream.cursor` as position updates only. Persist the SSE `id` after processing preceding messages in order. Send it as `Last-Event-ID` on reconnect. It overrides the URL starting point. A single Session resumes strictly after the saved sequence. Reconnect with backoff and tolerate duplicate delivery. A `stream.error` carries no cursor. Resolve authorization failures before retrying. Recovery requires the original Session journal to remain available.
+
 ## Guidance and Skills sync
 
 The ZIP-upload mode of `PUT /api/agents/{agent_id}/guidance` uses multipart `prompt` and `files`, accepts 1–32 complete Skill ZIPs, and validates/reports each item. This upload branch does not require a user identity and must be exposed only to trusted callers; do not confuse it with Bearer Key-protected external Run routes.
@@ -140,6 +162,9 @@ The inventory below follows the registered router source. Jaeger routes depend o
 | `GET` | `/api/agents/{agent_id}/runs/{thread_id}/{run_id}/metrics` | `conversations` |
 | `GET` | `/api/agents/{agent_id}/runs/{thread_id}/{run_id}/recover` | `conversations` |
 | `POST` | `/api/agents/{agent_id}/runs/{thread_id}/{run_id}/reply` | `conversations` |
+| `GET` | `/api/agents/{agent_id}/sessions/messages/stream` | `conversations` |
+| `GET` | `/api/agents/{agent_id}/sessions/{session_id}/messages` | `conversations` |
+| `GET` | `/api/agents/{agent_id}/sessions/{session_id}/messages/stream` | `conversations` |
 | `DELETE` | `/api/agents/{agent_id}/sessions/{session_id}` | `conversations` |
 | `GET` | `/api/agents/{agent_id}/sessions/{session_id}/missing-history-images` | `conversations` |
 | `DELETE` | `/api/agents/{agent_id}/tenant-data` | `conversations` |
