@@ -70,6 +70,8 @@ String toolPresentationCategory(String rawName) {
     'todo_read',
     'goal_submit',
     'plan_submit',
+    'goal_update',
+    'goal_blocked',
     'goal_complete',
     'turn_status',
   }.contains(name)) {
@@ -206,6 +208,18 @@ ToolArgumentPresentation toolArgumentPresentation(
       return _presentation(_firstMeaningfulLine(content), [
         _contentLines(content, language),
       ]);
+    case 'goal_update':
+      final status = arguments['status'];
+      if (status != 'completed' && status != 'blocked') {
+        return const ToolArgumentPresentation();
+      }
+      final blocked = status == 'blocked';
+      return _presentation(
+        localizedToolName(blocked ? 'goal_blocked' : 'goal_complete', language),
+        [_firstText(arguments, [blocked ? 'reason' : 'summary'])],
+      );
+    case 'goal_blocked':
+      return _presentation(_firstText(arguments, const ['reason']), const []);
     case 'goal_complete':
       return _presentation(
         _firstText(arguments, const ['summary', 'content']),
@@ -1393,6 +1407,15 @@ const _toolArgumentOrder = <String, List<String>>{
   'sys_delegate_task': ['tasks', 'task', 'prompt'],
   'sys_submit_background_tasks': ['tasks', 'task', 'prompt'],
   'sys_team_delegate_task': ['tasks', 'task', 'prompt'],
+  'goal_update': [
+    'status',
+    'summary',
+    'reason',
+    'attempted_alternatives',
+    'remaining_work',
+    'resume_conditions',
+  ],
+  'goal_blocked': ['reason', 'remaining_work', 'resume_conditions'],
   'goal_complete': ['summary'],
   'questionnaire_async': ['questions'],
   'turn_status': ['status', 'note'],

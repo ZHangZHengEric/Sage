@@ -1,39 +1,44 @@
 """V1-compatible model-backed completion policies for the V2 runtime."""
 
 from __future__ import annotations
-from sagents.v2.model.recovery_scope import scoped_recovery, reserve_additional_request
-from sagents.v2.contracts.errors import SageV2Error, RuntimeErrorInfo, ErrorCategory
-
-from sagents.v2.context.plugins.summarizer_model.auxiliary import stream_auxiliary_model
 
 import json
 import re
 from html import unescape
 from typing import Any, Literal
+from xml.sax.saxutils import escape
 
 from pydantic import Field
 
-from sagents.v2.contracts.conversation import is_user_request
-from sagents.v2.agent.policy.plugins._shared.continuation_rules import (
-    QuestionnaireRule,
-    BudgetRule,
-    ResponseLimitRule,
-    ExplicitStatusRule,
-    FlowBoundaryRule,
-    LoopRecoveryRule,
-    InspectionProgressRule,
-    LoopCorrectionRule,
-    ToolOrTextRule,
-    ToolOrTextRuleForPendingCalls,
-)
 from sagents.v2.agent.policy.continuation import (
     ContinuationAction,
     ContinuationContext,
     ContinuationDecision,
     InteractionDraft,
 )
-from sagents.v2.agent.policy.plugins.judge.prompts import LEGACY_V1_TASK_COMPLETE_TEMPLATE
+from sagents.v2.agent.policy.plugins._shared.continuation_rules import (
+    BudgetRule,
+    ExplicitStatusRule,
+    FlowBoundaryRule,
+    InspectionProgressRule,
+    LoopCorrectionRule,
+    LoopRecoveryRule,
+    QuestionnaireRule,
+    ResponseLimitRule,
+    ToolOrTextRule,
+    ToolOrTextRuleForPendingCalls,
+)
+from sagents.v2.agent.policy.plugins.judge.evidence import (
+    EvidenceExtractor,
+    tool_evidence,
+)
+from sagents.v2.agent.policy.plugins.judge.prompts import (
+    LEGACY_V1_TASK_COMPLETE_TEMPLATE,
+)
+from sagents.v2.context.plugins.summarizer_model.auxiliary import stream_auxiliary_model
 from sagents.v2.contracts.common import StrictModel, new_id
+from sagents.v2.contracts.conversation import is_user_request
+from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
 from sagents.v2.contracts.items import (
     AudioBlock,
     FileBlock,
@@ -43,19 +48,135 @@ from sagents.v2.contracts.items import (
     TextBlock,
     UsageSummary,
 )
+from sagents.v2.i18n import recovery_payload, tr
 from sagents.v2.model import ModelEventKind, ModelMessage, ModelProvider, ModelRequest
 from sagents.v2.model.media_evidence import media_evidence, media_history_text
 from sagents.v2.model.provider import (
     DEFAULT_AUXILIARY_MODEL_TIMEOUT_SECONDS,
     auxiliary_model_timeout_error,
 )
-from sagents.v2.i18n import recovery_payload, tr
+from sagents.v2.model.recovery_scope import reserve_additional_request, scoped_recovery
 from sagents.v2.prompt_i18n import prompt_language, prompt_text
 
-
-_TOOL_RESULT_PREVIEW_CHARS = 500
+_HISTORY_CHARS = 6_000
+_SKILL_CHECK_CHARS = 2_400
+_MEDIA_HISTORY_CHARS = 2_000
 _TODO_FIELD_MAX_CHARS = 300
 _OPEN_TODO_ALLOWED_DECISIONS = frozenset({"continue", "need_user_input", "blocked"})
+
+
+def _pending_usage(attempts: list[UsageSummary]) -> UsageSummary:
+    # In a Run, failed attempts are recorded separately. Pass the provider's
+    # exact usage through so pricing retains model identity and cache details.
+    if not attempts:
+        return UsageSummary()
+    if len(attempts) == 1:
+        return attempts[0]
+
+    # Standalone callers can retry without a usage recorder. Keep their raw
+    # reports separate rather than merging provider-specific billing fields.
+    costs = [item.cost for item in attempts if item.cost is not None]
+    return UsageSummary(
+        reported=any(item.reported for item in attempts),
+        input_tokens=sum(item.input_tokens for item in attempts),
+        output_tokens=sum(item.output_tokens for item in attempts),
+        cached_input_tokens=sum(item.cached_input_tokens for item in attempts),
+        reasoning_tokens=sum(item.reasoning_tokens for item in attempts),
+        cost=sum(costs) if costs else None,
+        models=tuple(dict.fromkeys(model for item in attempts for model in item.models)),
+        provider_usage={"judge_attempts": [item.provider_usage for item in attempts]},
+    )
+
+
+def _section(name: str, body: str) -> str:
+    return f"<{name}>\n{body}\n</{name}>"
+
+
+def _excerpt(text: str, limit: int) -> str:
+    if len(text) <= limit:
+        return text
+    half = (limit - 7) // 2
+    return text[:half] + " [...] " + text[-half:]
+
+
+_CHECK_HEADING = re.compile(
+    r"\b(acceptance|verification|verify|checklist|completion|deliverables?|delivery|"
+    r"deliver|hand[ -]?off|validation|validate|quality checks?|final checks?|definition of done)\b"
+    r"|验收|交付|核验|完成标准|验证|最终检查|质量检查",
+    re.IGNORECASE,
+)
+
+
+def _skill_checks(segment: str) -> str:
+    """Keep each matching Markdown section through its last child heading."""
+    _, tag, body = segment.partition("<skill_content>")
+    text = unescape(body.partition("</skill_content>")[0]) if tag else segment
+    if not tag and len(text) <= 240:
+        return text
+    checks = []
+    depth = 0
+    fence = ""
+    for line in text.splitlines():
+        if fence:
+            marker = line.strip()
+            if len(marker) >= len(fence) and not marker.strip(fence[0]):
+                fence = ""
+        elif opening := re.match(r"^ {0,3}(~{3,}|`{3,})", line):
+            fence = opening[1]
+        elif heading := re.match(r"^ {0,3}(#{1,6})[ \t]+(.*)", line):
+            level = len(heading[1])
+            if not depth or level <= depth:
+                depth = level if _CHECK_HEADING.search(heading[2]) else 0
+        if depth:
+            checks.append(line)
+    return escape(_excerpt("\n".join(checks).strip(), 1_200))
+
+
+def _share_check_budget(checks: list[str]) -> str:
+    """Share space across active Skills, returning unused space to longer ones."""
+    remaining = _SKILL_CHECK_CHARS - len(checks) + 1
+    if remaining < 16 * len(checks):
+        return _excerpt("\n".join(checks), _SKILL_CHECK_CHARS)
+    excerpts = checks.copy()
+    shortest_first = sorted(range(len(checks)), key=lambda i: len(checks[i]))
+    for position, index in enumerate(shortest_first):
+        limit = remaining // (len(checks) - position)
+        excerpts[index] = _excerpt(checks[index], limit)
+        remaining -= len(excerpts[index])
+    return "\n".join(excerpts)
+
+
+def _system_sections(context: ContinuationContext) -> tuple[str, str, str, str]:
+    """Read provenance from the assembler, never infer boundaries from Skill prose."""
+    text = context.agent_system_requirements
+    layout = context.system_layout
+    if not layout or sum(n for _, n in layout) + len(layout) - 1 != len(text):
+        return text, "", "", ""
+    requirements, goals, summaries, background = [], [], [], []
+    checks = []
+    offset = 0
+    for key, length in layout:
+        segment = text[offset:offset + length]
+        offset += length + 1
+        if key == "context_summary":
+            summaries.append(segment.removeprefix("<conversation_summary>").removesuffix(
+                "</conversation_summary>"
+            ).strip())
+        elif key == "goal_mode":
+            goals.append(segment)
+        elif key == "background_tasks":
+            background.append(segment)
+        elif key.startswith("active_skill:"):
+            if excerpt := _skill_checks(segment):
+                checks.append(excerpt)
+        elif key not in {"sandbox_environment", "available_skills", "runtime_state",
+                          "managed_sessions", "system_reminder_hint", "runtime_context_hint",
+                          "runtime_tool_index"}:
+            requirements.append(segment)
+    if checks:
+        requirements.append(_section("skill_checks", _share_check_budget(checks)))
+    return ("\n".join(requirements), "\n".join(goals),
+            "\n".join(summaries), "\n".join(background))
 
 
 class JudgeVerdict(StrictModel):
@@ -71,6 +192,12 @@ class LLMContinuationJudge:
     The prompt, four decisions, legacy boolean parsing,
     and Todo invariant match V1. Invalid verdicts use bounded private repair. V2
     adapts the result into typed runtime actions and records model usage.
+
+    Optional evidence_extractor(tool_name, local_path, result) is a pure host
+    callback. The path is normalized or empty. Read the result without modifying
+    it. Return a mapping with optional item_id, run_id and flat observed or
+    verification measurements (numbers, booleans or short public identifiers).
+    Explicit identifiers and execution outcomes take precedence.
     """
 
     def __init__(
@@ -78,10 +205,12 @@ class LLMContinuationJudge:
         model: ModelProvider,
         *,
         model_binding: str = "fast",
+        evidence_extractor: EvidenceExtractor | None = None,
         timeout_seconds: float = DEFAULT_AUXILIARY_MODEL_TIMEOUT_SECONDS,
     ) -> None:
         if timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be greater than zero")
+        self.evidence_extractor = evidence_extractor
         self.model = model
         self.model_binding = model_binding
         self.timeout_seconds = float(timeout_seconds)
@@ -102,6 +231,7 @@ class LLMContinuationJudge:
         request = ModelRequest(
             request_id=new_id("continuation_judge"),
             run_id=context.run_id,
+            session_id=context.session_id,
             model_binding=self.model_binding,
             messages=(
                 ModelMessage(role="system", content=(TextBlock(text=instructions),)),
@@ -115,7 +245,7 @@ class LLMContinuationJudge:
             },
         )
         original = request
-        usage = UsageSummary()
+        pending: list[UsageSummary] = []
         from sagents.v2.model.recovery_scope import current_recovery_scope
         scope = current_recovery_scope()
         limit = scope.config.argument_repairs if scope else 2
@@ -132,13 +262,9 @@ class LLMContinuationJudge:
                     completed = event.response
             reason = "Judge returned an invalid structured verdict"
             if completed is not None:
-                usage = usage.model_copy(update={
-                    "reported": usage.reported or completed.usage.reported,
-                    "input_tokens": usage.input_tokens + completed.usage.input_tokens,
-                    "output_tokens": usage.output_tokens + completed.usage.output_tokens,
-                    "cached_input_tokens": usage.cached_input_tokens + completed.usage.cached_input_tokens,
-                    "reasoning_tokens": usage.reasoning_tokens + completed.usage.reasoning_tokens,
-                })
+                pending.append(completed.usage)
+            usage = _pending_usage(pending)
+            if completed is not None:
                 try:
                     result = self._parse_json(completed.text.strip() or completed.reasoning.strip())
                 except (TypeError, ValueError):
@@ -154,15 +280,21 @@ class LLMContinuationJudge:
                 await scope.record_failed_usage(completed.usage)
                 # These failed verdicts are already durable usage; a later
                 # successful decision must not count them a second time.
-                usage = UsageSummary()
+                pending.clear()
             if attempt == limit:
                 raise SageV2Error(error)
             await reserve_additional_request("arguments", purpose="judge_schema", error=error)
-            request = original.model_copy(update={"request_id": new_id("judge_repair"),
-                "messages": (*original.messages, ModelMessage(role="user", content=(TextBlock(text=
-                    'Return one JSON object with decision (continue, completed, need_user_input, or blocked) and reason. '
-                    'Judge only the supplied evidence; do not execute the task or invent missing results.'),),
-                    metadata={"inference_view_only": True, "runtime_continuation_guidance": True})),
+            correction = (
+                "\n\nReturn one JSON object with decision (continue, completed, "
+                "need_user_input, or blocked) and reason. Judge only the supplied "
+                "evidence; do not execute the task or invent missing results."
+            )
+            request = original.model_copy(update={
+                "request_id": new_id("judge_repair"),
+                "messages": (
+                    original.messages[0],
+                    ModelMessage(role="user", content=(TextBlock(text=judge_input + correction),)),
+                ),
             })
         raise AssertionError("unreachable Judge recovery state")
 
@@ -175,8 +307,28 @@ class LLMContinuationJudge:
 
     def _judge_input(self, context: ContinuationContext) -> tuple[str, bool]:
         language = prompt_language(context.language)
-        messages = self._recent_request_trace(context.ledger)
-        trace = self._format_messages(messages, language=language)
+        view = context.projected_messages
+        requirements, goal, summary, background = _system_sections(context)
+        history = context.ledger if view is None else view
+        messages = self._recent_request_trace(history)
+        previous = history[:len(history) - len(messages)]
+        canonical = self._recent_request_trace(context.ledger) if context.ledger else messages
+        requests = [
+            self._request_text(m, language) for m in canonical if self._is_request(m)
+        ]
+        # A summary may cover a failed result. Derive compact outcomes from
+        # the current task in the windowed ledger, never from summary prose.
+        trace = tool_evidence(canonical, extractor=self.evidence_extractor)
+        receipts = []
+        for message in messages:
+            if message.role != "assistant":
+                continue
+            if receipt := media_history_text(message.metadata):
+                receipts.append(receipt)
+                if message.tool_calls:
+                    receipts.append(self._content_text(message, language=language))
+        if receipts:
+            trace += "\n" + _excerpt("\n".join(receipts), _MEDIA_HISTORY_CHARS)
         # Client video reads take place inside a model turn, outside the tool ledger.
         evidence = media_evidence(context.response.provider_metadata)
         if evidence:
@@ -189,97 +341,129 @@ class LLMContinuationJudge:
                 "Do not infer a missing read from absent replay bytes or notes.\n"
                 + json.dumps(evidence, ensure_ascii=False, allow_nan=False)
             )
-        todo_plan, has_open_todo = self._todo_plan(messages)
-        if todo_plan:
-            trace = f"{todo_plan}\n\n{trace}"
-        judge_messages = (
-            "<agent_system_requirements>\n"
-            f"{prompt_text('judge_reference', language)}\n"
-            f"{context.agent_system_requirements.strip()}\n"
-            "</agent_system_requirements>\n\n"
-            "<available_tools>\n"
-            f"{json.dumps(list(context.available_tools), ensure_ascii=False)}\n"
-            "</available_tools>\n\n"
-            f"{trace}"
+        # A compressed-away todo_write still governs completion.
+        todo_plan, has_open_todo = self._todo_plan(canonical)
+        task = [_section("user_request", escape(text)) for text in requests]
+        if goal:
+            task.append(goal)
+        agent = [_section(
+            "agent_system_requirements", prompt_text("judge_reference", language) + "\n" + requirements
+        )]
+        # The unchanged judge instructions check availability of mandated
+        # interaction tools. Do not resend the entire tool catalog.
+        referenced = set(re.findall(r"[a-zA-Z][a-zA-Z0-9_]*", requirements))
+        relevant = [name for name in context.available_tools if name in referenced]
+        if relevant:
+            agent.append(_section("available_tools", json.dumps(relevant, ensure_ascii=False)))
+        earlier = self._earlier_replies(canonical, context.response.text, language)
+        history_text = self._history(
+            previous, summary, language, budget=_HISTORY_CHARS - len(earlier)
         )
-        return judge_messages, has_open_todo
+        sections = [
+            _section("agent_context", "\n".join(agent)),
+            _section("task", "\n".join(task)),
+            _section("history_summary", escape(history_text)),
+            earlier,
+            _section("execution_trace", escape(trace)),
+            _section("task_state", "\n".join(filter(None, (todo_plan, background)))),
+            _section("latest_assistant_response", escape(_redact_base64_data_urls(context.response.text))),
+        ]
+        return "\n\n".join(filter(None, sections)), has_open_todo
 
     @staticmethod
+    def _is_request(message: ModelMessage) -> bool:
+        return (is_user_request(message)
+                and not message.metadata.get("source_tool_call_id")
+                and not message.metadata.get("hidden_from_chat"))
+
+    @classmethod
+    def _request_text(cls, message: ModelMessage, language: str) -> str:
+        text = cls._content_text(message, language=language)
+        if message.metadata.get("runtime_context_injected"):
+            _, marker, user = text.partition("</runtime_context>\n\n<user_request>\n")
+            if marker:
+                return user.removesuffix("\n</user_request>")
+        return text
+
+    @classmethod
     def _recent_request_trace(
-        messages: tuple[ModelMessage, ...],
+        cls, messages: tuple[ModelMessage, ...],
     ) -> tuple[ModelMessage, ...]:
         last_user_index = None
         for index, message in enumerate(messages):
-            if is_user_request(message):
+            if cls._is_request(message) and (
+                last_user_index is None or not message.metadata.get("steer_id")
+            ):
                 last_user_index = index
         selected = (
             messages[last_user_index:] if last_user_index is not None else messages
         )
-        # Trace formatting retains the latest user turn and bounds display rows
-        # by explicit characters; API feedback governs context recovery.
+        # Steering refines the current request without starting another task.
         return tuple(selected)
 
     @classmethod
-    def _format_messages(
-        cls, messages: tuple[ModelMessage, ...], *, language: str = "en"
+    def _earlier_replies(
+        cls, messages: tuple[ModelMessage, ...], latest: str, language: str
     ) -> str:
-        lines: list[str] = []
-        tool_call_names: dict[str, str] = {}
-        last_assistant_text_index = None
-        for index, message in enumerate(messages):
-            if (
-                message.role == "assistant"
-                and not message.tool_calls
-                and cls._content_text(message, language=language).strip()
-            ):
-                last_assistant_text_index = index
-
-        for index, message in enumerate(messages):
-            if message.role == "assistant" and (receipt := media_history_text(message.metadata)):
-                lines.append("assistant: " + receipt)
-                # A tool call can accompany an observation about the preceding media.
-                if message.tool_calls and (observed := cls._content_text(message, language=language).strip()):
-                    lines.append("assistant: " + observed[:2000])
-            if message.tool_calls:
-                names = []
-                for call in message.tool_calls:
-                    names.append(call.name)
-                    tool_call_names[call.tool_call_id] = call.name
-                lines.append(
-                    "assistant: ["
-                    + prompt_text("judge_tools", language)
-                    + " "
-                    + ", ".join(names)
-                    + "]"
-                )
-                continue
-            if message.role == "tool":
-                tool_name = tool_call_names.get(message.tool_call_id or "") or (
-                    message.tool_call_id or "unknown"
-                )
-                preview = cls._content_text(message, language=language).strip()
-                if len(preview) > _TOOL_RESULT_PREVIEW_CHARS:
-                    preview = (
-                        preview[:_TOOL_RESULT_PREVIEW_CHARS]
-                        + "\n...["
-                        + prompt_text("judge_tool_truncated", language)
-                        + " "
-                        + str(len(preview))
-                        + "]"
-                    )
-                lines.append(
-                    f"tool: [{prompt_text('judge_result', language, name=tool_name)}: {preview or prompt_text('judge_empty', language)}]"
-                )
+        # An earlier reply may have been rejected by continuation policy. Never
+        # mix it with receipts or use it as the candidate final response.
+        excerpts = []
+        latest = _redact_base64_data_urls(latest).strip()
+        for message in reversed(messages):
+            if cls._is_request(message):
+                break  # Do not revive a draft superseded by user steering.
+            if (message.role != "assistant" or message.tool_calls
+                    or message.metadata.get("hidden_from_chat")
+                    or message.metadata.get("runtime_continuation_guidance")):
                 continue
             text = cls._content_text(message, language=language).strip()
-            if not text:
+            if text and text != latest:
+                excerpts.append(text)
+                if len(excerpts) == 2:
+                    break
+        if not excerpts:
+            return ""
+        limit = 1_400 // len(excerpts)
+        context = "\n".join(_excerpt(escape(text), limit) for text in reversed(excerpts))
+        return _section("earlier_assistant_responses", _section("context_only", context))
+
+    @classmethod
+    def _history(
+        cls, messages: tuple[ModelMessage, ...], summary: str, language: str, *,
+        budget: int = _HISTORY_CHARS,
+    ) -> str:
+        """Keep recent closed user/answer pairs within the projected history."""
+        pairs = []
+        users: list[str] = []
+        answer = ""
+        for message in messages:
+            if message.metadata.get("runtime_continuation_guidance"):
+                answer = ""
                 continue
-            if index != last_assistant_text_index and len(text) > 2_000:
-                text = text[:2_000] + (
-                    f"\n...[{prompt_text('judge_truncated', language)} {len(text)}]"
-                )
-            lines.append(f"{message.role}: {text}")
-        return "\n\n".join(lines)
+            if cls._is_request(message):
+                if not message.metadata.get("steer_id"):
+                    if users and answer:
+                        pairs.append((users, answer))
+                    users = []
+                users.append(cls._request_text(message, language))
+                answer = ""
+            elif message.role == "assistant" and not message.metadata.get("hidden_from_chat"):
+                # A tool call invalidates any earlier progress-only text.
+                answer = "" if message.tool_calls else cls._content_text(message, language=language)
+        if users and answer:
+            pairs.append((users, answer))
+        summary = _excerpt(summary, budget // 2 if pairs else budget)
+        remaining = budget - len(summary)
+        recent = []
+        for questions, reply in reversed(pairs):
+            if remaining < 200:
+                break
+            limit = min(1_500, (remaining - 24) // 2)
+            request = _excerpt("\n".join(questions), limit)
+            pair = f"user: {request}\nassistant: {_excerpt(reply, limit)}"
+            recent.append(pair)
+            remaining -= len(pair) + 1
+        return "\n".join(filter(None, (summary, *reversed(recent))))
 
     @staticmethod
     def _content_text(message: ModelMessage, *, language: str = "en") -> str:
@@ -289,7 +473,7 @@ class LLMContinuationJudge:
                 parts.append(_redact_base64_data_urls(block.text))
             elif isinstance(block, JsonBlock):
                 parts.append(
-                    json.dumps(block.value, ensure_ascii=False, sort_keys=True)
+                    _redact_base64_data_urls(json.dumps(block.value, ensure_ascii=False, sort_keys=True))
                 )
             elif isinstance(block, ImageBlock):
                 parts.append(prompt_text("attachment_image", language))
@@ -320,13 +504,14 @@ class LLMContinuationJudge:
                 latest_tasks = [value for value in tasks if isinstance(value, dict)]
         if not latest_tasks:
             return "", False
-        if not any(cls._todo_status(value) != "completed" for value in latest_tasks):
-            return "", False
+        pending = [task for task in latest_tasks if cls._todo_status(task) != "completed"]
         compact = []
-        for task in latest_tasks:
+        # Keep the hard gate independent of how many descriptions fit.
+        remaining = 2_000
+        for task in sorted(pending, key=lambda item: cls._todo_status(item) != "in_progress"):
             item = {
                 "id": cls._bounded_todo_field(task.get("id")),
-                "status": cls._todo_status(task),
+                "status": cls._bounded_todo_field(cls._todo_status(task)),
                 "content": cls._bounded_todo_field(
                     task.get("content") or task.get("name") or task.get("title")
                 ),
@@ -334,17 +519,24 @@ class LLMContinuationJudge:
             conclusion = cls._bounded_todo_field(task.get("conclusion"))
             if conclusion:
                 item["conclusion"] = conclusion
+            size = len(json.dumps(item, ensure_ascii=False))
+            if size > remaining:
+                break
             compact.append(item)
+            remaining -= size
         payload = {
             "source": "latest_todo_write_result",
             "authoritative": True,
+            "completed_count": len(latest_tasks) - len(pending),
+            "open_count": len(pending),
+            "omitted_open_count": len(pending) - len(compact),
             "tasks": compact,
         }
         return (
             "<current_todo_plan>\n"
-            + json.dumps(payload, ensure_ascii=False, indent=2)
+            + escape(json.dumps(payload, ensure_ascii=False, separators=(",", ":")))
             + "\n</current_todo_plan>",
-            True,
+            bool(pending),
         )
 
     @classmethod

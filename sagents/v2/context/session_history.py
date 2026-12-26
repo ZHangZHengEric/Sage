@@ -211,6 +211,9 @@ class SessionEventModelProjector:
                             content=source.content,
                             metadata={
                                 **source.metadata,
+                                **({"hidden_from_chat": True} if source.role == "assistant" and (
+                                    item.visibility != Visibility.PUBLIC or data.display_in_conversation is False
+                                ) else {}),
                                 **self._metadata(event, item.item_id),
                             },
                             provider_state=source.provider_state,
@@ -270,6 +273,9 @@ class SessionEventModelProjector:
                             content=content,
                             metadata={
                                 **source.metadata,
+                                "runtime_tool_status": (
+                                    ItemStatus.FAILED.value if source.error is not None else item.status.value
+                                ),
                                 **self._metadata(event, item.item_id),
                             },
                         ),

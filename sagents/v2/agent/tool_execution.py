@@ -87,4 +87,7 @@ async def _execute_tool_and_capture_result(
             content=(TextBlock(text=error_diagnostic_message(localized)),),
             error=localized,
         )
-    return run, result
+    # Keep the dispatched contract with the receipt, even when a later step
+    # selects a different catalog or restores the ledger from storage.
+    metadata = {**result.metadata, "runtime_side_effect_level": definition.side_effect_level.value}
+    return run, result.model_copy(update={"metadata": metadata})

@@ -263,6 +263,15 @@ class DefaultContextAssembler:
             source_messages=ledger,
         )
 
+    async def restore_response_history(
+        self, command: StartRun, ledger: tuple[ModelMessage, ...], *, run_id: str
+    ) -> tuple[ModelMessage, ...]:
+        """Restore an interrupted response's retained history without new compression."""
+        projection = await self._project_context(
+            command, ledger, run_id=run_id, history_only=True, observe=False,
+        )
+        return tuple(m for m in projection.messages if m.role not in {"system", "developer"})
+
     async def restore_history_search(
         self, command: StartRun, ledger: tuple[ModelMessage, ...], *, run_id: str
     ) -> None:
@@ -325,6 +334,7 @@ class DefaultContextAssembler:
         *,
         run_id: str | None,
         history_only: bool = False,
+        observe: bool = True,
         media_capabilities: ModelCapabilities | None = None,
         run_snapshot: RunSnapshot | None = None,
     ) -> ContextProjection:
@@ -395,6 +405,11 @@ class DefaultContextAssembler:
                         "context_segment_ids": tuple(
                             segment.segment_id for segment in selected
                         ),
+                        # Keep provenance when a single system block combines
+                        # several providers. Consumers need not parse Skill text.
+                        "context_segment_lengths": tuple(
+                            len(segment.content.rstrip()) for segment in selected
+                        ),
                         "cache_segment": stability.value,
                         "sensitive": any(segment.sensitive for segment in selected),
                     },
@@ -455,7 +470,7 @@ class DefaultContextAssembler:
             ),
             session_id=run.session_id
             if run is not None
-            else run_id or command.agent_id,
+            else command.session_id or run_id or command.agent_id,
             run_id=run_id or command.agent_id,
             source_sequence=run.base_session_sequence if run is not None else 0,
             canonical_messages=canonical,
@@ -502,7 +517,8 @@ class DefaultContextAssembler:
                 ),
             })
         if history_only:
-            await self._observe_projection(run_id, run, projection, source_ledger)
+            if observe:
+                await self._observe_projection(run_id, run, projection, source_ledger)
             return projection
         self._compression_requested.pop(run_id, None)
         view = self._deduplicate_submission_images(

@@ -3311,8 +3311,25 @@ async def test_plan_mode_is_a_read_only_run_contract(tmp_path):
 
 
 @pytest.mark.asyncio
+async def test_goal_tools_migrate_in_saved_desktop_settings(tmp_path):
+    from app.v2.desktop.backend.catalog import JsonDesktopCatalogStore
+
+    catalog = JsonDesktopCatalogStore(tmp_path / "catalog.json")
+    await catalog.initialize_user("user_1")
+    agent = await catalog.get_agent("sage", "user_1")
+    assert agent is not None
+    tools = ["file_read", "goal_submit", "goal_complete", "goal_blocked", "goal_update"]
+    config = {**agent.config, "availableTools": tools}
+    await catalog.save_agent(agent.model_copy(update={"config": config}))
+    await catalog.initialize_user("user_1")
+    restored = await catalog.get_agent("sage", "user_1")
+    assert restored is not None
+    assert restored.config["availableTools"] == ["file_read", "goal_submit", "goal_update"]
+
+
+@pytest.mark.asyncio
 @pytest.mark.timeout(60)
-async def test_goal_mode_requires_goal_complete_after_rechecking(tmp_path):
+async def test_goal_mode_requires_goal_update_after_rechecking(tmp_path):
     from tests.app.v2.desktop.sdk_fixture import desktop, execute
 
     def assert_active_goal(request):
@@ -3331,7 +3348,7 @@ async def test_goal_mode_requires_goal_complete_after_rechecking(tmp_path):
 
             result_message = next(
                 message for message in request.messages
-                if message.role == "tool" and message.tool_call_id == "goal_complete_call"
+                if message.role == "tool" and message.tool_call_id == "goal_update_call"
             )
             result = result_message.content[0].value
             assert result["status"] == "completed"
@@ -3386,14 +3403,20 @@ async def test_goal_mode_requires_goal_complete_after_rechecking(tmp_path):
                     ModelStreamEvent(
                         kind=ModelEventKind.COMPLETED,
                         response=ModelResponse(
-                            response_id="goal_complete_response",
-                            text="所有验收标准均已通过代码级验证。调用 goal_complete。",
+                            response_id="goal_update_response",
+                            text="所有验收标准均已通过代码级验证。调用 goal_update。",
                             tool_calls=(
                                 ModelToolCall(
-                                    tool_call_id="goal_complete_call",
-                                    name="goal_complete",
+                                    tool_call_id="goal_update_call",
+                                    name="goal_update",
                                     arguments={
-                                        "summary": "All acceptance checks pass."
+                                        "status": "completed",
+                                        "summary": "All acceptance checks pass.",
+                                        "reason": None,
+                                        "attempted_alternatives": None,
+                                        "remaining_work": None,
+                                        "resume_conditions": None,
+                                        "session_id": None,
                                     },
                                 ),
                             ),
@@ -3425,7 +3448,7 @@ async def test_goal_mode_requires_goal_complete_after_rechecking(tmp_path):
         decisions = [cast(ContinuationEventData, event.data).reason_code for event in events if event.type == "continuation.decided"]
         assert decisions == ["tool.pending", "goal.incomplete", "goal.explanation_required", "goal.complete"]
         assert decisions[-2:] == ["goal.explanation_required", "goal.complete"]
-        assert sum(event.type == "tool.call.succeeded" and cast(ToolEventData, event.data).tool_name == "goal_complete" for event in events) == 1
+        assert sum(event.type == "tool.call.succeeded" and cast(ToolEventData, event.data).tool_name == "goal_update" for event in events) == 1
         assert len(model.requests) == 4
     finally:
         await service.close()
@@ -3450,8 +3473,12 @@ async def test_goal_survives_repeated_questionnaires_and_service_restart(tmp_pat
             steps.append(step(ModelToolCall(tool_call_id=f"question_{round_number}", name="questionnaire_async", arguments={
                 "questions": [{"id": "style", "type": "text", "title": "Which style?"}]}), assertion=active_goal))
         else:
-            steps.extend((step(assertion=active_goal), step(ModelToolCall(tool_call_id="complete", name="goal_complete",
-                arguments={"summary": "Persistence verified."}), text="Persistence verified.", assertion=active_goal), step()))
+            steps.extend((step(assertion=active_goal), step(ModelToolCall(tool_call_id="complete", name="goal_update",
+                arguments={
+                    "status": "completed", "summary": "Persistence verified.",
+                    "reason": None, "attempted_alternatives": None,
+                    "remaining_work": None, "resume_conditions": None, "session_id": None,
+                }), text="Persistence verified.", assertion=active_goal), step()))
         service, _, _ = desktop(tmp_path, model=ScriptedModelProvider(tuple(steps)))
         try:
             await service.list_agents("user_1")
@@ -3486,7 +3513,11 @@ async def test_confirmed_plan_becomes_the_goal_system_context(tmp_path, rebuild_
         assert "<source>plan</source>" in str(request.messages)
         assert "Update the implementation" in str(request.messages)
     remaining = (step(text="The approved Plan has been saved."),
-        step(ModelToolCall(tool_call_id="goal_complete", name="goal_complete", arguments={"summary": "The plan and checks passed."}),
+        step(ModelToolCall(tool_call_id="goal_update", name="goal_update", arguments={
+                    "status": "completed", "summary": "The plan and checks passed.",
+                    "reason": None, "attempted_alternatives": None,
+                    "remaining_work": None, "resume_conditions": None, "session_id": None,
+                }),
             text="The confirmed plan was executed and verified.", assertion=confirmed), step(text="Checks passed."))
     first = step(ModelToolCall(tool_call_id="submit_plan", name="goal_submit", arguments={"content": content}))
     service, _, _ = desktop(tmp_path, model=ScriptedModelProvider((first, *remaining)))
@@ -3508,7 +3539,7 @@ async def test_confirmed_plan_becomes_the_goal_system_context(tmp_path, rebuild_
             messages=[RunMessage(role="user", text="Execute it")], invocation_mode="goal", approval_mode="auto_approve"))
         assert goal.state.value == "completed"
         names = [cast(ToolEventData, event.data).tool_name for event in await service.session_store.read_events(goal.run_id) if event.type == "tool.call.succeeded"]
-        assert "goal_complete" in names
+        assert "goal_update" in names
         assert "goal_submit" not in names
     finally:
         await service.close()

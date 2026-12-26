@@ -833,6 +833,7 @@ async def test_tool_selection_preparation_runs_in_parallel_with_memory_recall():
 
     class CoordinatedSelection(RecentToolSelectionPolicy):
         async def prepare(self, context):
+            assert context.session_id == handle.session_id
             selection_started.set()
             await asyncio.wait_for(recall_started.wait(), timeout=1)
             await super().prepare(context)
@@ -1409,7 +1410,56 @@ async def test_recovery_questionnaire_uses_run_response_language():
 
 
 @pytest.mark.asyncio
+async def test_judge_receives_the_same_reduced_trace_as_the_answering_model():
+    from sagents.v2.context import ContextProjection, DefaultContextAssembler
+
+    class Reducer:
+        calls = 0
+
+        async def reduce(self, messages, budget=None, *, scope=None):
+            self.calls += 1
+            if not any(item.role == "tool" for item in messages):
+                return ContextProjection(messages=messages, source_message_count=len(messages))
+            summary = ModelMessage(
+                role="system", metadata={"context_summary": True},
+                content=(TextBlock(text="<conversation_summary>Read confirmed</conversation_summary>"),),
+            )
+            return ContextProjection(
+                messages=(summary, messages[0]), source_message_count=len(messages),
+                historical_messages=messages[1:],
+            )
+
+    reducer = Reducer()
+    model = ScriptedModelProvider((
+        ScriptedModelStep(events=(completed(calls=(tool_call(),)),)),
+        ScriptedModelStep(events=(completed("Delivered."),)),
+    ))
+    judge = ScriptedModelProvider((ScriptedModelStep(events=(
+        completed('{"decision":"completed","reason":"Verified"}'),
+    )),))
+    runtime, handle, loop, _ = await setup_loop(
+        model, context_assembler=DefaultContextAssembler(reducer=reducer),
+        continuation_policy=LLMJudgeContinuationPolicy(LLMContinuationJudge(cast(ModelProvider, judge))),
+    )
+    result = await loop.execute(handle.run_id, CONTEXT)
+    assert result.state == RunState.COMPLETED
+    assert reducer.calls == len(model.requests) == 2
+    assert len(judge.requests) == 1
+    system, user = judge.requests[0].messages
+    assert (system.role, user.role) == ("system", "user")
+    body = user.content[0].text
+    assert "<history_summary>\nRead confirmed\n</history_summary>" in body
+    assert body.count("do task") == body.count("Delivered.") == 1
+    assert "tool:" not in body
+
+
+@pytest.mark.asyncio
 async def test_judge_usage_and_metadata_are_committed_to_run_events():
+    judge_usage = UsageSummary(
+        reported=True, input_tokens=13, output_tokens=4, cached_input_tokens=3,
+        reasoning_tokens=2, cost=0.125, models=("judge-model",),
+        provider_usage={"input_tokens_details": {"cache_write_tokens": 8}, "cost": 0.125},
+    )
     model = ScriptedModelProvider(
         (ScriptedModelStep(events=(completed("The report is ready."),)),)
     )
@@ -1423,7 +1473,7 @@ async def test_judge_usage_and_metadata_are_committed_to_run_events():
                             response_id="judge_response",
                             text='{"decision":"completed","reason":"Verified"}',
                             finish_reason="stop",
-                            usage=UsageSummary(input_tokens=13, output_tokens=4),
+                            usage=judge_usage,
                         ),
                     ),
                 )
@@ -1443,6 +1493,7 @@ async def test_judge_usage_and_metadata_are_committed_to_run_events():
 
     assert result.state == RunState.COMPLETED
     assert cast(ContinuationEventData, decision.data).reason_code == "judge.completed"
+    assert judge.requests[0].session_id == model.requests[0].session_id == handle.session_id
     assert cast(ContinuationEventData, decision.data).details == {
         "policy": "llm_judge",
         "implementation": "v1",
@@ -1451,6 +1502,7 @@ async def test_judge_usage_and_metadata_are_committed_to_run_events():
         (5, 2),
         (13, 4),
     ]
+    assert usage[-1] == judge_usage
 
 
 @pytest.mark.parametrize("verdict", ["need_user_input", "blocked", "questionnaire"])
@@ -1630,6 +1682,7 @@ async def test_judge_continue_persists_model_only_guidance(monkeypatch):
     assert result.state == RunState.COMPLETED
     assert len(executor.calls) == 1
     assert len(judge.requests) == 2
+    assert all(request.session_id == handle.session_id for request in judge.requests)
     from sagents.v2.contracts.events import ItemEventData
     from sagents.v2.contracts.items import Visibility
     from sagents.v2.context.session_history import SessionEventModelProjector
@@ -1998,6 +2051,8 @@ async def test_write_tool_suspends_before_dispatch_and_approval_resumes_once():
     completed_run = await loop.resume(handle.run_id, CONTEXT)
 
     assert completed_run.state == RunState.COMPLETED
+    receipt = next(m for m in model.requests[-1].messages if m.role == "tool")
+    assert receipt.metadata["runtime_side_effect_level"] == "write"
     assert len(executor.calls) == 1
     types = [
         event.type for event in await runtime.session_store.read_events(handle.run_id)

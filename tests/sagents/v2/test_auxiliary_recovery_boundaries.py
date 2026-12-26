@@ -44,6 +44,16 @@ def model(*outputs):
     )
 
 
+async def test_memory_learning_uses_the_source_session():
+    from sagents.v2.memory.plugins.semantic.learning_model import stream_learning_model
+    from tests.sagents.v2.test_managed_memory_sqlite import SOURCE
+
+    provider = model(("{}", "stop"))
+    await stream_learning_model(provider, SOURCE, "instructions", "evidence", {"type": "object"})
+    assert provider.requests[0].session_id == SOURCE.session_id
+    assert provider.requests[0].run_id == SOURCE.run_id
+
+
 async def no_wait(self, seconds):
     if self.check:
         await self.check()

@@ -1,11 +1,8 @@
 from __future__ import annotations
 
-from typing import Any, cast
-
-from sagents.v2.model.provider import ModelProvider
-
 import asyncio
 import json
+from typing import Any, cast
 
 import pytest
 
@@ -20,9 +17,11 @@ from sagents.v2.agent.policy import (
     LLMJudgeContinuationPolicy,
 )
 from sagents.v2.agent.policy.plugins.continuation import CompositeContinuationPolicy
-from sagents.v2.agent.policy.plugins.judge.prompts import LEGACY_V1_TASK_COMPLETE_TEMPLATE
-from sagents.v2.contracts.items import JsonBlock, TextBlock, UsageSummary
+from sagents.v2.agent.policy.plugins.judge.prompts import (
+    LEGACY_V1_TASK_COMPLETE_TEMPLATE,
+)
 from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
+from sagents.v2.contracts.items import JsonBlock, TextBlock, UsageSummary
 from sagents.v2.model import (
     ModelEventKind,
     ModelMessage,
@@ -30,6 +29,7 @@ from sagents.v2.model import (
     ModelStreamEvent,
     ModelToolCall,
 )
+from sagents.v2.model.provider import ModelProvider
 from sagents.v2.testing.plugins.scripted_model import (
     ScriptedModelProvider,
     ScriptedModelStep,
@@ -122,7 +122,7 @@ async def test_llm_judge_uses_v1_prompt_contract_and_reports_usage():
         assert "Apply the Todo invariant first" in prompt
         assert "Create the report." in prompt
         assert "Create files only after verification." in prompt
-        assert '["file_write", "todo_write"]' in prompt
+        assert "<available_tools>" not in request.messages[1].content[0].text
         assert "confidence" not in prompt
 
     model = ScriptedModelProvider(
@@ -336,6 +336,42 @@ async def test_llm_judge_repeated_plain_text_requests_recovery_guidance():
 
 
 @pytest.mark.asyncio
+async def test_judge_repair_preserves_unrecorded_billing_and_excludes_recorded_attempts():
+    from sagents.v2.model.recovery_scope import RecoveryScope, recovery_scope
+
+    first = UsageSummary(
+        reported=True, input_tokens=7, output_tokens=1, models=("judge-a",),
+        cost=0.25, provider_usage={"cache_creation_input_tokens": 4},
+    )
+    second = UsageSummary(
+        reported=True, input_tokens=11, output_tokens=2, models=("judge-b",),
+        cost=0.5, provider_usage={"cached_tokens": 3}, cached_input_tokens=3,
+    )
+
+    async def decide():
+        model = ScriptedModelProvider((
+            _judge_step("invalid", usage=first),
+            _judge_step("completed", usage=second),
+        ))
+        return await LLMContinuationJudge(cast(ModelProvider, model)).decide(_context())
+
+    usage = (await decide()).usage
+    assert usage.models == ("judge-a", "judge-b")
+    assert usage.cost == 0.75
+    assert (usage.input_tokens, usage.cached_input_tokens, usage.output_tokens) == (18, 3, 3)
+    assert usage.provider_usage["judge_attempts"] == [first.provider_usage, second.provider_usage]
+
+    recorded = []
+
+    async def record(usage):
+        recorded.append(usage)
+
+    with recovery_scope(RecoveryScope(record_failed_usage=record)):
+        assert (await decide()).usage == second
+    assert recorded == [first]
+
+
+@pytest.mark.asyncio
 async def test_llm_judge_invalid_output_stops_after_bounded_repairs():
     invalid = ScriptedModelStep(
         events=(
@@ -358,6 +394,11 @@ async def test_llm_judge_invalid_output_stops_after_bounded_repairs():
     assert caught.value.info.code == "model.structured_output_invalid"
     assert caught.value.info.metadata["usage"]["input_tokens"] == 9
     assert len(model.requests) == 3
+    for index, request in enumerate(model.requests):
+        assert [message.role for message in request.messages] == ["system", "user"]
+        text = request.messages[1].content[0].text
+        assert text.count("<latest_assistant_response>") == 1
+        assert text.count("Return one JSON object with decision") == int(index > 0)
 
 
 @pytest.mark.asyncio
@@ -598,3 +639,516 @@ async def test_inline_questionnaire_completes_without_interaction(policy_type, t
     assert decision.interaction is None
     assert decision.metadata["awaiting_user_input"] is True
     assert model.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("goal", [False, True])
+async def test_judge_consumes_projected_history_and_preserves_canonical_task_and_todo(goal):
+    from sagents.v2.agent.engine import AgentLoopEngine
+    from sagents.v2.context import (
+        ContextSegment,
+        ContextStability,
+        DefaultContextAssembler,
+        StaticContextProvider,
+    )
+    from tests.sagents.v2.test_context_pipeline_matrix import command
+
+    def msg(role, text, **kwargs):
+        return ModelMessage(role=role, content=(TextBlock(text=text),), **kwargs)
+
+    class Reducer:
+        calls = 0
+
+        async def reduce(self, messages, budget=None, *, scope=None):
+            from sagents.v2.context import ContextProjection
+
+            self.calls += 1
+            systems = tuple(m for m in messages if m.role == "system")
+            summary = msg("system", "<conversation_summary>Prior work</conversation_summary>",
+                          metadata={"context_summary": True})
+            return ContextProjection(
+                messages=(*systems, summary, *messages[-3:]), source_message_count=len(messages)
+            )
+
+    reducer = Reducer()
+    sections = [
+        ("agent_instructions", "Review every clip"),
+        ("available_skills", "unused catalog"),
+        ("active_skill:review", "Keep <required> quality"),
+        ("sandbox_environment", "private working directory"),
+        ("background_tasks", "<active_background_tasks>job7</active_background_tasks>"),
+    ]
+    if goal:
+        sections.append(("goal_mode", "<active_goal>Deliver film</active_goal>"))
+    assembler = DefaultContextAssembler(
+        providers=(StaticContextProvider(tuple(
+            ContextSegment(segment_id=key, content=value, stability=ContextStability.STABLE)
+            for key, value in sections
+        )),), reducer=reducer,
+    )
+    ledger = (
+        msg("user", "Previous unrelated request"),
+        msg("user", "Original " + "x" * 2300 + " requirement"),
+        ModelMessage(role="assistant", tool_calls=(
+            ModelToolCall(tool_call_id="write", name="todo_write", arguments={}),
+        )),
+        ModelMessage(role="tool", tool_call_id="write", content=(
+            JsonBlock(value={"tasks": [{"id": "one", "content": "Finish sound", "status": "pending"}]}),
+        )),
+        msg("assistant", "covered old evidence"),
+        msg("user", "Also check pace", metadata={"steer_id": "correction"}),
+        ModelMessage(role="assistant", tool_calls=(
+            ModelToolCall(tool_call_id="check", name="inspect",
+                          arguments={"item_id": "shot-8", "credential": "must not leak"}),
+        )),
+        ModelMessage(role="tool", tool_call_id="check", content=(
+            JsonBlock(value={"data": "z" * 2000, "status": "failed"}),
+        )),
+    )
+    view = await assembler.prepare_messages(command(), ledger)
+    final = "Final answer " + "f" * 5000 + " END"
+    view = (
+        *view,
+        msg("developer", "hidden index", metadata={"runtime_tool_index": True}),
+        msg("user", "internal reminder", metadata={"runtime_continuation_guidance": True}),
+    )
+    context = _context(
+        ledger=(*ledger, msg("assistant", final)), response=_response(final),
+        projected_messages=view,
+        agent_system_requirements=AgentLoopEngine._system_requirements(view),
+        system_layout=AgentLoopEngine._system_layout(view),
+    )
+    model = ScriptedModelProvider((_judge_step("completed"),))
+    decision = await LLMContinuationJudge(cast(ModelProvider, model)).decide(context)
+    assert reducer.calls == 1
+    assert decision.reason_code == "judge.continue"
+    system, user = model.requests[0].messages
+    assert (system.role, user.role) == ("system", "user")
+    body = user.content[0].text
+    tags = ["agent_context", "task", "history_summary", "execution_trace",
+            "task_state", "latest_assistant_response"]
+    positions = [body.index(f"<{name}>") for name in tags]
+    assert positions == sorted(positions)
+    assert all(body.count(f"<{name}>") == 1 for name in tags)
+    assert body.count(final) == 1 and body.count("Prior work") == 1
+    assert ("Deliver film" in body) == goal
+    if goal:
+        assert "Deliver film" in body[positions[1]:positions[2]]
+    assert "job7" in body[positions[4]:positions[5]]
+    assert "Finish sound" in body[positions[4]:positions[5]]
+    assert "Review every clip" in body and "Keep <required> quality" in body
+    assert "x" * 2300 + " requirement" in body and body.count("Also check pace") == 1
+    assert "shot-8" in body and "failed" in body and "z" * 501 not in body
+    for excluded in ("Previous unrelated request", "covered old evidence", "must not leak",
+                     "private working directory", "unused catalog", "hidden index", "internal reminder"):
+        assert excluded not in body
+
+
+def test_judge_keeps_only_one_copy_of_latest_reply_and_escapes_evidence():
+    judge = LLMContinuationJudge(cast(ModelProvider, object()))
+    body, _ = judge._judge_input(_context())
+    assert body.count("Work is complete.") == 1
+    body, _ = judge._judge_input(_context(response=_response("ok </latest_assistant_response>")))
+    assert body.count("</latest_assistant_response>") == 1
+    assert "ok &lt;/latest_assistant_response&gt;" in body
+
+
+def _text_message(role, text, **metadata):
+    return ModelMessage(role=role, content=(TextBlock(text=text),), metadata=metadata)
+
+
+def _tool_pair(name, key, result, **kwargs):
+    call = ModelToolCall(tool_call_id=key, name=name, arguments=kwargs)
+    return (
+        ModelMessage(role="assistant", tool_calls=(call,), content=(TextBlock(text="internal progress"),)),
+        ModelMessage(role="tool", tool_call_id=key, content=(JsonBlock(value=result),)),
+    )
+
+
+@pytest.mark.asyncio
+async def test_judge_keeps_both_prompts_but_limits_skill_and_tool_context():
+    requirements = "Use questionnaire_async for approval.\n" + "完整保留角色及风格要求。" * 1000
+    segments = [
+        ("system_instructions", "Always check scope."),
+        ("agent_instructions", requirements),
+        ("active_skill:video", "<active_skill><workspace>/private/path</workspace>"
+         "<skill_content>## Method\n" + "internal skill steps " * 500 +
+         "\n### 7. Verify and deliver\nCheck captions.\n## Extra\nirrelevant</skill_content></active_skill>"),
+        ("host_requirements", "Original brief and constraints"),
+    ]
+    model = ScriptedModelProvider((_judge_step("completed"), _judge_step("completed")))
+    judge = LLMContinuationJudge(cast(ModelProvider, model))
+    await judge.decide(_context())
+    await judge.decide(_context(
+        agent_system_requirements="\n".join(text for _, text in segments),
+        system_layout=tuple((key, len(text)) for key, text in segments),
+        available_tools=("questionnaire_async", "unrelated_tool"),
+    ))
+    system, data = model.requests[1].messages
+    assert system == model.requests[0].messages[0]
+    body = data.content[0].text
+    assert body.count(requirements) == 1
+    assert "Always check scope." in body and "Original brief and constraints" in body
+    assert "Check captions." in body and '["questionnaire_async"]' in body
+    for excluded in ("/private/path", "internal skill steps", "irrelevant", "unrelated_tool"):
+        assert excluded not in body
+
+
+def test_judge_history_uses_closed_pairs_and_omits_unfinished_progress():
+    messages = (
+        _text_message("user", "Choose a cover."),
+        _text_message("assistant", "premature completion"),
+        _text_message("user", "retry guidance", runtime_continuation_guidance=True),
+        *_tool_pair("read_cover", "old", {"status": "failed", "text": "hidden old output"}),
+        _text_message("user", "Use blue.", steer_id="blue"),
+        _text_message("assistant", "Cover B is blue."),
+        _text_message("user", "Use that one."),
+        _text_message("assistant", "unverified claim"),
+        _text_message("user", "internal question", tool_context=True),
+        _text_message("user", "Keep the logo.", steer_id="logo"),
+        _text_message("assistant", "Done."),
+    )
+    judge = LLMContinuationJudge(cast(ModelProvider, object()))
+    body, _ = judge._judge_input(_context(ledger=messages, response=_response("Done.")))
+    for expected in ("Choose a cover.", "Use blue.", "Cover B is blue.", "Use that one.",
+                     "Keep the logo.", "Done."):
+        assert body.count(expected) == 1
+    for hidden in ("premature completion", "retry guidance", "hidden old output", "read_cover",
+                   "internal question", "internal progress", "unverified claim"):
+        assert hidden not in body
+
+
+def test_judge_compacts_retries_unknowns_and_delegated_results_without_raw_output():
+    ledger = (
+        _text_message("user", "Verify and publish."),
+        *_tool_pair("publish", "a", {"status": "failed", "error": {"code": "fixed"}}, item_id="A"),
+        *_tool_pair("publish", "b", {"status": "success", "artifact": "/private/film.mp4"}, item_id="A"),
+        *_tool_pair("publish", "c", {"status": "failed", "error": {"code": "access.denied"}},
+                    item_id="B", secret="private token"),
+        *_tool_pair("execute_shell_command", "d", {"status": "running", "task_id": "job1"}),
+        *_tool_pair("await_shell", "e", {"status": "completed", "exit_code": 1, "stdout": "private output"},
+                    task_id="job1"),
+        *_tool_pair("sys_team_delegate_task", "f", {"results": [
+            {"agent_id": "editor", "outcome": "completed", "content": "private report"},
+            {"agent_id": "reviewer", "outcome": "failed", "error": {"code": "review.failed"}},
+        ]}),
+        *_tool_pair("unconfirmed", "g", {"text": "Looks successful"}),
+        _tool_pair("unanswered", "h", {})[0],
+    )
+    judge = LLMContinuationJudge(cast(ModelProvider, object()))
+    body, _ = judge._judge_input(_context(ledger=ledger))
+    trace = body.split("<execution_trace>\n")[1].split("\n</execution_trace>")[0]
+    rows = [json.loads(line) for line in trace.splitlines()]
+    statuses = {(row["tool"], row["status"]) for row in rows}
+    assert statuses == {
+        ("publish", "failed"), ("publish", "success"), ("await_shell", "failed"),
+        ("sys_team_delegate_task", "completed"), ("sys_team_delegate_task", "failed"),
+        ("unconfirmed", "unknown"), ("unanswered", "unknown"),
+    }
+    assert "film.mp4" in trace and "access.denied" in trace and "review.failed" in trace
+    assert "private" not in body and "fixed" not in body and "Looks successful" not in body
+
+
+def test_judge_bounds_history_and_tool_groups_but_preserves_current_request_and_todo():
+    ledger = []
+    for i in range(20):
+        ledger.extend((_text_message("user", f"question {i} " + "a" * 3000),
+                       _text_message("assistant", f"reply {i} " + "b" * 3000)))
+    request = "user brief " + "需" * 9000
+    ledger.append(_text_message("user", request))
+    ledger.extend(_tool_pair("verify", "check", {"status": "failed", "content": "secret"}, item_id="first"))
+    for i in range(120):
+        ledger.extend(_tool_pair(f"lookup_{i}", f"call_{i}", {"status": "success", "data": "secret"}))
+    ledger.extend(_tool_pair("todo_write", "todo", {"status": "success", "tasks": [
+        {"id": "1", "content": "completed details", "status": "completed"},
+        {"id": "2", "content": "Review captions", "status": "pending"},
+    ]}))
+    judge = LLMContinuationJudge(cast(ModelProvider, object()))
+    body, pending = judge._judge_input(_context(ledger=tuple(ledger)))
+    assert pending and "Review captions" in body and '"completed_count":1' in body
+    assert "completed details" not in body and "secret" not in body
+    assert request in body and "reply 19" in body and "reply 0 " not in body
+    history = body.split("<history_summary>\n")[1].split("\n</history_summary>")[0]
+    trace = body.split("<execution_trace>\n")[1].split("\n</execution_trace>")[0]
+    assert len(history) <= 6000 and len(trace) <= 2400
+    assert "first" in trace and "failed" in trace and "omitted_records" in trace
+
+
+def test_judge_keeps_failures_across_reduction_and_uncertain_retries():
+    request = _text_message("user", "Check the final cut.")
+    ledger = (
+        request,
+        *_tool_pair("review", "a", {"status": "failed"}, item_id="cut"),
+        _text_message("user", "tool followup", source_tool_call_id="a"),
+        _text_message("user", "hidden metadata", hidden_from_chat=True),
+        _tool_pair("review", "b", {}, item_id="cut")[0],
+        ModelMessage(role="tool", tool_call_id="b", content=(TextBlock(text="raw unverified output"),)),
+    )
+    judge = LLMContinuationJudge(cast(ModelProvider, object()))
+    body, _ = judge._judge_input(_context(ledger=ledger, projected_messages=(request,)))
+    assert "Check the final cut." in body and "failed" in body and "unknown" in body
+    assert "tool followup" not in body and "hidden metadata" not in body
+    assert "raw unverified output" not in body
+
+
+def test_judge_todo_budget_never_clears_open_work():
+    tasks = [{"id": str(i), "content": "t" * 400, "status": "pending"} for i in range(50)]
+    tasks.append({"id": "active", "content": "Review the cut", "status": "in_progress"})
+    ledger = (_text_message("user", "Finish the work."),
+              *_tool_pair("todo_write", "todos", {"tasks": tasks}))
+    judge = LLMContinuationJudge(cast(ModelProvider, object()))
+    body, pending = judge._judge_input(_context(ledger=ledger))
+    plan = json.loads(body.split("<current_todo_plan>\n")[1].split("\n</current_todo_plan>")[0])
+    assert pending and plan["open_count"] == 51
+    assert plan["tasks"][0]["id"] == "active"
+    assert plan["omitted_open_count"] == 51 - len(plan["tasks"]) > 0
+
+
+def _judge_receipts(*pairs):
+    from sagents.v2.agent.policy.plugins.judge.evidence import tool_evidence
+
+    trace = tool_evidence(tuple(message for pair in pairs for message in pair))
+    return [json.loads(line) for line in trace.splitlines()]
+
+
+def test_judge_uses_structured_object_versions_without_interpreting_local_directories():
+    group, = _judge_receipts(
+        _tool_pair("read", "a", {"status": "success", "item_id": "doc", "run_id": "v1"}),
+        _tool_pair("read", "b", {"status": "success", "data": {"item_id": "doc", "run_id": "v2"}}),
+        _tool_pair("read", "c", {"status": "success"}, file_path="/private/opaque/base.txt"),
+    )
+    assert group["distinct_items"] == 1
+    assert group["targets"] == [
+        {"file": "base.txt"}, {"item_id": "doc", "run_id": "v2"}, {"item_id": "doc", "run_id": "v1"},
+    ]
+
+
+def test_host_evidence_is_opt_in_bounded_and_cannot_replace_execution_status():
+    def extract(name, path, result):
+        assert name == "import_rows" and path == "/private/report.csv"
+        return {
+            "status": "success", "item_id": "replacement", "run_id": "v4",
+            "verification": {"passed": True, "rows": result["loaded"], "nested": {"text": "private"}},
+            "observed": {"log": "/private/opaque", "body": "x" * 1000},
+        }
+
+    pair = _tool_pair("import_rows", "i", {"validation": {"passed": False}, "loaded": 9},
+                      file_path="/private/report.csv", item_id="original")
+    ctx = _context(ledger=(_text_message("user", "Import CSV"), *pair))
+    plain = LLMContinuationJudge(cast(ModelProvider, object()))
+    enriched = LLMContinuationJudge(cast(ModelProvider, object()), evidence_extractor=extract)
+    baseline, _ = plain._judge_input(ctx)
+    body, _ = enriched._judge_input(ctx)
+    assert "v4" not in baseline and '"rows"' not in baseline
+    assert '"status":"failed"' in body and '"passed":false' in body
+    assert '"rows":9' in body and "v4" in body and "original" in body
+    assert "replacement" not in body and "private" not in body and "x" * 100 not in body
+    assert plain._judge_input(ctx)[0] == baseline
+
+
+def test_shell_exit_status_alone_does_not_infer_verification_from_text():
+    group, = _judge_receipts(_tool_pair("execute_shell_command", "c", {
+        "exit_code": 0, "stdout": "/private/sample.csv 4242\n",
+    }))
+    assert group["exit_only_count"] == 1
+    assert "sample.csv" not in str(group) and "4242" not in str(group)
+
+
+def test_verification_keeps_measures_and_rejects_false_success_without_leaking_urls():
+    failed, done = _judge_receipts(
+        _tool_pair("export", "a", {
+            "status": "success", "validation": {"passed": False, "failed_count": 2, "details": "private"},
+            "size_bytes": 5500, "passed_count": 6,
+        }, file_path="https://example.org/private?token=private", item_id="cut"),
+        _tool_pair("file_write", "b", {"status": "success",
+                   "validation": {"status": "skipped", "passed": True}}, file_path="/private/notes.md"),
+    )
+    assert failed["status"] == "failed"
+    assert failed["targets"][0]["verification"] == {
+        "passed": False, "failed_count": 2, "size_bytes": 5500, "passed_count": 6,
+    }
+    assert done["targets"] == [{"file": "notes.md", "verification": {"status": "skipped"}}]
+    assert "private" not in str((failed, done))
+
+
+def test_many_targets_have_explicit_omissions_without_truncating_json():
+    pairs = [_tool_pair("review", f"call{i}", {"status": "success", "item_id": f"clip-{i}", "run_id": str(i)})
+             for i in range(300)]
+    pairs.append(_tool_pair("review", "err", {"status": "failed", "item_id": "unverified"}))
+    failed, ok = _judge_receipts(*pairs)
+    assert failed["targets"] == [{"item_id": "unverified"}]
+    assert ok["distinct_items"] == 300 == len(ok["targets"]) + ok["omitted_details"]
+    assert len("\n".join(json.dumps(row, separators=(",", ":")) for row in (failed, ok))) <= 6000
+
+
+def test_judge_keeps_result_order_without_assuming_anonymous_checks_are_retries():
+    def run(*codes):
+        rows = _judge_receipts(*(
+            _tool_pair("execute_shell_command", str(i), {"exit_code": code}, command="private")
+            for i, code in enumerate(codes)
+        ))
+        assert "private" not in str(rows)
+        return {row["status"]: row["last_result_seq"] for row in rows}
+
+    assert run(1, 0) == {"failed": 1, "success": 2}
+    assert run(0, 1) == {"success": 1, "failed": 2}
+    assert run(0, 1, 0) == {"failed": 2, "success": 3}
+    rows = _judge_receipts(*(
+        _tool_pair("check", str(i), {"passed": ok})
+        for i, ok in enumerate((True, False, False, True))
+    ))
+    assert {r["status"]: r["recent_result_seqs"] for r in rows} == {
+        "success": [4, 1], "failed": [3, 2],
+    }
+
+
+def test_runtime_receipt_is_call_evidence_only_and_never_overrides_failure():
+    from sagents.v2.agent.engine import AgentLoopEngine
+    from sagents.v2.tool.contracts import ToolExecutionResult
+
+    def read(key, content, **metadata):
+        call, _ = _tool_pair("read", key, {}, item_id="doc")
+        result = ToolExecutionResult(tool_call_id=key, operation_id=key,
+                                     content=content, metadata=metadata)
+        return call, AgentLoopEngine._tool_result_message(result)
+
+    result = (JsonBlock(value={"data": "private"}),)
+    good = read("a", result, tool_result_received=True)
+    failed = read("b", (JsonBlock(value={"passed": False}),))
+    assert _judge_receipts(good)[0]["status"] == "call_succeeded"
+    assert "private" not in str(_judge_receipts(good))
+    assert {r["status"] for r in _judge_receipts(failed, good)} == {"failed", "call_succeeded"}
+    assert _judge_receipts(read("c", (TextBlock(text="read back"),)))[0]["status"] == "call_succeeded"
+    for pair in (
+        read("d", ()), read("e", (TextBlock(text="  "),)),
+        read("f", result, tool_result_received=False),
+        read("g", result, mcp_result_truncated=True),
+        read("h", result, execution_outcome="unknown"),
+        read("i", (JsonBlock(value={}),)),
+    ):
+        assert _judge_receipts(pair)[0]["status"] == "unknown"
+
+
+def test_judge_earlier_replies_are_bounded_context_separate_from_final_and_tools():
+    report = "REPORT " + "x" * 7000 + " END </earlier_assistant_responses>"
+    final = "See previous reply."
+    ledger = (
+        _text_message("user", "Earlier request"),
+        _text_message("assistant", "p" * 8000),
+        _text_message("user", "Report"),
+        _text_message("assistant", report),
+        _text_message("user", "guidance", runtime_continuation_guidance=True),
+        _text_message("assistant", "private note", hidden_from_chat=True),
+        *_tool_pair("read", "one", {"ok": True}),
+        _text_message("assistant", final),
+    )
+    judge = LLMContinuationJudge(cast(ModelProvider, object()))
+    body, _ = judge._judge_input(_context(ledger=ledger, response=_response(final)))
+    earlier = body.split("<earlier_assistant_responses>\n")[1].split("\n</earlier_assistant_responses>")[0]
+    history = body.split("<history_summary>\n")[1].split("\n</history_summary>")[0]
+    assert len(earlier) + len(history) <= 6000
+    assert "REPORT" in earlier and "END" in earlier and "internal progress" not in body
+    assert body.count("</earlier_assistant_responses>") == body.count(final) == 1
+    assert "private note" not in body and "guidance" not in body
+    assert body.endswith(f"<latest_assistant_response>\n{final}\n</latest_assistant_response>")
+
+
+def test_skill_checks_include_nested_acceptance_and_share_budget_across_skills():
+    from sagents.v2.agent.policy.plugins.judge import _skill_checks, _system_sections
+
+    source = ("<skill_content>## Review and deliver\n### Final pass\nInspect output\n"
+              "#### Audio\nCheck mix\n## Internal\nprivate\n~~~md\n## Validation\nfake\n~~~\n"
+              "## Validation\nConfirm length\n## Notes\nomit\n"
+              "## Accept and hand off\nMeasure noise\n</skill_content>")
+    checks = _skill_checks(source)
+    assert all(s in checks for s in ("Inspect output", "Check mix", "Confirm length", "Measure noise"))
+    assert all(s not in checks for s in ("private", "fake", "omit"))
+    skills = [f"<skill_content>## Validation\nCheck-{i}\n{'x' * 1800}</skill_content>" for i in range(4)]
+    requirements, *_ = _system_sections(_context(
+        agent_system_requirements="\n".join(skills),
+        system_layout=tuple((f"active_skill:{i}", len(skill)) for i, skill in enumerate(skills)),
+    ))
+    excerpt = requirements.split("<skill_checks>\n")[1].split("\n</skill_checks>")[0]
+    assert len(excerpt) <= 2400 and all(f"Check-{i}" in excerpt for i in range(4))
+
+
+def _effect_pair(name, key, level, result):
+    call, message = _tool_pair(name, key, result)
+    return call, message.model_copy(update={"metadata": {"runtime_side_effect_level": level}})
+
+
+def test_judge_many_images_cannot_hide_changes_or_delegations():
+    pairs = [
+        _tool_pair("apply_patch", f"change{i}", {"status": "success", "item_id": f"doc-{i}"})
+        for i in range(24)
+    ]
+    pairs.append(_tool_pair("sys_team_delegate_task", "tasks", {"results": [
+        {"run_id": f"child-{i}", "outcome": "completed"} for i in range(7)
+    ]}))
+    pairs.extend(_tool_pair("register", f"reg{i}", {"ok": True, "item_id": f"new-{i}"})
+                 for i in range(2))
+    pairs.extend(_tool_pair("analyze_image", f"img{i}", {
+        "status": "success", "file_path": f"/private/image-{i}-{'x' * 75}.png",
+        "item_id": f"shot-{i}", "run_id": f"20261214T030336654604Z-{i}",
+    }) for i in range(39))
+    rows = _judge_receipts(*pairs)
+    assert all("omitted_records" not in row for row in rows)
+    by_tool = {row["tool"]: row for row in rows}
+    assert {k: (r["count"], r["last_result_seq"]) for k, r in by_tool.items()} == {
+        "apply_patch": (24, 24), "sys_team_delegate_task": (7, 31),
+        "register": (2, 33), "analyze_image": (39, 72),
+    }
+    for name in ("apply_patch", "sys_team_delegate_task", "register"):
+        assert len(by_tool[name]["targets"]) == by_tool[name]["count"]
+    images = by_tool["analyze_image"]
+    assert len(images["targets"]) + images["omitted_details"] == 39
+    assert "private" not in str(rows)
+
+
+@pytest.mark.parametrize("level", ["write", "reversible", "irreversible"])
+def test_judge_prioritizes_by_tool_contract_not_tool_spelling(level):
+    pairs = [_effect_pair("lookup", "one", level, {"ok": True, "item_id": "important"})]
+    pairs.extend(_effect_pair("publish", f"r{i}", "read", {
+        "ok": True, "item_id": f"read-{i}", "file_path": "x" * 105 + ".csv",
+    }) for i in range(70))
+    rows = {r["tool"]: r for r in _judge_receipts(*pairs)}
+    assert rows["lookup"]["targets"] == [{"item_id": "important"}]
+    assert rows["publish"]["omitted_details"] > 0
+    assert "runtime_side_effect_level" not in str(rows)
+
+
+def test_judge_summary_reserves_all_headers_before_filling_one_group():
+    pairs = [_tool_pair(f"op_{i}", f"id_{i}", {"ok": True, "item_id": f"item-{i}"})
+             for i in range(62)]
+    pairs.extend(_tool_pair("inspect", f"probe_{i}", {
+        "passed": True, "file_path": "z" * 95 + ".txt", "item_id": f"check-{i}",
+    }) for i in range(60))
+    rows = _judge_receipts(*pairs)
+    assert len(rows) == 63
+    assert all({"tool", "status", "count", "last_result_seq"} <= r.keys() for r in rows)
+    assert len("\n".join(json.dumps(r, separators=(",", ":")) for r in rows)) <= 6000
+
+
+def test_judge_header_overflow_preserves_critical_groups_and_accounts_for_omissions():
+    pairs = [_effect_pair("mutate", "change", "write", {"ok": True, "item_id": "doc"}),
+             _tool_pair("probe", "fail", {"ok": False, "error_code": "bad"}),
+             _tool_pair("verify", "check", {"passed": True})]
+    pairs.extend(_effect_pair(f"read_{i}", f"r{i}", "read", {"ok": True}) for i in range(100))
+    rows = _judge_receipts(*pairs)
+    kept, omitted = rows[:-1], rows[-1]
+    assert {"mutate", "probe", "verify"} <= {r["tool"] for r in kept}
+    assert omitted["omitted_groups"] == 103 - len(kept)
+    assert omitted["omitted_records"] + sum(r["count"] for r in kept) == 103
+    assert len("\n".join(json.dumps(r, separators=(",", ":")) for r in rows)) <= 2400
+
+
+def test_judge_one_validation_does_not_promote_all_other_reads():
+    pairs = [_effect_pair("save", "saved", "write", {"ok": True, "item_id": "document"}),
+             _effect_pair("read", "verified", "read", {"passed": True, "item_id": "checked"})]
+    pairs.extend(_effect_pair("read", f"img{i}", "read", {
+        "ok": True, "item_id": f"sample-{i}", "file_path": "x" * 105 + ".png",
+    }) for i in range(80))
+    rows = {r["tool"]: r for r in _judge_receipts(*pairs)}
+    assert rows["save"]["targets"] == [{"item_id": "document"}]
+    assert any(d.get("verification") == {"passed": True} for d in rows["read"]["targets"])
+    assert len(rows["read"]["targets"]) + rows["read"]["omitted_details"] == 81

@@ -58,6 +58,7 @@ class ToolSelectionPrepareContext:
     messages: tuple[ModelMessage, ...] = ()
     language: str = "en"
     model: ModelProvider | None = None
+    session_id: str | None = None
 
 
 @dataclass(frozen=True)

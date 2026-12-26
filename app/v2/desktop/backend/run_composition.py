@@ -473,7 +473,7 @@ class DesktopRunCompositionMixin(DesktopRunEnvironmentMixin):
         )
         invocation_grants = {
             "plan": ("goal_submit",),
-            "goal": ("goal_submit", "goal_complete"),
+            "goal": ("goal_submit", "goal_update"),
         }.get(request.invocation_mode, ())
         if studio_binding:
             invocation_grants = (*invocation_grants, *sorted(STUDIO_TOOLS))

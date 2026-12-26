@@ -69,8 +69,8 @@ EXPECTED_LOCAL_TOOLS = {
     "file_update",
     "file_write",
     "glob",
-    "goal_complete",
     "goal_submit",
+    "goal_update",
     "grep",
     "kill_shell",
     "list_dir",
@@ -183,7 +183,7 @@ def test_official_catalog_exposes_display_categories():
     assert categories["execute_shell_command"] == "shell"
     assert categories["todo_write"] == "planning"
     assert categories["goal_submit"] == "planning"
-    assert categories["goal_complete"] == "planning"
+    assert categories["goal_update"] == "planning"
     assert categories["search_memory"] == "memory"
     assert categories["fetch_webpages"] == "web"
     assert categories["analyze_image"] == "image"

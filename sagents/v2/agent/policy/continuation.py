@@ -33,12 +33,19 @@ class InteractionDraft(StrictModel):
 
 class ContinuationContext(StrictModel):
     run_id: Identifier
+    session_id: Identifier | None = None
     step_number: int = Field(ge=1)
     max_steps: int = Field(gt=0)
     response: ModelResponse
     ledger: tuple[ModelMessage, ...] = ()
+    # Pre-response inference view, including the reducer's validated summary.
+    # The canonical ledger stays available to rules, Todo and user boundaries.
+    projected_messages: tuple[ModelMessage, ...] | None = Field(
+        default=None, exclude=True, repr=False
+    )
     language: str = "en"
     agent_system_requirements: str = ""
+    system_layout: tuple[tuple[str, int], ...] = ()
     available_tools: tuple[str, ...] = ()
     pending_tool_calls: int = Field(default=0, ge=0)
     repeated_fingerprint_count: int = Field(default=0, ge=0)

@@ -373,6 +373,7 @@ async def test_empty_llm_recall_query_skips_search_and_continues_turn(query):
     assert len(model.requests) == 2
     assert model.requests[0].metadata["purpose"] == "memory_recall_query"
     assert not any(message.role == "tool" for message in model.requests[1].messages)
+    assert all(request.session_id == result.session_id for request in model.requests)
 
 
 @pytest.mark.asyncio

@@ -641,6 +641,7 @@ async def test_model_summarizer_retries_and_returns_the_structured_contract():
     assert decoded["tool_outcomes"]["lookup "]["status"] == "completed"
     assert len(model.requests) == 2
     assert model.requests[0].response_schema is not None
+    assert all(request.session_id == scope().session_id for request in model.requests)
     assert model.requests[1].metadata == {
         "purpose": "conversation_summary",
         "attempt": 2,

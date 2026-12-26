@@ -1210,7 +1210,10 @@ class Conversation {
     }
     for (final panel in processPanels.where((panel) => panel.runId == runId)) {
       for (final activity in panel.activities) {
-        if (activity.label != 'goal_complete' || activity.failed) continue;
+        if (activity.failed ||
+            !const {'goal_update', 'goal_complete'}.contains(activity.label)) {
+          continue;
+        }
         Object? result;
         try {
           result = jsonDecode(activity.result);

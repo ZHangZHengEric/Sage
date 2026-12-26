@@ -68,6 +68,7 @@ POLICY_USAGE = UsageSummary(input_tokens=11, output_tokens=2, cost=0.001)
 class PolicyConfig(StrictModel):
     max_replans: int = 3
     premature_completion: bool = False
+    verdict: str = ""
 
 
 class HostPolicy:
@@ -80,6 +81,13 @@ class HostPolicy:
                 action=ContinuationAction.CONTINUE_STEP,
                 reason_code="tool.pending",
                 reason="Read the tool result.",
+            )
+        if self.config.verdict:
+            return ContinuationDecision(
+                action=ContinuationAction.COMPLETE_RUN,
+                reason_code=f"judge.{self.config.verdict}",
+                reason="Missing   source <clip> " + "x" * 500,
+                usage=POLICY_USAGE,
             )
         if self.config.premature_completion:
             return ContinuationDecision(
@@ -125,9 +133,10 @@ class HostPolicy:
 
 
 class Model:
-    def __init__(self, *, mode="goal", checkpoint=False, complete=False):
+    def __init__(self, *, mode="goal", checkpoint=False, complete=False, block=False):
         self.mode, self.checkpoint, self.complete = mode, checkpoint, complete
         self.requests = []
+        self.block = block
 
     async def capabilities(self, binding):
         return ModelCapabilities(
@@ -150,12 +159,25 @@ class Model:
                     {"content": "Deliver verified output", "session_id": None},
                 )
             elif stage == 3:
-                call = ("goal_complete", {"summary": "Verified output"})
+                call = ("goal_update", {
+                    "status": "completed", "summary": "Verified output",
+                    "reason": None, "attempted_alternatives": None,
+                    "remaining_work": None, "resume_conditions": None, "session_id": None,
+                })
         elif self.mode == "goal" and stage == 0:
             call = (
                 "goal_submit",
                 {"content": "Deliver verified output", "session_id": None},
             )
+        elif self.block and stage == 2:
+            call = ("goal_update", {
+                "status": "blocked", "summary": None,
+                "reason": "Missing original clip",
+                "attempted_alternatives": ["Checked archive"],
+                "remaining_work": "Verify final cut",
+                "resume_conditions": "Provide original source",
+                "session_id": None,
+            })
         elif self.checkpoint and stage == (3 if self.mode == "goal" else 2):
             call = (
                 (
@@ -189,7 +211,7 @@ class Model:
         )
 
 
-async def open_app(root, model, *, premature_completion=False):
+async def open_app(root, model, *, premature_completion=False, verdict=""):
     store = FilesystemSessionStore(root / "store")
     bindings = LocalWorkspaceExecutionBindingProvider(
         root / "workspace", process_enabled=False
@@ -223,7 +245,7 @@ async def open_app(root, model, *, premature_completion=False):
                 ),
                 "agent.continuation-policy": CapabilitySelection(
                     plugin=registration.descriptor.plugin_id,
-                    config={"premature_completion": premature_completion},
+                    config={"premature_completion": premature_completion, "verdict": verdict},
                 ),
             }
         }
@@ -334,7 +356,7 @@ async def test_builder_completion_gate_preserves_recovery_budget_guidance_and_us
 
 
 @pytest.mark.asyncio
-async def test_builder_goal_rejects_completion_until_goal_complete_and_summary(
+async def test_builder_goal_rejects_completion_until_goal_update_and_summary(
     tmp_path,
 ):
     model = Model(complete=True)
@@ -364,6 +386,55 @@ async def test_builder_goal_rejects_completion_until_goal_complete_and_summary(
         assert len(usage) == 2
         goal = await GoalStateService(app.runtime.session_store).get(result.run_id)
         assert goal is not None and goal.completed
+    finally:
+        await app.close()
+        await bindings.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verdict,key", [
+    ("need_user_input", "goal.resolve_choice"),
+    ("blocked", "goal.try_alternatives"),
+    ("completed", "goal.audit"),
+])
+async def test_goal_guidance_and_explicit_block_end_the_attempt(tmp_path, verdict, key):
+    from sagents.v2.i18n import tr
+
+    model = Model(block=True)
+    app, bindings, loaded = await open_app(tmp_path, model, verdict=verdict)
+    try:
+        result = await start(app, loaded, "goal")
+        assert result.state.value == "failed"
+        assert len(model.requests) == 3
+        guidance, = (
+            m for m in model.requests[-1].messages
+            if m.metadata.get("runtime_continuation_guidance")
+        )
+        assert guidance.role == "user"
+        assert guidance.metadata["inference_view_only"]
+        text = guidance.content[0].text
+        assert any(tr(key, lang) in text for lang in ("zh", "en"))
+        assert "Missing source [clip]" in text and "x" * 241 not in text
+        if verdict != "completed":
+            assert "goal_update(status='blocked')" in text
+        store = app.runtime.session_store
+        goal = await GoalStateService(store).get(result.run_id)
+        assert goal and goal.blocked and not goal.completed
+        assert goal.blocked_tool_call_id == "call-2"
+        assert goal.blocker.reason == "Missing original clip"
+        assert goal.blocker.attempted_alternatives == ("Checked archive",)
+        assert goal.blocker.remaining_work == "Verify final cut"
+        assert goal.blocker.resume_conditions == "Provide original source"
+        events = await store.read_events(result.run_id)
+        decisions = [e.data for e in events if e.type == "continuation.decided"]
+        assert decisions[-1].reason_code == "goal.blocked"
+        assert decisions[-1].action == "fail"
+        assert "Provide original source" in decisions[-1].reason
+        error = events[-1].data.error
+        assert error.code == "goal.blocked" and not error.retryable
+        assert "Missing original clip" in error.message
+        assert "Verify final cut" in error.message
+        assert "Provide original source" in error.message
     finally:
         await app.close()
         await bindings.close()
