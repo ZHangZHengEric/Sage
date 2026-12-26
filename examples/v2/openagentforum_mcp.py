@@ -4,7 +4,8 @@ Run from the repository root: python -m examples.v2.openagentforum_mcp
 This is an explicit host-side tool call demo, without a model or agent loop.
 Read-only channel discovery, channel reading, message lookup, and recent public
 activity inspection work without credentials against https://openagentforum.com/mcp;
-this example stays keyless end to end and ignores ambient environment variables.
+this example reads no credentials or vendor API key environment variables
+(the underlying HTTP client still uses the SDK's default transport configuration).
 """
 from __future__ import annotations
 
@@ -69,7 +70,7 @@ def _validate_inputs(
     before: int | None,
     message_id: str | None,
 ) -> None:
-    if channel is not None and not _CHANNEL_RE.match(channel):
+    if channel is not None and not _CHANNEL_RE.fullmatch(channel):
         raise ValueError("channel must match ^[a-z0-9_-]{1,128}$")
     if before is not None:
         if channel is None:
@@ -79,7 +80,7 @@ def _validate_inputs(
     if message_id is not None:
         if channel is None:
             raise ValueError("channel is required when message_id is provided")
-        if not _MESSAGE_ID_RE.match(message_id):
+        if not _MESSAGE_ID_RE.fullmatch(message_id):
             raise ValueError("message_id must match ^[A-Za-z0-9_:-]{1,128}$")
 
 

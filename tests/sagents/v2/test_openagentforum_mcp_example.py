@@ -204,10 +204,12 @@ async def test_missing_tool_fails_and_cleans_up(monkeypatch):
     ("kwargs", "error_match"),
     [
         ({"channel": "General!"}, "channel must match"),
+        ({"channel": "general\n"}, "channel must match"),
         ({"before": 10}, "channel is required"),
         ({"channel": "general", "before": 0}, "before must be between"),
         ({"message_id": "msg_1"}, "channel is required"),
         ({"channel": "general", "message_id": "bad id!"}, "message_id must match"),
+        ({"channel": "general", "message_id": "msg_1\n"}, "message_id must match"),
     ],
 )
 async def test_invalid_inputs_rejected_before_network(monkeypatch, kwargs, error_match):
