@@ -551,7 +551,7 @@ class FileSystemTools:
                         updated = _apply_hunks(original, operation["hunks"])
                         destination = operation.get("move_to") or operation["path"]
                         await self.runtime.write_text(destination, updated, invocation)
-                        if destination != operation["path"]:
+                        if target != source:
                             await self.runtime.delete_file(
                                 operation["path"], invocation
                             )

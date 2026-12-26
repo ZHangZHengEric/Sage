@@ -40,7 +40,10 @@ def test_parse_patch_rejects_non_relative_or_empty_move_to(move_to: str) -> None
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("move_to", ["", "../escape.txt"])
+@pytest.mark.parametrize(
+    "move_to",
+    ["", "/etc/passwd", "../escape.txt", "sub/../../escape.txt"],
+)
 async def test_apply_patch_rejects_invalid_move_to_without_modifying_workspace(
     move_to: str,
 ) -> None:
@@ -76,6 +79,14 @@ async def test_apply_patch_rejects_invalid_move_to_without_modifying_workspace(
             CONTEXT,
         )
         assert cast(JsonBlock, read_back.content[0]).value["content"].endswith("\told")
+        listing = await plugin.executor.execute(
+            call("list_dir", {"depth": 5}, index=4),
+            CONTEXT,
+        )
+        entries = cast(JsonBlock, listing.content[0]).value["entries"]
+        assert [entry["path"] for entry in entries] == [
+            plugin.runtime.virtual_path("source.txt")
+        ]
     finally:
         await plugin.runtime.release_run("run_1")
 
@@ -116,5 +127,50 @@ async def test_apply_patch_allows_workspace_relative_move_to() -> None:
             CONTEXT,
         )
         assert cast(JsonBlock, moved.content[0]).value["content"].endswith("\tnew")
+        with pytest.raises(FileNotFoundError):
+            await plugin.executor.execute(
+                call("file_read", {"file_path": "source.txt"}, index=4),
+                CONTEXT,
+            )
+    finally:
+        await plugin.runtime.release_run("run_1")
+
+
+@pytest.mark.asyncio
+async def test_apply_patch_move_to_same_logical_path_preserves_updated_file() -> None:
+    plugin = await ephemeral_plugin_for(
+        FileSystemPolicy(allowed_operations=frozenset(FileOperation))
+    )
+    try:
+        await plugin.executor.execute(
+            call("file_write", {"file_path": "source.txt", "content": "old\n"}, index=1),
+            CONTEXT,
+        )
+        result = await plugin.executor.execute(
+            call(
+                "apply_patch",
+                {
+                    "patch": (
+                        "*** Begin Patch\n"
+                        "*** Update File: source.txt\n"
+                        "*** Move to: ./source.txt\n"
+                        "@@\n"
+                        "-old\n"
+                        "+new\n"
+                        "*** End Patch"
+                    )
+                },
+                index=2,
+            ),
+            CONTEXT,
+        )
+        assert cast(JsonBlock, result.content[0]).value["changes"] == [
+            {"action": "update", "path": "source.txt", "move_to": "./source.txt"}
+        ]
+        updated = await plugin.executor.execute(
+            call("file_read", {"file_path": "source.txt"}, index=3),
+            CONTEXT,
+        )
+        assert cast(JsonBlock, updated.content[0]).value["content"].endswith("\tnew")
     finally:
         await plugin.runtime.release_run("run_1")
