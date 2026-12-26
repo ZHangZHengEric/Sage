@@ -17,8 +17,8 @@ SECRET = "kn-test-secret-value"
 SESSION_PROP = {"session_id": {"type": "string", "maxLength": 128}}
 SEARCH_SCHEMA = {"type": "object", "required": ["query"],
                  "properties": {"query": {"type": "string"}, **SESSION_PROP}}
-FETCH_SCHEMA = {"type": "object", "required": ["url"],
-                "properties": {"url": {"type": "string"}, **SESSION_PROP}}
+FETCH_SCHEMA = {"type": "object", "required": ["urls"],
+                "properties": {"urls": {"type": "array", "items": {"type": "string"}}, **SESSION_PROP}}
 
 
 def _install(monkeypatch, plugin_kwargs, *, tools=None, tool_error=False, init_status=None,
@@ -110,7 +110,7 @@ async def test_public_mode_dispatch_and_cleanup(monkeypatch, capsys, tool_error)
         assert len(calls) == 1
     else:
         assert calls[1]["name"] == "fetch_page_content"
-        assert calls[1]["arguments"]["url"] == "https://example.org"
+        assert calls[1]["arguments"]["urls"] == ["https://example.org"]
         assert calls[0]["arguments"]["session_id"] == calls[1]["arguments"]["session_id"]
     assert "source excerpt" in capsys.readouterr().out
     _assert_cleaned_up(state)
