@@ -9,6 +9,11 @@ import pytest
 from app.v1.desktop.core import lifecycle
 
 
+def _set_os_name(monkeypatch, name):
+    # Swap the module reference only: patching os.name would affect the whole process.
+    monkeypatch.setattr(lifecycle, "os", SimpleNamespace(name=name, getpid=os.getpid))
+
+
 class _FakeWinFunc:
     def __init__(self, impl):
         self.argtypes = None
@@ -46,7 +51,7 @@ def _install_fake_windows_memory_apis(
         "psapi": SimpleNamespace(GetProcessMemoryInfo=get_process_memory_info),
     }
 
-    monkeypatch.setattr(lifecycle.os, "name", "nt")
+    _set_os_name(monkeypatch, "nt")
     monkeypatch.setattr(lifecycle, "_windows_memory_api", None)
     monkeypatch.setitem(sys.modules, "ctypes.wintypes", fake_wintypes)
     monkeypatch.setattr(ctypes, "wintypes", fake_wintypes, raising=False)
@@ -95,6 +100,24 @@ def test_get_process_rss_mb_windows_declares_typed_signatures_and_reads_working_
     assert counters_ptr_arg._obj.cb == cb_arg
 
 
+def test_get_process_rss_mb_windows_reuses_cached_api(monkeypatch):
+    _fake_wintypes, _get_current_process, get_process_memory_info = (
+        _install_fake_windows_memory_apis(monkeypatch)
+    )
+
+    assert lifecycle._get_process_rss_mb() == 64.5
+    cached_api = lifecycle._windows_memory_api
+
+    def _fail_on_reload(name):
+        raise AssertionError(f"{name} loaded again")
+
+    monkeypatch.setattr(ctypes, "WinDLL", _fail_on_reload, raising=False)
+
+    assert lifecycle._get_process_rss_mb() == 64.5
+    assert lifecycle._windows_memory_api is cached_api
+    assert len(get_process_memory_info.calls) == 2
+
+
 def test_get_process_rss_mb_windows_returns_none_on_api_failure(monkeypatch):
     _fake_wintypes, _get_current_process, get_process_memory_info = (
         _install_fake_windows_memory_apis(monkeypatch, memory_info_result=0)
@@ -110,7 +133,7 @@ def test_get_process_rss_mb_windows_returns_none_on_ctypes_exception(monkeypatch
         DWORD=ctypes.c_uint32,
         BOOL=ctypes.c_int32,
     )
-    monkeypatch.setattr(lifecycle.os, "name", "nt")
+    _set_os_name(monkeypatch, "nt")
     monkeypatch.setattr(lifecycle, "_windows_memory_api", None)
     monkeypatch.setitem(sys.modules, "ctypes.wintypes", fake_wintypes)
     monkeypatch.setattr(ctypes, "wintypes", fake_wintypes, raising=False)
@@ -125,7 +148,7 @@ def test_get_process_rss_mb_windows_returns_none_on_ctypes_exception(monkeypatch
 
 
 def test_get_process_rss_mb_posix_behavior_unchanged(monkeypatch):
-    monkeypatch.setattr(lifecycle.os, "name", "posix")
+    _set_os_name(monkeypatch, "posix")
     recorded_cmds = []
 
     def _fake_run(cmd, **kwargs):
