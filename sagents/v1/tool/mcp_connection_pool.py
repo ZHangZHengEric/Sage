@@ -466,9 +466,11 @@ class McpServerPoolEntry:
                 last_error = exc
                 if connection is not None and _is_connection_error(exc):
                     await self.discard_connection(connection)
-                    if attempt + 1 < attempts:
+                    # Like the HTTP path: retry only when the request was not
+                    # sent, because tools may have side effects.
+                    if _is_safe_to_retry_session_error(exc) and attempt + 1 < attempts:
                         call_logger.warning(
-                            f"MCP connection failed, retrying once: "
+                            f"MCP connection closed before tool call, retrying once: "
                             f"server={self.server_name}, tool={tool_name}, error={exc}"
                         )
                         continue
@@ -477,7 +479,7 @@ class McpServerPoolEntry:
                 last_error = exc
                 if connection is not None:
                     await self.discard_connection(connection)
-                    if attempt + 1 < attempts:
+                    if _is_safe_to_retry_session_error(exc) and attempt + 1 < attempts:
                         logger.warning(
                             f"MCP connection exception group, retrying once: "
                             f"server={self.server_name}, tool={tool_name}, error={exc}"
