@@ -65,6 +65,18 @@ _TODO_FIELD_MAX_CHARS = 300
 _OPEN_TODO_ALLOWED_DECISIONS = frozenset({"continue", "need_user_input", "blocked"})
 
 
+def _usage_coverage(attempts: list[UsageSummary]) -> dict:
+    reported = sum(item.reported for item in attempts)
+    costs = [item.cost for item in attempts if item.cost is not None]
+    return {
+        "attempted": len(attempts),
+        "reported": reported,
+        "unreported": len(attempts) - reported,
+        "unknown_cost_attempts": len(attempts) - len(costs),
+        "known_cost_subtotal": sum(costs) if costs else None,
+    }
+
+
 def _pending_usage(attempts: list[UsageSummary]) -> UsageSummary:
     # In a Run, failed attempts are recorded separately. Pass the provider's
     # exact usage through so pricing retains model identity and cache details.
@@ -75,16 +87,19 @@ def _pending_usage(attempts: list[UsageSummary]) -> UsageSummary:
 
     # Standalone callers can retry without a usage recorder. Keep their raw
     # reports separate rather than merging provider-specific billing fields.
-    costs = [item.cost for item in attempts if item.cost is not None]
+    coverage = _usage_coverage(attempts)
     return UsageSummary(
-        reported=any(item.reported for item in attempts),
+        reported=coverage["unreported"] == 0,
         input_tokens=sum(item.input_tokens for item in attempts),
         output_tokens=sum(item.output_tokens for item in attempts),
         cached_input_tokens=sum(item.cached_input_tokens for item in attempts),
         reasoning_tokens=sum(item.reasoning_tokens for item in attempts),
-        cost=sum(costs) if costs else None,
+        cost=None if coverage["unknown_cost_attempts"] else coverage["known_cost_subtotal"],
         models=tuple(dict.fromkeys(model for item in attempts for model in item.models)),
-        provider_usage={"judge_attempts": [item.provider_usage for item in attempts]},
+        provider_usage={
+            "judge_attempts": [item.provider_usage for item in attempts],
+            "judge_usage_coverage": coverage,
+        },
     )
 
 
@@ -226,7 +241,9 @@ class LLMContinuationJudge:
             "\nOrdinary tool errors should be handled by the Agent through input correction, "
             "status checks or safe alternatives. A tool error alone does not justify "
             "need_user_input. Approval and genuinely unavailable task information, "
-            "credentials or resources may require the user. Never blindly repeat an unverified write."
+            "credentials or resources may require the user. Never blindly repeat an unverified write. "
+            "Unverified claims are not execution evidence. A later success need not resolve "
+            "an earlier failure or unknown result for a different target or version."
         )
         request = ModelRequest(
             request_id=new_id("continuation_judge"),
@@ -245,9 +262,10 @@ class LLMContinuationJudge:
             },
         )
         original = request
-        pending: list[UsageSummary] = []
+        attempts: list[UsageSummary] = []
         from sagents.v2.model.recovery_scope import current_recovery_scope
         scope = current_recovery_scope()
+        record_failed = scope.record_failed_usage if scope else None
         limit = scope.config.argument_repairs if scope else 2
         for attempt in range(limit + 1):
             completed = None
@@ -261,9 +279,12 @@ class LLMContinuationJudge:
                 if event.kind == ModelEventKind.COMPLETED:
                     completed = event.response
             reason = "Judge returned an invalid structured verdict"
-            if completed is not None:
-                pending.append(completed.usage)
-            usage = _pending_usage(pending)
+            current = completed.usage if completed is not None else UsageSummary()
+            attempts.append(current)
+            # Coverage spans the whole decision. Only return usage that the
+            # failure recorder has not already persisted.
+            usage = current if record_failed is not None else _pending_usage(attempts)
+            coverage = _usage_coverage(attempts)
             if completed is not None:
                 try:
                     result = self._parse_json(completed.text.strip() or completed.reasoning.strip())
@@ -272,15 +293,16 @@ class LLMContinuationJudge:
                 if isinstance(result, dict) and not completed.tool_calls:
                     decision = self._decision(context, result, has_open_todo, usage)
                     if decision.reason_code != "judge.invalid_output":
-                        return decision
+                        return decision.model_copy(update={
+                            "metadata": {**decision.metadata, "judge_usage_coverage": coverage},
+                        })
                     reason = decision.reason
             error = RuntimeErrorInfo(code="model.structured_output_invalid", category=ErrorCategory.VALIDATION,
-                message=reason, safe_to_resume=True, metadata={"usage": usage.model_dump(mode="json")})
-            if completed is not None and scope is not None and scope.record_failed_usage is not None:
-                await scope.record_failed_usage(completed.usage)
-                # These failed verdicts are already durable usage; a later
-                # successful decision must not count them a second time.
-                pending.clear()
+                message=reason, safe_to_resume=True, metadata={
+                    "usage": usage.model_dump(mode="json"), "judge_usage_coverage": coverage,
+                })
+            if record_failed is not None:
+                await record_failed(current)
             if attempt == limit:
                 raise SageV2Error(error)
             await reserve_additional_request("arguments", purpose="judge_schema", error=error)

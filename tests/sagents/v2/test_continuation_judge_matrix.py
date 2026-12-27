@@ -142,7 +142,13 @@ async def test_llm_judge_uses_v1_prompt_contract_and_reports_usage():
     assert decision.reason_code == "judge.completed"
     assert decision.usage.input_tokens == 17
     assert decision.usage.output_tokens == 5
-    assert decision.metadata == {"policy": "llm_judge", "implementation": "v1"}
+    assert decision.metadata == {
+        "policy": "llm_judge", "implementation": "v1",
+        "judge_usage_coverage": {
+            "attempted": 1, "reported": 0, "unreported": 1,
+            "unknown_cost_attempts": 1, "known_cost_subtotal": None,
+        },
+    }
 
 
 @pytest.mark.asyncio
@@ -369,6 +375,57 @@ async def test_judge_repair_preserves_unrecorded_billing_and_excludes_recorded_a
     with recovery_scope(RecoveryScope(record_failed_usage=record)):
         assert (await decide()).usage == second
     assert recorded == [first]
+
+
+@pytest.mark.parametrize("missing_first", [True, False])
+@pytest.mark.asyncio
+async def test_judge_mixed_usage_keeps_partial_cost_and_coverage(missing_first):
+    from sagents.v2.model.recovery_scope import RecoveryScope, recovery_scope
+
+    known = UsageSummary(reported=True, input_tokens=13, cost=0.125)
+    missing = UsageSummary()
+    first, last = (missing, known) if missing_first else (known, missing)
+
+    async def decide():
+        model = ScriptedModelProvider((
+            _judge_step("invalid", usage=first),
+            _judge_step("completed", usage=last),
+        ))
+        return await LLMContinuationJudge(cast(ModelProvider, model)).decide(_context())
+
+    coverage = {
+        "attempted": 2, "reported": 1, "unreported": 1,
+        "unknown_cost_attempts": 1, "known_cost_subtotal": 0.125,
+    }
+    decision = await decide()
+    assert decision.usage.reported is False
+    assert decision.usage.input_tokens == 13
+    assert decision.usage.cost is None
+    assert decision.usage.provider_usage["judge_usage_coverage"] == coverage
+    assert decision.metadata["judge_usage_coverage"] == coverage
+
+    recorded = []
+
+    async def record(usage):
+        recorded.append(usage)
+
+    with recovery_scope(RecoveryScope(record_failed_usage=record)):
+        scoped = await decide()
+    assert scoped.metadata["judge_usage_coverage"] == coverage
+    assert recorded == [first]
+    assert scoped.usage == last
+
+
+def test_judge_separates_reported_zero_from_missing_price():
+    from sagents.v2.agent.policy.plugins.judge import _pending_usage
+
+    zero = UsageSummary(reported=True, cost=0.0)
+    usage = _pending_usage([zero, UsageSummary(reported=True, input_tokens=1)])
+    assert usage.reported and usage.cost is None
+    coverage = usage.provider_usage["judge_usage_coverage"]
+    assert (coverage["unreported"], coverage["unknown_cost_attempts"]) == (0, 1)
+    assert coverage["known_cost_subtotal"] == 0.0
+    assert _pending_usage([zero, zero]).cost == 0.0
 
 
 @pytest.mark.asyncio
@@ -757,11 +814,14 @@ def _text_message(role, text, **metadata):
     return ModelMessage(role=role, content=(TextBlock(text=text),), metadata=metadata)
 
 
-def _tool_pair(name, key, result, **kwargs):
+def _tool_pair(name, key, result, *, runtime_status="completed", **kwargs):
     call = ModelToolCall(tool_call_id=key, name=name, arguments=kwargs)
     return (
         ModelMessage(role="assistant", tool_calls=(call,), content=(TextBlock(text="internal progress"),)),
-        ModelMessage(role="tool", tool_call_id=key, content=(JsonBlock(value=result),)),
+        ModelMessage(
+            role="tool", tool_call_id=key, content=(JsonBlock(value=result),),
+            metadata={"runtime_tool_status": runtime_status} if runtime_status else {},
+        ),
     )
 
 
@@ -832,7 +892,7 @@ def test_judge_compacts_retries_unknowns_and_delegated_results_without_raw_outpu
             {"agent_id": "editor", "outcome": "completed", "content": "private report"},
             {"agent_id": "reviewer", "outcome": "failed", "error": {"code": "review.failed"}},
         ]}),
-        *_tool_pair("unconfirmed", "g", {"text": "Looks successful"}),
+        *_tool_pair("unconfirmed", "g", {"text": "Looks successful"}, runtime_status=None),
         _tool_pair("unanswered", "h", {})[0],
     )
     judge = LLMContinuationJudge(cast(ModelProvider, object()))
@@ -846,7 +906,7 @@ def test_judge_compacts_retries_unknowns_and_delegated_results_without_raw_outpu
         ("unconfirmed", "unknown"), ("unanswered", "unknown"),
     }
     assert "film.mp4" in trace and "access.denied" in trace and "review.failed" in trace
-    assert "private" not in body and "fixed" not in body and "Looks successful" not in body
+    assert "private" not in body and "fixed" in trace and "Looks successful" not in body
 
 
 def test_judge_bounds_history_and_tool_groups_but_preserves_current_request_and_todo():
@@ -1002,6 +1062,44 @@ def test_judge_keeps_result_order_without_assuming_anonymous_checks_are_retries(
     }
 
 
+@pytest.mark.parametrize(("tool", "first", "second", "ids"), [
+    ("file_write", "draft-A.txt", "draft-B.txt", {"run_id": "run-1"}),
+    ("verify", "doc/v1.txt", "doc/v2.txt", {"run_id": "run-1", "item_id": "doc"}),
+    ("verify", "v1/doc.txt", "v2/doc.txt", {"item_id": "doc"}),
+])
+def test_judge_keeps_failures_across_files_and_versions(tool, first, second, ids):
+    rows = _judge_receipts(
+        _tool_pair(tool, "a", {"status": "failed", **ids}, file_path=first),
+        _tool_pair(tool, "b", {"status": "success", **ids}, file_path=second),
+    )
+    assert {r["status"]: r["targets"][0]["file"] for r in rows} == {
+        "failed": first.split("/")[-1], "success": second.split("/")[-1],
+    }
+    assert "/" not in str(rows)
+
+
+def test_judge_keeps_lost_result_even_when_retry_succeeds():
+    call, result = _tool_pair("publish", "a", {"passed": True}, item_id="doc")
+    lost = result.model_copy(update={"metadata": {
+        "runtime_tool_status": "completed", "tool_result_received": False,
+    }})
+    rows = _judge_receipts(
+        (call, lost), _tool_pair("publish", "b", {"passed": True}, item_id="doc"),
+    )
+    assert {r["status"]: r["last_result_seq"] for r in rows} == {"unknown": 1, "success": 2}
+    assert "verification" not in next(r for r in rows if r["status"] == "unknown")["targets"][0]
+
+
+def test_judge_distinguishes_legacy_claims_from_execution_receipts():
+    rows = _judge_receipts(
+        _tool_pair("verify", "a", {"passed": True}, runtime_status=None),
+        _tool_pair("verify", "b", {"passed": True}),
+    )
+    targets = {r["status"]: r["targets"][0] for r in rows}
+    assert targets["unverified"] == {"claimed_status": "success", "claimed_verification": {"passed": True}}
+    assert targets["success"] == {"verification": {"passed": True}}
+
+
 def test_runtime_receipt_is_call_evidence_only_and_never_overrides_failure():
     from sagents.v2.agent.engine import AgentLoopEngine
     from sagents.v2.tool.contracts import ToolExecutionResult
@@ -1074,7 +1172,7 @@ def test_skill_checks_include_nested_acceptance_and_share_budget_across_skills()
 
 def _effect_pair(name, key, level, result):
     call, message = _tool_pair(name, key, result)
-    return call, message.model_copy(update={"metadata": {"runtime_side_effect_level": level}})
+    return call, message.model_copy(update={"metadata": {**message.metadata, "runtime_side_effect_level": level}})
 
 
 def test_judge_many_images_cannot_hide_changes_or_delegations():

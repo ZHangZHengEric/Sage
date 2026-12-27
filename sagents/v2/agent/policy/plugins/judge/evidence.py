@@ -171,6 +171,11 @@ def _receipt(
     has_output: bool = False,
 ) -> dict:
     row: dict[str, Any] = {"tool": name, "status": _status(data, metadata, has_output=has_output)}
+    # Historical payloads may contain positive claims without a runtime receipt.
+    confirmed = metadata.get("runtime_tool_status") == "completed" and row["status"] != "unknown"
+    if not confirmed and row["status"] in _SUCCESS:
+        row["claimed_status"] = row["status"]
+        row["status"] = "unverified"
     nested = _mapping(data.get("data"))
     for key in _IDS:
         if value := _identifier(data.get(key) or nested.get(key) or args.get(key)):
@@ -198,7 +203,7 @@ def _receipt(
         if key not in {"passed", "validation_passed", "status", "validator"}:
             facts.setdefault(key, value)
     if facts:
-        row["verification"] = facts
+        row["verification" if confirmed else "claimed_verification"] = facts
     if path:
         row["file"] = _filename(path)
     for key in ("run_id", "item_id"):
@@ -309,8 +314,9 @@ def _pack(groups: list[_Group], limit: int) -> str:
 
 def _summarize(rows: list[dict], effects: Mapping[str, str] | None = None) -> str:
     effects = effects or {}
-    # Retries may supersede an earlier failure for the same version only.
-    seen = {}
+    # Run/item IDs and display filenames cannot identify a version or a retry.
+    # Only collapse transient shell polls for the same completed job.
+    finished_jobs: set[str] = set()
     groups: dict[tuple[str, str], list[dict]] = {}
     # Groups are priority-sorted, so preserve the ledger order independently.
     recent_sequences: dict[tuple[str, str], list[int]] = {}
@@ -319,22 +325,11 @@ def _summarize(rows: list[dict], effects: Mapping[str, str] | None = None) -> st
         row = rows[index]
         name, status = row["tool"], row["status"]
         operation = "shell" if name in _SHELL else name
-        target = tuple(row.get(key) for key in _IDS)
-        if any(target[:3]):
-            key = (
-                operation,
-                target,
-                row.get("file") if name in _ATTACHMENT_TOOLS else None,
-            )
-            # Repeat analyses count as calls, never as additional objects.
-            if key in seen and not (
-                name in _ATTACHMENT_TOOLS
-                and status in _SUCCESS
-                and seen[key] in _SUCCESS
-            ):
+        if name in _SHELL and (job := row.get("task_id")):
+            if status in {"pending", "running", "in_progress"} and job in finished_jobs:
                 continue
-            if status not in {"unknown", "pending", "running", "in_progress", "call_succeeded"}:
-                seen[key] = status
+            if status in {"completed", "success", "succeeded", "failed", "cancelled", "done"}:
+                finished_jobs.add(job)
         groups.setdefault((name, status), []).append(row)
         outcomes.setdefault(operation, set()).add(status)
         sequences = recent_sequences.setdefault((name, status), [])

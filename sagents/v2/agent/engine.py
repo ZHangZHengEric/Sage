@@ -5041,7 +5041,9 @@ class AgentLoopEngine:
             )
         ]
         if (
-            decision.usage.input_tokens
+            # A Judge request with absent usage or explicit zero still counts.
+            "judge_usage_coverage" in decision.metadata
+            or decision.usage.input_tokens
             or decision.usage.output_tokens
             or decision.usage.cost is not None
         ):

@@ -1497,12 +1497,41 @@ async def test_judge_usage_and_metadata_are_committed_to_run_events():
     assert cast(ContinuationEventData, decision.data).details == {
         "policy": "llm_judge",
         "implementation": "v1",
+        "judge_usage_coverage": {
+            "attempted": 1, "reported": 1, "unreported": 0,
+            "unknown_cost_attempts": 0, "known_cost_subtotal": 0.125,
+        },
     }
     assert [(value.input_tokens, value.output_tokens) for value in usage] == [
         (5, 2),
         (13, 4),
     ]
     assert usage[-1] == judge_usage
+
+
+@pytest.mark.asyncio
+async def test_judge_repair_records_final_missing_usage_once():
+    known = UsageSummary(reported=True, input_tokens=13, cost=0.125)
+    model = ScriptedModelProvider((ScriptedModelStep(events=(completed("Delivered."),)),))
+    judge = ScriptedModelProvider(tuple(
+        ScriptedModelStep(events=(ModelStreamEvent(
+            kind=ModelEventKind.COMPLETED,
+            response=ModelResponse(response_id=key, text=text, finish_reason="stop", usage=usage),
+        ),))
+        for key, text, usage in (
+            ("first", "not json", known),
+            ("last", '{"decision":"completed","reason":"Verified"}', UsageSummary()),
+        )
+    ))
+    policy = LLMJudgeContinuationPolicy(LLMContinuationJudge(cast(ModelProvider, judge)))
+    runtime, handle, loop, _ = await setup_loop(model, continuation_policy=policy)
+    result = await loop.execute(handle.run_id, CONTEXT)
+    assert result.state == RunState.COMPLETED
+    events = await runtime.session_store.read_events(handle.run_id)
+    usage = [e.data.usage for e in events if e.type == "usage.recorded"]
+    assert usage[1:] == [known, UsageSummary()]
+    details = next(e.data.details for e in events if e.type == "continuation.decided")
+    assert details["judge_usage_coverage"]["unreported"] == 1
 
 
 @pytest.mark.parametrize("verdict", ["need_user_input", "blocked", "questionnaire"])
