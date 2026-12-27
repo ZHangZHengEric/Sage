@@ -37,7 +37,10 @@ class _MockWorkerState:
         self.redirect_next = False
         self.truncate_next = False
         self.huge_int_next = False
+        self.raw_next: Any = None
+        self.semantic_raw_fn: Any = None
         self.search_override: tuple[int, Any] | None = None
+        self.timeline_override: tuple[int, Any] | None = None
         self.batch_override: tuple[int, Any] | None = None
         self.health_override: tuple[int, Any] | None = None
         self.semantic_payload: Any = {
@@ -82,6 +85,11 @@ def _start_mock_worker() -> tuple[http.server.ThreadingHTTPServer, str, _MockWor
 
         def do_GET(self) -> None:
             path, query = self._record("GET")
+            if state.raw_next is not None:
+                raw_fn = state.raw_next
+                state.raw_next = None
+                raw_fn(self)
+                return
             if state.redirect_next:
                 state.redirect_next = False
                 self.send_response(302)
@@ -136,6 +144,10 @@ def _start_mock_worker() -> tuple[http.server.ThreadingHTTPServer, str, _MockWor
                 return
 
             if path == "/api/timeline":
+                if state.timeline_override is not None:
+                    code, payload = state.timeline_override
+                    self._send_json(code, payload)
+                    return
                 if state.timeline_fail:
                     self._send_json(503, {"error": "timeline unavailable"})
                     return
@@ -185,8 +197,18 @@ def _start_mock_worker() -> tuple[http.server.ThreadingHTTPServer, str, _MockWor
             raw_body = self.rfile.read(length) if length > 0 else b""
             body = json.loads(raw_body.decode("utf-8")) if raw_body else None
             path, _ = self._record("POST", body)
+            if state.raw_next is not None:
+                raw_fn = state.raw_next
+                state.raw_next = None
+                raw_fn(self)
+                return
 
             if path == "/api/context/semantic":
+                if state.semantic_raw_fn is not None:
+                    raw_fn = state.semantic_raw_fn
+                    state.semantic_raw_fn = None
+                    raw_fn(self)
+                    return
                 if state.semantic_fail:
                     self._send_json(503, {"error": "semantic unavailable"})
                     return
@@ -365,14 +387,32 @@ def test_provenance_filtering_structural_ids_and_routes() -> None:
         assert any(r["path"] == "/api/search" for r in state.requests[before_fail:])
         state.semantic_fail = False
 
-        # Recognized empty result vs unverified omission
+        # Recognized empty result vs unverified semantic/timeline omission
         state.semantic_payload = {"context": "", "count": 0}
         state.timeline_unverified_only = True
         empty_sem = client.recall("architecture decision empty query", use_semantic=True)
         assert empty_sem.ok is True
+        assert empty_sem.partial is False
         assert empty_sem.observations == []
-        assert empty_sem.omitted_unverified == 0
+        assert empty_sem.omitted_unverified == 1
+        assert any("timeline omitted" in n and "unverified prose" in n for n in empty_sem.notes)
+        assert all("Free-form timeline prose" not in n for n in empty_sem.notes)
+
+        state.semantic_payload = {"context": "unverified text with no record ID", "count": 1}
+        unverified_sem = client.recall("architecture decision unverified sem", use_semantic=True)
+        assert unverified_sem.ok is True
+        assert unverified_sem.partial is False
+        assert unverified_sem.observations == []
+        assert unverified_sem.omitted_unverified == 2
+        assert any("semantic omitted" in n for n in unverified_sem.notes)
+        assert all("unverified text with no record ID" not in n for n in unverified_sem.notes)
         state.timeline_unverified_only = False
+
+        # Confirmed empty semantic + empty timeline yields omitted_unverified == 0
+        state.semantic_payload = {"context": "", "count": 0}
+        confirmed_empty_sem = client.semantic_search("architecture decision confirmed empty")
+        assert confirmed_empty_sem[0].ok is True
+        assert confirmed_empty_sem[0].unverified_text_count == 0
         state.semantic_payload = {
             "context": "**💬 User Prompt #12**\nPrompt mentioning #200\n- #17 Fix PR #79",
             "count": 1,
@@ -447,8 +487,12 @@ def test_provenance_filtering_structural_ids_and_routes() -> None:
             "count": 1,
         }
 
-        # Response contract: 200 isError: true and malformed payloads fail on ALL routes
+        # Response contract: 200 isError: true, empty/unconfirmed health {}, and malformed payloads
         state.health_override = (200, {"isError": True, "error": "worker unhealthy"})
+        assert client.health().ok is False
+        state.health_override = (200, {})
+        assert client.health().ok is False
+        state.health_override = (200, {"unexpected": "shape"})
         assert client.health().ok is False
         state.health_override = (200, ["not", "a", "dict"])
         assert client.health().ok is False
@@ -460,7 +504,26 @@ def test_provenance_filtering_structural_ids_and_routes() -> None:
         state.search_override = (200, {"unexpected": "shape"})
         s_bad_out, _ = client.search("test")
         assert s_bad_out.ok is False
+        # Malformed search entries [null, "invalid", 42] and missing-ID row are omitted & counted
+        state.timeline_override = (200, {"observations": [], "content": []})
+        state.search_override = (200, {"observations": []})
+        confirmed_empty = client.recall("architecture")
+        assert confirmed_empty.ok is True
+        assert confirmed_empty.observations == []
+        assert confirmed_empty.omitted_unverified == 0
+        assert confirmed_empty.notes == []
+
+        state.search_override = (
+            200,
+            {"observations": [None, "invalid", 42, {"project": "sage-demo", "title": "No ID"}]},
+        )
+        malformed_search_res = client.recall("architecture")
+        assert malformed_search_res.ok is True
+        assert malformed_search_res.observations == []
+        assert malformed_search_res.omitted_unverified == 4
+        assert any("malformed or missing-id" in n for n in malformed_search_res.notes)
         state.search_override = None
+        state.timeline_override = None
 
         state.semantic_payload = {"isError": True, "error": "bad semantic"}
         sem_err_res = client.recall("architecture decision bad semantic", use_semantic=True)
@@ -489,13 +552,27 @@ def test_provenance_filtering_structural_ids_and_routes() -> None:
         assert tl_items == [] and tl_cands == []
         state.timeline_error_payload = False
 
-        # Partial failure (search succeeds, batch fails) reports partial=True, ok=False
+        # Partial failure (search succeeds, batch fails) reports partial=True, ok=False,
+        # and still rejects/counts same-project search rows lacking a valid ID
+        state.search_override = (
+            200,
+            {
+                "observations": [
+                    {"id": 17, "project": "sage-demo", "title": "Fix PR #79"},
+                    {"id": None, "project": "sage-demo", "title": "Missing ID row"},
+                ]
+            },
+        )
         state.batch_fail = True
         partial_res = client.recall("architecture")
         assert partial_res.ok is False
         assert partial_res.partial is True
+        assert [o["id"] for o in partial_res.observations] == [17]
+        assert partial_res.omitted_unverified == 1
+        assert any("malformed or missing-id" in n for n in partial_res.notes)
         assert any("batch" in e for e in partial_res.errors)
         state.batch_fail = False
+        state.search_override = None
 
         # Redirect, truncated Content-Length, and >4300-digit integer JSON fail safely
         state.redirect_next = True
@@ -557,3 +634,162 @@ def test_cli_demo_and_offline_degradation() -> None:
     assert offline["ok"] is False
     assert offline["offline"] is True
     assert offline["observations"] == []
+
+
+def test_r2_semantic_refusals_anchor_validation_and_framing() -> None:
+    server, base_url, state = _start_mock_worker()
+    try:
+        client = LocalClaudeMemClient(
+            LocalClaudeMemConfig(project="sage-demo", worker_url=base_url, token="tok-123")
+        )
+
+        # 1. semantic_search() & recall(use_semantic=True) MUST NOT fall back to /api/search
+        #    on 302 redirect, >1 MiB response, invalid/duplicate Content-Length, or invalid JSON.
+        def _semantic_302(handler: http.server.BaseHTTPRequestHandler) -> None:
+            handler.send_response(302)
+            handler.send_header("Location", "http://127.0.0.1:1/leak")
+            handler.send_header("Content-Length", "0")
+            handler.end_headers()
+
+        state.raw_next = _semantic_302
+        before = len(state.requests)
+        sem_302_out, sem_302_items, sem_302_ids, sem_302_fb = client.semantic_search(
+            "architecture decision redirect check"
+        )
+        assert sem_302_out.ok is False
+        assert sem_302_out.refusal_code == "redirect_blocked"
+        assert sem_302_items == [] and sem_302_ids == [] and sem_302_fb is None
+        assert [r["path"] for r in state.requests[before:]] == ["/api/context/semantic"]
+
+        # Via recall(use_semantic=True) as well: zero fallback to /api/search
+        state.requests.clear()
+        state.semantic_raw_fn = _semantic_302
+        rec_302 = client.recall("architecture decision redirect recall", use_semantic=True)
+        assert rec_302.ok is False
+        assert rec_302.fallback_used is None
+        assert [r["path"] for r in state.requests] == ["/api/health", "/api/context/semantic"]
+
+        def _semantic_oversize_body(handler: http.server.BaseHTTPRequestHandler) -> None:
+            big = b'{"context":"' + (b"x" * (1024 * 1024 + 64)) + b'"}'
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(big)))
+            handler.end_headers()
+            handler.wfile.write(big)
+
+        state.requests.clear()
+        state.semantic_raw_fn = _semantic_oversize_body
+        rec_big = client.recall("architecture decision oversize recall", use_semantic=True)
+        assert rec_big.ok is False
+        assert rec_big.fallback_used is None
+        assert [r["path"] for r in state.requests] == ["/api/health", "/api/context/semantic"]
+
+        state.raw_next = _semantic_oversize_body
+        before_big = len(state.requests)
+        big_out, big_items, big_ids, big_fb = client.semantic_search(
+            "architecture decision oversize payload"
+        )
+        assert big_out.ok is False
+        assert big_out.refusal_code == "response_too_large"
+        assert big_items == [] and big_ids == [] and big_fb is None
+        assert [r["path"] for r in state.requests[before_big:]] == ["/api/context/semantic"]
+
+        def _semantic_stream_oversize(handler: http.server.BaseHTTPRequestHandler) -> None:
+            big = b'{"context":"' + (b"y" * (1024 * 1024 + 64)) + b'"}'
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.end_headers()
+            handler.wfile.write(big)
+            handler.close_connection = True
+
+        state.raw_next = _semantic_stream_oversize
+        before_stream = len(state.requests)
+        stream_out, _, _, stream_fb = client.semantic_search(
+            "architecture decision streamed oversize"
+        )
+        assert stream_out.ok is False
+        assert stream_out.refusal_code == "response_too_large"
+        assert stream_fb is None
+        assert [r["path"] for r in state.requests[before_stream:]] == ["/api/context/semantic"]
+
+        # recall() with redirect_next-style refusal on semantic must also not fall back
+        def _semantic_huge_int(handler: http.server.BaseHTTPRequestHandler) -> None:
+            raw = b'{"big": ' + (b"9" * 5000) + b"}"
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(raw)))
+            handler.end_headers()
+            handler.wfile.write(raw)
+
+        state.raw_next = _semantic_huge_int
+        before_int = len(state.requests)
+        int_out, _, _, int_fb = client.semantic_search(
+            "architecture decision huge int refusal"
+        )
+        assert int_out.ok is False
+        assert int_out.refusal_code == "invalid_json"
+        assert int_fb is None
+        assert [r["path"] for r in state.requests[before_int:]] == ["/api/context/semantic"]
+
+        # 2. timeline() and recall(anchor=...) reject bool, int <= 0, and non-positive strings
+        before_tl = len(state.requests)
+        for bad_anchor in (0, -1, False, True, "0", "-1", "000", "abc", "", "   "):
+            with pytest.raises(LocalClaudeMemError):
+                client.timeline(anchor=bad_anchor)
+            with pytest.raises(LocalClaudeMemError):
+                client.recall("architecture", anchor=bad_anchor)  # type: ignore[arg-type]
+        assert len(state.requests) == before_tl
+
+        # 3. _request_json() rejects Content-Length: +46, duplicate conflicting Content-Length,
+        #    and 5000-digit JSON integers even under PYTHONINTMAXSTRDIGITS=0
+        def _plus_cl(handler: http.server.BaseHTTPRequestHandler) -> None:
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", "+46")
+            handler.end_headers()
+            handler.wfile.write(b'{"status":"ok"}')
+
+        state.raw_next = _plus_cl
+        assert client.health().ok is False
+
+        def _dup_cl(handler: http.server.BaseHTTPRequestHandler) -> None:
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", "15")
+            handler.send_header("Content-Length", "99")
+            handler.end_headers()
+            handler.wfile.write(b'{"status":"ok"}')
+
+        state.raw_next = _dup_cl
+        dup_out = client.health()
+        assert dup_out.ok is False
+        assert dup_out.refusal_code == "invalid_content_length"
+
+        # 5000-digit JSON int directly under PYTHONINTMAXSTRDIGITS=0 (no set_int_max_str_digits)
+        state.huge_int_next = True
+        if hasattr(sys, "set_int_max_str_digits") and hasattr(sys, "get_int_max_str_digits"):
+            prev = sys.get_int_max_str_digits()
+            try:
+                sys.set_int_max_str_digits(0)
+                huge_out = client.health()
+                assert huge_out.ok is False
+                assert huge_out.refusal_code == "invalid_json"
+            finally:
+                sys.set_int_max_str_digits(prev)
+
+        # Excessive JSON depth (> 64) rejected
+        def _deep_json(handler: http.server.BaseHTTPRequestHandler) -> None:
+            raw = (("[" * 70) + "1" + ("]" * 70)).encode("utf-8")
+            handler.send_response(200)
+            handler.send_header("Content-Type", "application/json")
+            handler.send_header("Content-Length", str(len(raw)))
+            handler.end_headers()
+            handler.wfile.write(raw)
+
+        state.raw_next = _deep_json
+        deep_out = client.health()
+        assert deep_out.ok is False
+        assert deep_out.refusal_code == "invalid_json"
+    finally:
+        server.shutdown()
+        server.server_close()
