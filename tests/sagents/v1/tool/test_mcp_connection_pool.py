@@ -9,11 +9,12 @@ from typing import Any, cast
 from unittest.mock import patch
 
 import anyio
-from mcp import ErrorData, StdioServerParameters
+from mcp import ClientSession, ErrorData, StdioServerParameters
 from mcp.shared.exceptions import McpError
 
 from sagents.v1.tool.mcp_connection_pool import (
     McpConnectionPool,
+    McpConnectionStaleError,
     McpPooledConnection,
     _create_mcp_http_client,
 )
@@ -64,8 +65,9 @@ def _stdio_params():
     return StdioServerParameters(command="mcp-server", args=[])
 
 
-# A stdio MCP server that records each tool call. The first process exits either
-# before it answers the call ("in_flight") or before it gets one ("idle").
+# A stdio MCP server that records each tool call. The first process exits before
+# it answers the call ("in_flight"), after it, when the client lists the tools to
+# validate the reply ("validating"), or before it gets a call ("idle").
 _CRASHING_STDIO_SERVER = """
 import json, os, sys
 
@@ -86,6 +88,8 @@ for line in sys.stdin:
             "serverInfo": {"name": "ledger", "version": "1"},
         }
     elif method == "tools/list":
+        if first and mode == "validating":
+            os._exit(1)
         result = {"tools": [{"name": "pay", "inputSchema": {"type": "object"}}]}
     else:
         with open(ledger, "a") as f:
@@ -274,7 +278,7 @@ class TestMcpStdioConnectionPool(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(len(pool._entries["server"].connections), 0)  # pyright: ignore[reportAttributeAccessIssue]
         await pool.close_all(drain=False)
 
-    async def test_call_retries_closed_resource_error(self):
+    async def test_call_retries_when_the_request_was_not_sent(self):
         pool = McpConnectionPool()
         open_count = 0
 
@@ -284,7 +288,7 @@ class TestMcpStdioConnectionPool(unittest.IsolatedAsyncioTestCase):
 
             async def call_tool(self, name, arguments):
                 if self.fail:
-                    raise anyio.ClosedResourceError()
+                    raise McpConnectionStaleError("closed before the call was sent")
                 return _FakeResult()
 
         async def fake_open(connection):
@@ -305,21 +309,68 @@ class TestMcpStdioConnectionPool(unittest.IsolatedAsyncioTestCase):
         for connection in list(entry.connections):
             await entry.discard_connection(connection)
 
-    async def test_call_is_not_replayed_when_server_dies_before_replying(self):
+    async def test_call_is_not_replayed_when_the_outcome_is_unknown(self):
+        closed = anyio.ClosedResourceError()
+        mixed = ExceptionGroup("mixed", [ConnectionError("reply lost"), closed])
+        for error in (closed, mixed, ExceptionGroup("nested", [mixed])):
+            calls = 0
+
+            class FakeSession:
+                async def call_tool(self, name, arguments):
+                    nonlocal calls
+                    calls += 1
+                    raise error
+
+            async def fake_open(connection):
+                connection.session = FakeSession()
+                return connection
+
+            with (
+                self.subTest(error=error),
+                patch.object(McpPooledConnection, "open", fake_open),
+            ):
+                pool = McpConnectionPool()
+                with self.assertRaises(type(error)) as raised:
+                    await pool.call_tool("server", _stdio_params(), "pay", {})
+                self.assertIs(raised.exception, error)
+                self.assertEqual(calls, 1)
+                await pool.close_all(drain=False)
+
+    async def test_call_is_not_replayed_when_server_dies_during_it(self):
+        for mode in ("in_flight", "validating"):
+            with self.subTest(mode=mode), tempfile.TemporaryDirectory() as directory:
+                ledger = Path(directory) / "ledger.txt"
+                params = StdioServerParameters(
+                    command=sys.executable,
+                    args=["-c", _CRASHING_STDIO_SERVER, mode, str(ledger)],
+                )
+                pool = McpConnectionPool()
+                entry = await pool._get_or_create_entry("server", params)
+                with self.assertRaises(McpError):
+                    await pool.call_tool("server", params, "pay", {})
+                self.assertEqual(ledger.read_text().splitlines(), ["paid"])
+
+                await pool.call_tool("server", params, "pay", {})
+                self.assertEqual(ledger.read_text().splitlines(), ["paid", "paid"])
+                await self._close_connections(entry)
+
+    async def test_call_is_not_replayed_when_validation_finds_it_closed(self):
         with tempfile.TemporaryDirectory() as directory:
             ledger = Path(directory) / "ledger.txt"
             params = StdioServerParameters(
                 command=sys.executable,
-                args=["-c", _CRASHING_STDIO_SERVER, "in_flight", str(ledger)],
+                args=["-c", _CRASHING_STDIO_SERVER, "healthy", str(ledger)],
             )
             pool = McpConnectionPool()
             entry = await pool._get_or_create_entry("server", params)
-            with self.assertRaises(McpError):
+            with (
+                patch.object(
+                    ClientSession, "list_tools", side_effect=anyio.ClosedResourceError
+                ),
+                self.assertRaises(anyio.ClosedResourceError),
+            ):
                 await pool.call_tool("server", params, "pay", {})
             self.assertEqual(ledger.read_text().splitlines(), ["paid"])
-
-            await pool.call_tool("server", params, "pay", {})
-            self.assertEqual(ledger.read_text().splitlines(), ["paid", "paid"])
             await self._close_connections(entry)
 
     async def test_call_reconnects_when_server_died_before_the_call(self):
