@@ -1,8 +1,11 @@
 import asyncio
+import json
 import os
 import socket
 import sys
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
@@ -519,6 +522,8 @@ class TestMcpHttpClientPool(unittest.IsolatedAsyncioTestCase):
             instances = []
 
             async def list_tools(self):
+                if not long_started.is_set():
+                    return []
                 raise asyncio.TimeoutError("list_tools timed out")
 
             async def call_tool_mcp(self, name, arguments, timeout=None):
@@ -671,6 +676,85 @@ class TestMcpHttpClientPool(unittest.IsolatedAsyncioTestCase):
     os.environ.get("SAGE_RUN_MCP_RESTART_INTEGRATION_TEST") == "1",
     "set SAGE_RUN_MCP_RESTART_INTEGRATION_TEST=1 to run process restart test",
 )
+class _ForgetfulMcpHandler(BaseHTTPRequestHandler):
+    """An MCP server that forgets its sessions once, like after a restart."""
+
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format, *args):
+        pass
+
+    def _reply(self, status, body=None, headers=()):
+        data = b"" if body is None else json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        for header in headers:
+            self.send_header(*header)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def do_GET(self):
+        self._reply(405)
+
+    def do_DELETE(self):
+        self._reply(200)
+
+    def do_POST(self):
+        server = cast(Any, self.server)
+        message = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        method = message["method"]
+        headers = []
+        if method == "initialize":
+            server.session += 1
+            headers = [("mcp-session-id", str(server.session))]
+            result = {
+                "protocolVersion": message["params"]["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "forgetful", "version": "1"},
+            }
+        elif int(self.headers["mcp-session-id"]) <= server.forgotten:
+            return self._reply(404)
+        elif "id" not in message:
+            return self._reply(202)
+        elif method == "tools/list":
+            result = {"tools": [{"name": "pay", "inputSchema": {"type": "object"}}]}
+        else:
+            first = not server.forgotten
+            if first:
+                server.forgotten = server.session
+            if first and server.forget == "before_call":
+                return self._reply(404)
+            server.paid += 1
+            result = {"content": [{"type": "text", "text": "ok"}]}
+        self._reply(
+            200, {"jsonrpc": "2.0", "id": message["id"], "result": result}, headers
+        )
+
+
+class TestMcpHttpSessionLoss(unittest.IsolatedAsyncioTestCase):
+    async def _pay(self, forget):
+        server = cast(Any, ThreadingHTTPServer(("127.0.0.1", 0), _ForgetfulMcpHandler))
+        server.forget, server.session, server.forgotten, server.paid = forget, 0, 0, 0
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        pool = McpConnectionPool()
+        self.addAsyncCleanup(pool.close_all, drain=False)
+        params = StreamableHttpServerParameters(
+            url=f"http://127.0.0.1:{server.server_port}/mcp"
+        )
+        result = await asyncio.wait_for(pool.call_tool("s", params, "pay", {}), 20)
+        self.assertEqual(result.content[0].text, "ok")
+        return server.paid
+
+    async def test_call_runs_once_when_session_is_lost_after_the_reply(self):
+        self.assertEqual(await self._pay("after_call"), 1)
+
+    async def test_call_runs_once_when_session_is_lost_before_the_call(self):
+        self.assertEqual(await self._pay("before_call"), 1)
+
+
 class TestMcpHttpServerRestartIntegration(unittest.IsolatedAsyncioTestCase):
     async def asyncSetUp(self):
         sock = socket.socket()

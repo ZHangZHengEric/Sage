@@ -771,6 +771,13 @@ class McpHttpClientPoolEntry:
                         tool_call_id=tool_call_id,
                     )
                 )
+            # The SDK validates a result against the listed tools, and a new session
+            # has not listed any. Unless we do it first, it asks for them after the
+            # reply, and an error there looks like the call was never sent.
+            await asyncio.wait_for(
+                client.list_tools(),
+                timeout=self.list_tools_timeout_seconds,
+            )
             result = await client.call_tool_mcp(
                 tool_name,
                 arguments,
