@@ -16,6 +16,7 @@ ref: v2-ENV_VARS
 
 | Variable | Default / role |
 | --- | --- |
+| `SAGE_SERVER_SANDBOX_NETWORK_MODE` | Controls outbound network access in the sandbox. Defaults to `unrestricted`. Other values are `public_only` and `none`. |
 | `SAGE_SERVER_SANDBOX_PLUGIN` | `sage.sandbox.local-workspace`; explicitly select `sage.sandbox.cube-volume` for a single Server. |
 | `SAGE_SERVER_CUBE_API_URL` | Empty; Cube control-plane URL, required in Cube mode. |
 | `SAGE_SERVER_CUBE_TEMPLATE_ID` | Empty; Linux template ID, required in Cube mode. |
