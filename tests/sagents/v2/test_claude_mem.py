@@ -1,474 +1,380 @@
-"""Hermetic tests for Sage v2's opt-in Claude-Mem plugin and MCP example."""
+"""Offline loopback fixture tests for the read-only local Claude-Mem example."""
 
 from __future__ import annotations
 
 import http.server
 import json
-import socketserver
+import subprocess
+import sys
 import threading
+from pathlib import Path
 from typing import Any
-from uuid import uuid4
+from urllib.parse import parse_qs, urlsplit
 
-import httpx
 import pytest
-from mcp.client.streamable_http import streamablehttp_client
 
 from examples.v2 import claude_mem_mcp as example
-from sagents.v2.contracts.items import JsonBlock
-from sagents.v2.contracts.principals import ActorRef, PrincipalType, RequestContext
-from sagents.v2.tool import SideEffectLevel, ToolCall
-from sagents.v2.tool.plugins import claude_mem as plugin_mod
-from sagents.v2.tool.plugins.claude_mem import (
-    HOSTED_MCP_URL,
-    PINNED_STDIO_MCP,
+from examples.v2.claude_mem_mcp import (
     USER_AGENT,
-    ClaudeMemClient,
-    ClaudeMemConfig,
-    ClaudeMemError,
-    ClaudeMemToolPlugin,
-    claude_mem_mcp_server_config,
-    extract_observation_ids,
-    redact_recursive,
-    redact_sensitive_text,
-    validate_worker_url,
+    LocalClaudeMemClient,
+    LocalClaudeMemConfig,
+    LocalClaudeMemError,
+    extract_structural_ids,
+    filter_records_by_project,
+    run_local_recall,
 )
 
 
 class _MockWorkerState:
     def __init__(self) -> None:
         self.requests: list[dict[str, Any]] = []
-        self.saved_payloads: list[dict[str, Any]] = []
-        self.search_observations: list[dict[str, Any]] = []
-        self.semantic_response: dict[str, Any] = {"context": "", "count": 0}
-        self.timeline_text: str = ""
-        self.batch_payload_mode: str = "dict"
-        self.force_status: int | None = None
-        self.force_redirect: bool = False
-        self.force_oversized: bool = False
+        self.health_fail = False
+        self.semantic_fail = False
+        self.batch_fail = False
+        self.timeline_fail = False
+        self.timeline_error_payload = False
+        self.timeline_unverified_only = False
+        self.redirect_next = False
+        self.truncate_next = False
+        self.huge_int_next = False
+        self.semantic_payload: Any = {
+            "context": "**💬 User Prompt #12**\nPrompt mentioning #200\n- #17 Fix PR #79",
+            "count": 1,
+        }
 
 
-class _ThreadingHTTPServer(socketserver.ThreadingMixIn, http.server.HTTPServer):
-    daemon_threads = True
+def _start_mock_worker() -> tuple[http.server.ThreadingHTTPServer, str, _MockWorkerState]:
+    state = _MockWorkerState()
 
-
-def _make_handler(state: _MockWorkerState):
-    class Handler(http.server.BaseHTTPRequestHandler):
-        def log_message(self, format: str, *args: object) -> None:
+    class _Handler(http.server.BaseHTTPRequestHandler):
+        def log_message(self, format: str, *args: Any) -> None:
             return
 
-        def _record_and_read(self) -> dict[str, Any] | None:
-            length = int(self.headers.get("Content-Length", "0") or "0")
-            raw = self.rfile.read(length) if length > 0 else b""
-            body = json.loads(raw.decode("utf-8")) if raw else None
+        def _send_json(self, code: int, payload: Any) -> None:
+            raw = json.dumps(payload).encode("utf-8")
+            self.send_response(code)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(raw)))
+            self.end_headers()
+            self.wfile.write(raw)
+
+        def _record(self, method: str, body: Any = None) -> tuple[str, dict[str, list[str]]]:
+            parsed = urlsplit(self.path)
+            self.server_version = "mock"
             state.requests.append(
                 {
-                    "method": self.command,
-                    "path": self.path,
+                    "method": method,
+                    "path": parsed.path,
+                    "query": parse_qs(parsed.query),
                     "headers": {k.lower(): v for k, v in self.headers.items()},
                     "body": body,
                 }
             )
-            return body
+            return parsed.path, parse_qs(parsed.query)
 
-        def _send_json(self, code: int, payload: Any) -> None:
-            encoded = json.dumps(payload).encode("utf-8")
-            self.send_response(code)
-            self.send_header("Content-Type", "application/json")
-            self.send_header("Content-Length", str(len(encoded)))
-            self.end_headers()
-            self.wfile.write(encoded)
-
-        def _maybe_intercept(self) -> bool:
-            if state.force_redirect:
-                self.send_response(302)
-                self.send_header("Location", "https://example.invalid/redirect")
-                self.end_headers()
-                return True
-            if state.force_status is not None:
-                self._send_json(state.force_status, {"error": "forced"})
-                return True
-            if state.force_oversized:
-                blob = b'{"ok":true,"pad":"' + (b"a" * 4096) + b'"}'
-                self.send_response(200)
-                self.send_header("Content-Type", "application/json")
-                self.send_header("Content-Length", str(len(blob)))
-                self.end_headers()
-                self.wfile.write(blob)
-                return True
-            return False
+        def do_DELETE(self) -> None:
+            self._record("DELETE")
+            self._send_json(405, {"error": "unexpected delete"})
 
         def do_GET(self) -> None:
-            self._record_and_read()
-            if self._maybe_intercept():
+            path, query = self._record("GET")
+            if state.redirect_next:
+                state.redirect_next = False
+                self.send_response(302)
+                self.send_header("Location", "http://127.0.0.1:1/leak")
+                self.end_headers()
                 return
-            if self.path == "/api/health":
-                self._send_json(200, {"status": "ok", "worker": "mock"})
+            if state.truncate_next:
+                state.truncate_next = False
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", "200")
+                self.end_headers()
+                self.wfile.write(b'{"ok":')
+                self.wfile.flush()
                 return
-            if self.path.startswith("/api/search"):
+            if state.huge_int_next:
+                state.huge_int_next = False
+                raw = b'{"big": ' + (b"9" * 5000) + b"}"
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+                return
+
+            if path == "/api/health":
+                if state.health_fail:
+                    self._send_json(503, {"ok": False})
+                else:
+                    self._send_json(200, {"status": "ok", "version": "17.18.1"})
+                return
+
+            if path == "/api/search":
                 self._send_json(
                     200,
                     {
-                        "observations": state.search_observations,
-                        "sessions": [
-                            {"id": "s1", "project": "sage-proj"},
-                            {"id": "s2", "project": "other-proj"},
-                        ],
-                        "prompts": [
-                            {"id": "p1", "project": "sage-proj"},
-                            {"id": "p2", "project": "other-proj"},
-                        ],
-                        "totalResults": len(state.search_observations),
-                        "query": "architecture",
+                        "observations": [
+                            {"id": 17, "project": "sage-demo", "title": "Fix PR #79"},
+                            {"id": 98, "project": "other-proj", "title": "Cross-project leak"},
+                            {"id": 99, "project": None, "title": "Null project leak"},
+                            {"id": 100, "title": "Missing project leak"},
+                        ]
                     },
                 )
                 return
-            if self.path.startswith("/api/timeline"):
+
+            if path == "/api/timeline":
+                if state.timeline_fail:
+                    self._send_json(503, {"error": "timeline unavailable"})
+                    return
+                if state.timeline_error_payload:
+                    self._send_json(
+                        200, {"isError": True, "content": [{"type": "text", "text": "Observation #999 not found"}]}
+                    )
+                    return
+                if state.timeline_unverified_only:
+                    self._send_json(
+                        200,
+                        {"content": [{"type": "text", "text": "Free-form timeline prose without IDs"}]},
+                    )
+                    return
                 self._send_json(
                     200,
-                    {"content": [{"type": "text", "text": state.timeline_text}]},
+                    {
+                        "observations": [
+                            {"id": 17, "project": "sage-demo", "title": "Fix PR #79"},
+                            {"id": 98, "project": "other-proj", "title": "Leak"},
+                        ],
+                        "content": [
+                            {
+                                "type": "text",
+                                "text": "**💬 User Prompt #12**\nPrompt mentioning #200\n- #18 Verified neighbor\n- #98 Cross-project ID",
+                            }
+                        ],
+                    },
                 )
                 return
-            self._send_json(404, {"error": "not found"})
+
+            self._send_json(404, {"error": f"unexpected GET {path} {query}"})
 
         def do_POST(self) -> None:
-            body = self._record_and_read()
-            if self._maybe_intercept():
-                return
-            if self.path == "/api/context/semantic":
-                self._send_json(200, state.semantic_response)
-                return
-            if self.path == "/api/observations/batch":
-                items = [
-                    {"id": 31, "project": "sage-proj", "text": "Use v2 ToolProvider contracts."},
-                    {"id": 99, "project": "other-proj", "text": "Cross-project leak."},
-                ]
-                if state.batch_payload_mode == "list":
-                    self._send_json(200, items)
+            length = int(self.headers.get("Content-Length") or 0)
+            raw_body = self.rfile.read(length) if length > 0 else b""
+            body = json.loads(raw_body.decode("utf-8")) if raw_body else None
+            path, _ = self._record("POST", body)
+
+            if path == "/api/context/semantic":
+                if state.semantic_fail:
+                    self._send_json(503, {"error": "semantic unavailable"})
+                    return
+                q = body.get("q") if isinstance(body, dict) else None
+                if not isinstance(q, str) or len(q.strip()) < 20:
+                    self._send_json(200, {"context": "", "count": 0})
                 else:
-                    self._send_json(200, {"observations": items})
+                    self._send_json(200, state.semantic_payload)
                 return
-            if self.path == "/api/memory/save":
-                assert isinstance(body, dict)
-                state.saved_payloads.append(body)
-                self._send_json(200, {"id": 88, "status": "saved"})
+
+            if path == "/api/observations/batch":
+                if state.batch_fail:
+                    self._send_json(503, {"error": "batch unavailable"})
+                    return
+                assert body["countAccess"] is False
+                all_obs = {
+                    "17": {"id": 17, "project": "sage-demo", "title": "Fix PR #79", "text": "Obs 17"},
+                    "18": {"id": 18, "project": "sage-demo", "title": "Neighbor 18", "text": "Obs 18"},
+                    "98": {"id": 98, "project": "other-proj", "title": "Leak 98", "text": "Leak"},
+                    "99": {"id": 99, "project": None, "title": "Null 99", "text": "Null"},
+                    "100": {"id": 100, "title": "Missing 100", "text": "Missing"},
+                }
+                req_ids = [str(i) for i in body.get("ids", [])]
+                self._send_json(
+                    200,
+                    {"observations": [all_obs[i] for i in req_ids if i in all_obs]},
+                )
                 return
-            self._send_json(404, {"error": "not found"})
 
-    return Handler
+            self._send_json(404, {"error": f"unexpected POST {path}"})
 
-
-@pytest.fixture
-def mock_worker():
-    state = _MockWorkerState()
-    server = _ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(state))
+    server = http.server.ThreadingHTTPServer(("127.0.0.1", 0), _Handler)
     thread = threading.Thread(target=server.serve_forever, daemon=True)
     thread.start()
-    host, port = server.server_address
+    host, port = server.server_address[:2]
+    return server, f"http://{host}:{port}", state
+
+
+def test_loopback_only_blocks_remote_targets_and_no_writes(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("HTTP_PROXY", "http://127.0.0.1:9")
+    monkeypatch.setenv("HTTPS_PROXY", "http://127.0.0.1:9")
+
+    for bad_url in (
+        "https://example.com:37777",
+        "http://example.com:37777",
+        "http://user:pass@127.0.0.1:37777",
+        "http://127.0.0.1:37777?x=1",
+        "http://127.0.0.1:37777\r\n",
+        "ftp://127.0.0.1:37777",
+    ):
+        with pytest.raises(LocalClaudeMemError):
+            LocalClaudeMemConfig(project="sage-demo", worker_url=bad_url)
+
+    for bad_proj in ("", "   ", "sage\ndemo"):
+        with pytest.raises(LocalClaudeMemError):
+            LocalClaudeMemConfig(project=bad_proj)
+
+    # Zero runtime plugin or write/delete APIs exist in the example client
+    assert not hasattr(LocalClaudeMemClient, "save_memory")
+    assert not hasattr(LocalClaudeMemClient, "delete_memory")
+    assert not (Path(__file__).resolve().parents[3] / "sagents/v2/tool/plugins/claude_mem.py").exists()
+
+
+def test_provenance_filtering_structural_ids_and_routes() -> None:
+    assert filter_records_by_project(
+        [
+            {"id": 1, "project": "sage-demo"},
+            {"id": 2, "project": "other-proj"},
+            {"id": 3, "project": None},
+            {"id": 4},
+        ],
+        "sage-demo",
+    ) == [{"id": 1, "project": "sage-demo"}]
+
+    assert extract_structural_ids(
+        "**💬 User Prompt #12**\nPrompt mentioning #200\n- #17 Fix PR #79\n| #18 | Title #99 |\nObservation #19"
+    ) == ["17", "18", "19"]
+
+    server, base_url, state = _start_mock_worker()
     try:
-        yield f"http://{host}:{port}", state
+        client = LocalClaudeMemClient(
+            LocalClaudeMemConfig(project="sage-demo", worker_url=base_url, token="tok-123")
+        )
+
+        # Full read-only progressive recall with project-locked provenance
+        res = client.recall("architecture decision", limit=5)
+        assert res.ok is True
+        assert res.offline is False
+        assert res.partial is False
+        assert [o["id"] for o in res.observations] == [17, 18]
+
+        # Health never carries auth; all requests use clean User-Agent & zero browser headers
+        health_req = state.requests[0]
+        assert health_req["path"] == "/api/health"
+        assert health_req["headers"]["user-agent"] == USER_AGENT
+        assert "authorization" not in health_req["headers"]
+        assert "x-claude-mem-token" not in health_req["headers"]
+        for forbidden in ("origin", "referer", "sec-fetch-mode"):
+            assert forbidden not in health_req["headers"]
+
+        # Zero write/delete requests were ever sent
+        assert all(r["path"] != "/api/memory/save" and r["method"] != "DELETE" for r in state.requests)
+
+        # Short semantic query (< 20 chars) falls back to /api/search
+        before = len(state.requests)
+        short_sem = client.recall("short query", use_semantic=True)
+        assert short_sem.ok is True
+        assert any(r["path"] == "/api/search" for r in state.requests[before:])
+        assert not any(r["path"] == "/api/context/semantic" for r in state.requests[before:])
+
+        # Long semantic query (>= 20 chars) falls back to /api/search on semantic error
+        before_fail = len(state.requests)
+        state.semantic_fail = True
+        fail_sem = client.recall("architecture decision fallback", use_semantic=True)
+        assert fail_sem.ok is True
+        assert [o["id"] for o in fail_sem.observations] == [17, 18]
+        assert any(r["path"] == "/api/context/semantic" for r in state.requests[before_fail:])
+        assert any(r["path"] == "/api/search" for r in state.requests[before_fail:])
+        state.semantic_fail = False
+
+        # Long semantic query (>= 20 chars) hits /api/context/semantic & verifies IDs via batch;
+        # unverified free-form semantic/timeline prose without batch matches is omitted rather than returned.
+        state.semantic_payload = {"context": "Unverified prose with no batch ID", "count": 1}
+        state.timeline_unverified_only = True
+        unverified_sem = client.recall("architecture decision long query", use_semantic=True)
+        assert unverified_sem.ok is True
+        assert unverified_sem.observations == []
+        state.timeline_unverified_only = False
+        state.semantic_payload = {
+            "context": "**💬 User Prompt #12**\nPrompt mentioning #200\n- #17 Fix PR #79",
+            "count": 1,
+        }
+
+        # Cross-project anchor fails closed and omits unverified records
+        bad_anchor = client.recall("architecture", anchor="98")
+        assert bad_anchor.ok is False
+        assert any("anchor" in e for e in bad_anchor.errors)
+
+        # Timeline isError: true fails closed and never parses #999
+        state.timeline_error_payload = True
+        tl_err, tl_items, tl_cands = client.timeline(query="missing")
+        assert tl_err.ok is False
+        assert tl_items == [] and tl_cands == []
+        state.timeline_error_payload = False
+
+        # Partial failure (search succeeds, batch fails) reports partial=True, ok=False
+        state.batch_fail = True
+        partial_res = client.recall("architecture")
+        assert partial_res.ok is False
+        assert partial_res.partial is True
+        assert any("batch" in e for e in partial_res.errors)
+        state.batch_fail = False
+
+        # Redirect, truncated Content-Length, and >4300-digit integer JSON fail safely
+        state.redirect_next = True
+        assert client.health().ok is False
+
+        state.truncate_next = True
+        trunc_out = client.health()
+        assert trunc_out.ok is False and trunc_out.offline is True
+
+        state.huge_int_next = True
+        if hasattr(sys, "set_int_max_str_digits") and hasattr(sys, "get_int_max_str_digits"):
+            prev = sys.get_int_max_str_digits()
+            try:
+                sys.set_int_max_str_digits(4300)
+                assert client.health().ok is False
+            finally:
+                sys.set_int_max_str_digits(prev)
     finally:
         server.shutdown()
         server.server_close()
 
 
-def _context() -> RequestContext:
-    return RequestContext(
-        actor=ActorRef(principal_id="sage-tester", principal_type=PrincipalType.USER)
-    )
+def test_cli_demo_and_offline_degradation() -> None:
+    server, base_url, _ = _start_mock_worker()
+    try:
+        out = run_local_recall(project="sage-demo", query="architecture", worker_url=base_url)
+        assert out["mode"] == "local_loopback_readonly"
+        assert out["ok"] is True
+        assert [o["id"] for o in out["observations"]] == [17, 18]
 
-
-def _json_result(result) -> dict[str, Any]:
-    assert result.error is None
-    for block in result.content:
-        if isinstance(block, JsonBlock) and isinstance(block.value, dict):
-            return block.value
-    raise AssertionError("expected JsonBlock result")
-
-
-def test_url_and_project_fail_closed(mock_worker):
-    base_url, state = mock_worker
-    for bad_url in (
-        "https://remote.example.com:37777",
-        "http://user:pass@127.0.0.1:37777",
-        "http://127.0.0.1:37777?token=x",
-        "http://127.0.0.1:37777/sub",
-    ):
-        with pytest.raises(ClaudeMemError):
-            validate_worker_url(bad_url)
-    assert validate_worker_url("http://[::1]:37777/") == "http://[::1]:37777"
-    assert (
-        validate_worker_url("https://remote.example.com:37777", allow_remote=True)
-        == "https://remote.example.com:37777"
-    )
-
-    client = ClaudeMemClient(base_url, token="sage-tok")
-    for bad_project in ("", "   ", None):
-        with pytest.raises(ClaudeMemError):
-            client.search(project=bad_project)  # type: ignore[arg-type]
-        with pytest.raises(ClaudeMemError):
-            client.semantic_context(query="abc", project=bad_project)  # type: ignore[arg-type]
-        with pytest.raises(ClaudeMemError):
-            client.timeline(project=bad_project, anchor=1)  # type: ignore[arg-type]
-        with pytest.raises(ClaudeMemError):
-            client.observations_batch(ids=[1], project=bad_project)  # type: ignore[arg-type]
-        with pytest.raises(ClaudeMemError):
-            client.save_memory(text="note", project=bad_project)  # type: ignore[arg-type]
-    assert state.requests == []
-
-
-@pytest.mark.asyncio
-async def test_plugin_catalog_headers_and_progressive_disclosure(mock_worker):
-    base_url, state = mock_worker
-    plugin = ClaudeMemToolPlugin(client=ClaudeMemClient(base_url, token="sage-tok"))
-    run_id = str(uuid4())
-    tools = {tool.name: tool for tool in await plugin.list_tools(run_id=run_id)}
-    assert {
-        "claude_mem_health",
-        "claude_mem_search",
-        "claude_mem_timeline",
-        "claude_mem_observations",
-        "claude_mem_recall",
-        "claude_mem_save",
-    }.issubset(tools)
-    assert tools["claude_mem_recall"].side_effect_level == SideEffectLevel.READ
-    assert tools["claude_mem_save"].side_effect_level == SideEffectLevel.WRITE
-    assert tools["claude_mem_save"].requires_approval is True
-
-    # Short semantic query (< 3) must skip /api/context/semantic
-    assert plugin.client.semantic_context(query="ab", project="sage-proj")["skipped"] is True
-    assert state.requests == []
-
-    # Timeline anchor XOR query enforced
-    with pytest.raises(ClaudeMemError):
-        plugin.client.timeline(project="sage-proj")
-    with pytest.raises(ClaudeMemError):
-        plugin.client.timeline(project="sage-proj", anchor=31, query="architecture")
-    assert state.requests == []
-
-    # Health check exempt from token and emits User-Agent without browser headers
-    health_res = await plugin.execute(
-        ToolCall(
-            tool_call_id=str(uuid4()),
-            tool_name="claude_mem_health",
-            arguments={},
-            operation_id=str(uuid4()),
-            idempotency_key=str(uuid4()),
-            owner_run_id=run_id,
-        ),
-        _context(),
-    )
-    assert _json_result(health_res)["ok"] is True
-    health_headers = state.requests[0]["headers"]
-    assert health_headers["user-agent"] == USER_AGENT
-    assert "x-claude-mem-token" not in health_headers
-    assert "authorization" not in health_headers
-    for browser_header in ("origin", "referer", "sec-fetch-site", "sec-fetch-mode"):
-        assert browser_header not in health_headers
-
-    # 3-step progressive recall with semantic fallback + list batch payload
-    state.search_observations = []
-    state.semantic_response = {
-        "context": "## Relevant Past Work\n- #31 ToolProvider contract\n- #32 Follow-up",
-        "count": 2,
-    }
-    state.timeline_text = "Chronology around #31 and #32"
-    state.batch_payload_mode = "list"
-
-    recall_res = await plugin.execute(
-        ToolCall(
-            tool_call_id=str(uuid4()),
-            tool_name="claude_mem_recall",
-            arguments={"query": "contract", "project": "sage-proj", "limit": 5},
-            operation_id=str(uuid4()),
-            idempotency_key=str(uuid4()),
-            owner_run_id=run_id,
-        ),
-        _context(),
-    )
-    recall = _json_result(recall_res)
-    assert recall["ok"] is True
-    assert [o["id"] for o in recall["observations"]] == [31]
-    assert [s["id"] for s in recall["index"]["sessions"]] == ["s1"]
-    assert [p["id"] for p in recall["index"]["prompts"]] == ["p1"]
-    assert state.requests[1]["headers"]["x-claude-mem-token"] == "sage-tok"
-    assert state.requests[1]["headers"]["authorization"] == "Bearer sage-tok"
-    assert state.requests[2]["path"] == "/api/context/semantic"
-    assert "anchor=31" in state.requests[3]["path"]
-    assert "query=" not in state.requests[3]["path"]
-    assert state.requests[4]["path"] == "/api/observations/batch"
-    assert state.requests[4]["body"]["countAccess"] is False
-
-    await plugin.release_run(run_id)
-
-
-@pytest.mark.asyncio
-async def test_pre_save_redaction_and_empty_skip(mock_worker):
-    base_url, state = mock_worker
-    assert redact_sensitive_text("<pri<private>x</private>vate>leak</private>") == ""
-    assert redact_sensitive_text("keep <PRIVATE>secret tail") == "keep "
-
-    plugin = ClaudeMemToolPlugin(client=ClaudeMemClient(base_url))
-    run_id = str(uuid4())
-
-    skip_res = await plugin.execute(
-        ToolCall(
-            tool_call_id=str(uuid4()),
-            tool_name="claude_mem_save",
-            arguments={
-                "text": "<private>outer <Private>inner</private> unclosed",
-                "project": "sage-proj",
-            },
-            operation_id=str(uuid4()),
-            idempotency_key=str(uuid4()),
-            owner_run_id=run_id,
-        ),
-        _context(),
-    )
-    assert _json_result(skip_res)["skipped"] is True
-    assert state.requests == []
-
-    save_res = await plugin.execute(
-        ToolCall(
-            tool_call_id=str(uuid4()),
-            tool_name="claude_mem_save",
-            arguments={
-                "text": "Keep decision <private>nested <Private>secret</private> tail_leak",
-                "project": "sage-proj",
-                "title": "ADR <private>gho_1234567890abcdef</private> #2",
-                "metadata": {
-                    "auth": "BEARER secretTokenValue123",
-                    "k_<private>hiddenKey</private>": [
-                        "ok",
-                        {"api_key": "sk-ant-abcdefghijklmnop", "slack": "xoxb-1234567890-abcdef"},
-                    ],
-                    "pem": "-----BEGIN EC PRIVATE KEY-----\nabc\n-----END EC PRIVATE KEY-----",
-                },
-            },
-            operation_id=str(uuid4()),
-            idempotency_key=str(uuid4()),
-            owner_run_id=run_id,
-        ),
-        _context(),
-    )
-    assert _json_result(save_res)["saved"] is True
-    dumped = json.dumps(state.saved_payloads[0])
-    for leak in (
-        "secret",
-        "tail_leak",
-        "gho_1234567890abcdef",
-        "secretTokenValue123",
-        "hiddenKey",
-        "sk-ant-abcdefghijklmnop",
-        "xoxb-1234567890-abcdef",
-        "BEGIN EC PRIVATE KEY",
-    ):
-        assert leak not in dumped
-    assert state.saved_payloads[0]["text"] == "Keep decision"
-    assert state.saved_payloads[0]["title"] == "ADR  #2"
-
-
-@pytest.mark.asyncio
-async def test_offline_redirect_oversized_and_example_worker(mock_worker):
-    base_url, state = mock_worker
-    state.search_observations = [{"id": 31, "project": "sage-proj", "title": "Contract"}]
-    state.timeline_text = "Context around #31"
-    out = await example.run_worker_recall(
-        project="sage-proj", query="contract", worker_url=base_url, limit=5
-    )
-    assert out["offline"] is False
-    assert [o["id"] for o in out["observations"]] == [31]
-
-    dead = _ThreadingHTTPServer(("127.0.0.1", 0), _make_handler(state))
-    dead_port = dead.server_address[1]
-    dead.server_close()
-    offline_out = await example.run_worker_recall(
-        project="sage-proj", query="contract", worker_url=f"http://127.0.0.1:{dead_port}"
-    )
-    assert offline_out["offline"] is True
-    assert offline_out["observations"] == []
-
-    client = ClaudeMemClient(base_url)
-    state.force_redirect = True
-    assert client.search(project="sage-proj", query="x")["ok"] is False
-    state.force_redirect = False
-
-    state.force_status = 503
-    assert client.health()["ok"] is False
-    state.force_status = None
-
-    small = ClaudeMemClient(base_url, max_response_bytes=256)
-    state.force_oversized = True
-    assert small.health()["ok"] is False
-
-    assert extract_observation_ids("Refs #31 and #32 and #31") == [31, 32]
-    assert redact_recursive({"k": "v"})["k"] == "v"
-    assert ClaudeMemConfig.from_env({"CLAUDE_MEM_URL": base_url}).base_url == base_url
-
-
-@pytest.mark.asyncio
-async def test_mcp_configs_and_hosted_streamable_http_transport(monkeypatch):
-    stdio_cfg = claude_mem_mcp_server_config("stdio")
-    assert stdio_cfg.protocol == "stdio"
-    assert stdio_cfg.command == "npx"
-    assert stdio_cfg.args == ("-y", "claude-mem@17.18.1", "mcp")
-    assert PINNED_STDIO_MCP == "npx -y claude-mem@17.18.1 mcp"
-
-    http_cfg = claude_mem_mcp_server_config("streamable_http")
-    assert http_cfg.protocol == "streamable_http"
-    assert http_cfg.url == HOSTED_MCP_URL
-    assert http_cfg.api_key is None
-
-    seen_requests: list[httpx.Request] = []
-
-    def handle(request: httpx.Request) -> httpx.Response:
-        seen_requests.append(request)
-        if request.method != "POST":
-            return httpx.Response(405)
-        message = json.loads(request.content)
-        if "id" not in message:
-            return httpx.Response(202)
-        method = message["method"]
-        if method == "initialize":
-            result = {
-                "protocolVersion": "2025-03-26",
-                "capabilities": {"tools": {}},
-                "serverInfo": {"name": "claude-mem", "version": "17.18.1"},
-            }
-        elif method == "tools/list":
-            result = {
-                "tools": [
-                    {
-                        "name": "search",
-                        "inputSchema": {
-                            "type": "object",
-                            "properties": {"query": {"type": "string"}},
-                        },
-                    }
-                ]
-            }
-        else:
-            raise AssertionError(method)
-        return httpx.Response(
-            200, json={"jsonrpc": "2.0", "id": message["id"], "result": result}
+        proc = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "examples.v2.claude_mem_mcp",
+                "--project",
+                "sage-demo",
+                "--query",
+                "architecture",
+                "--worker-url",
+                base_url,
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
         )
+        cli_json = json.loads(proc.stdout)
+        assert cli_json["ok"] is True
+        assert [o["id"] for o in cli_json["observations"]] == [17, 18]
+    finally:
+        server.shutdown()
+        server.server_close()
 
-    def client_factory(headers=None, timeout=None, auth=None):
-        return httpx.AsyncClient(
-            headers=headers,
-            timeout=timeout,
-            auth=auth,
-            transport=httpx.MockTransport(handle),
-        )
-
-    def fake_transport(*args, **kwargs):
-        return streamablehttp_client(*args, **kwargs, httpx_client_factory=client_factory)
-
-    monkeypatch.setattr(plugin_mod, "streamablehttp_client", fake_transport)
-    res = await example.run_mcp_discovery(transport="streamable_http")
-    assert res["tools"] == ["mcp_claude_mem_search"]
-    assert seen_requests
-    for req in seen_requests:
-        assert str(req.url) == HOSTED_MCP_URL
-        assert req.headers["User-Agent"] == USER_AGENT
-        assert "Origin" not in req.headers
-        assert "Referer" not in req.headers
+    offline = example.run_local_recall(
+        project="sage-demo",
+        query="architecture",
+        worker_url="http://127.0.0.1:1",
+    )
+    assert offline["ok"] is False
+    assert offline["offline"] is True
+    assert offline["observations"] == []
