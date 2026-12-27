@@ -69,6 +69,7 @@ import argparse
 import http.client
 import ipaddress
 import json
+import math
 import os
 import re
 import urllib.error
@@ -210,7 +211,11 @@ def _payload_error_message(payload: Any) -> str | None:
 
 
 def _normalize_record_id(raw_id: Any) -> str | None:
-    """Return a clean non-empty ID string for valid int/str record IDs, else None."""
+    """Return a canonical positive decimal integer ID string, else None.
+
+    Matches Claude-Mem's SQLite ``INTEGER PRIMARY KEY AUTOINCREMENT`` observation
+    IDs and the ``/api/timeline`` numeric anchor contract.
+    """
     if isinstance(raw_id, bool) or raw_id is None:
         return None
     if isinstance(raw_id, int):
@@ -220,14 +225,12 @@ def _normalize_record_id(raw_id: Any) -> str | None:
         return sid if len(sid) <= MAX_ID_DIGITS else None
     if isinstance(raw_id, str):
         cleaned = raw_id.strip()
-        if not cleaned or cleaned.startswith(("+", "-")):
+        if not cleaned or not cleaned.isascii() or not cleaned.isdigit():
             return None
-        if cleaned.isascii() and cleaned.isdigit():
-            norm = cleaned.lstrip("0") or "0"
-            if norm == "0" or len(norm) > MAX_ID_DIGITS:
-                return None
-            return cleaned
-        return cleaned
+        norm = cleaned.lstrip("0") or "0"
+        if norm == "0" or len(norm) > MAX_ID_DIGITS:
+            return None
+        return norm
     return None
 
 
@@ -248,7 +251,7 @@ def _validate_anchor(anchor: Any) -> str:
     norm = cleaned.lstrip("0") or "0"
     if norm == "0" or len(norm) > MAX_ID_DIGITS:
         raise LocalClaudeMemError("timeline anchor must be a positive integer ID")
-    return cleaned
+    return norm
 
 
 def _parse_content_length_headers(headers: Any) -> tuple[int | None, str | None]:
@@ -277,13 +280,24 @@ def _parse_content_length_headers(headers: Any) -> tuple[int | None, str | None]
 
 
 def _bounded_parse_int(raw: str) -> int:
-    digits = raw[1:] if raw.startswith("-") else raw
+    digits = raw.removeprefix("-")
     norm = digits.lstrip("0") or "0"
     if len(digits) > MAX_JSON_INT_DIGITS or len(norm) > MAX_JSON_INT_DIGITS:
         raise ValueError(
             f"JSON integer exceeds {MAX_JSON_INT_DIGITS}-digit limit ({len(digits)} digits)"
         )
     return int(raw)
+
+
+def _bounded_parse_float(raw: str) -> float:
+    val = float(raw)
+    if not math.isfinite(val):
+        raise ValueError(f"Non-finite JSON number rejected: {raw}")
+    return val
+
+
+def _reject_non_finite_constant(raw: str) -> Any:
+    raise ValueError(f"Non-finite JSON constant rejected: {raw}")
 
 
 def _check_json_depth(text: str, max_depth: int = MAX_JSON_DEPTH) -> None:
@@ -467,7 +481,9 @@ class LocalClaudeMemClient:
         }
         body_bytes: bytes | None = None
         if json_body is not None:
-            body_bytes = json.dumps(json_body, ensure_ascii=False).encode("utf-8")
+            body_bytes = json.dumps(
+                json_body, ensure_ascii=False, allow_nan=False
+            ).encode("utf-8")
             headers["Content-Type"] = "application/json; charset=utf-8"
 
         if include_auth and path != "/api/health" and live_token is not None:
@@ -521,7 +537,12 @@ class LocalClaudeMemClient:
                 text = raw_bytes.decode("utf-8")
                 if text.strip():
                     _check_json_depth(text)
-                    parsed = json.loads(text, parse_int=_bounded_parse_int)
+                    parsed = json.loads(
+                        text,
+                        parse_int=_bounded_parse_int,
+                        parse_float=_bounded_parse_float,
+                        parse_constant=_reject_non_finite_constant,
+                    )
                 else:
                     parsed = None
                 return _HttpOutcome(ok=True, status=status, payload=parsed)
@@ -856,11 +877,16 @@ class LocalClaudeMemClient:
         clean_ids: list[str] = []
         seen_req: set[str] = set()
         for raw_id in ids:
-            sid = str(raw_id).strip()
+            sid = _normalize_record_id(raw_id)
             if sid and sid not in seen_req:
                 seen_req.add(sid)
                 clean_ids.append(sid)
         if not clean_ids:
+            if ids:
+                return _HttpOutcome(
+                    ok=False,
+                    error="No valid positive integer observation IDs requested",
+                ), []
             return _HttpOutcome(ok=True), []
 
         outcome = self._request_json(
@@ -1042,8 +1068,7 @@ class LocalClaudeMemClient:
                     )
                 elif (
                     len(a_items) == 1
-                    and a_items[0].get("id") is not None
-                    and str(a_items[0]["id"]).strip() == anchor_id
+                    and _normalize_record_id(a_items[0].get("id")) == anchor_id
                 ):
                     verified_anchor = anchor_id
                     pre_verified_items = a_items
@@ -1075,9 +1100,9 @@ class LocalClaudeMemClient:
                     )
                 pre_verified_items = p_items
                 verified_set = {
-                    str(it.get("id", "")).strip()
+                    rid
                     for it in p_items
-                    if it.get("id") is not None
+                    if (rid := _normalize_record_id(it.get("id"))) is not None
                 }
                 for cid in candidate_ids:
                     if cid in verified_set:
@@ -1120,17 +1145,17 @@ class LocalClaudeMemClient:
                 )
 
         verified_candidate_ids = [
-            str(it["id"]).strip()
+            rid
             for it in pre_verified_items
-            if it.get("id") is not None and str(it["id"]).strip()
+            if (rid := _normalize_record_id(it.get("id"))) is not None
         ]
         merged_ids: list[str] = []
         for sid in [
             *verified_candidate_ids,
             *[
-                str(item["id"]).strip()
+                rid
                 for item in tl_items
-                if item.get("id") is not None
+                if (rid := _normalize_record_id(item.get("id"))) is not None
             ],
             *tl_unverified_ids,
         ]:
@@ -1230,28 +1255,36 @@ def run_local_recall(
                 "project",
                 "query",
                 "limit",
-                "headers: X-Claude-Mem-Token / Authorization: Bearer "
-                "(only when explicit auth configured)",
+                (
+                    "headers: X-Claude-Mem-Token / Authorization: Bearer "
+                    "(only when explicit auth configured)"
+                ),
             ],
             "semantic": [
                 "q (only when len(trimmed) >= 20; falls back to /api/search on <20 chars or error)",
                 "project",
                 "limit",
-                "headers: X-Claude-Mem-Token / Authorization: Bearer "
-                "(only when explicit auth configured)",
+                (
+                    "headers: X-Claude-Mem-Token / Authorization: Bearer "
+                    "(only when explicit auth configured)"
+                ),
             ],
             "timeline": [
                 "project",
                 "anchor XOR query",
-                "headers: X-Claude-Mem-Token / Authorization: Bearer "
-                "(only when explicit auth configured)",
+                (
+                    "headers: X-Claude-Mem-Token / Authorization: Bearer "
+                    "(only when explicit auth configured)"
+                ),
             ],
             "observations_batch": [
                 "ids",
                 "project",
                 "countAccess=false",
-                "headers: X-Claude-Mem-Token / Authorization: Bearer "
-                "(only when explicit auth configured)",
+                (
+                    "headers: X-Claude-Mem-Token / Authorization: Bearer "
+                    "(only when explicit auth configured)"
+                ),
             ],
         },
     }
@@ -1299,7 +1332,7 @@ def main() -> None:
         use_semantic=args.semantic,
         anchor=args.anchor,
     )
-    print(json.dumps(output, indent=2, ensure_ascii=False))
+    print(json.dumps(output, indent=2, ensure_ascii=False, allow_nan=False))
 
 
 if __name__ == "__main__":

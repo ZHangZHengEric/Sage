@@ -55,7 +55,6 @@ def _start_mock_worker() -> tuple[http.server.ThreadingHTTPServer, str, _MockWor
     class _Handler(http.server.BaseHTTPRequestHandler):
         def log_message(self, fmt: str, *args: Any) -> None:
             del fmt, args
-            return
 
         def _send_json(self, code: int, payload: Any) -> None:
             raw = json.dumps(payload).encode("utf-8")
@@ -790,6 +789,128 @@ def test_r2_semantic_refusals_anchor_validation_and_framing() -> None:
         deep_out = client.health()
         assert deep_out.ok is False
         assert deep_out.refusal_code == "invalid_json"
+
+        # 4. Non-finite JSON constants (NaN/Infinity/-Infinity) & float overflow (1e309)
+        #    are refused before accepting any response, with ZERO semantic fallback,
+        #    and CLI output stays valid strict JSON.
+        def _send_raw_json(raw: bytes) -> Any:
+            def _fn(handler: http.server.BaseHTTPRequestHandler) -> None:
+                handler.send_response(200)
+                handler.send_header("Content-Type", "application/json")
+                handler.send_header("Content-Length", str(len(raw)))
+                handler.end_headers()
+                handler.wfile.write(raw)
+
+            return _fn
+
+        state.requests.clear()
+        state.semantic_raw_fn = _send_raw_json(b'{"context":"", "count":NaN}')
+        nan_sem_res = client.recall("architecture decision nan semantic check", use_semantic=True)
+        assert nan_sem_res.ok is False
+        assert nan_sem_res.fallback_used is None
+        assert nan_sem_res.observations == []
+        assert [r["path"] for r in state.requests] == ["/api/health", "/api/context/semantic"]
+
+        for bad_json_body in (
+            b'{"context":"", "count":Infinity}',
+            b'{"context":"", "count":-Infinity}',
+            b'{"context":"", "count":1e309}',
+        ):
+            state.requests.clear()
+            state.semantic_raw_fn = _send_raw_json(bad_json_body)
+            bad_sem_res = client.recall(
+                "architecture decision nonfinite semantic", use_semantic=True
+            )
+            assert bad_sem_res.ok is False
+            assert bad_sem_res.fallback_used is None
+            assert bad_sem_res.observations == []
+            assert [r["path"] for r in state.requests] == [
+                "/api/health",
+                "/api/context/semantic",
+            ]
+
+        # Observation containing an Infinity field is rejected cleanly and CLI stays strict JSON
+        state.raw_next = None
+        state.search_override = None
+
+        def _strict_parse_constant(tok: str) -> Any:
+            raise ValueError(f"Non-standard JSON constant in CLI output: {tok}")
+
+        state.semantic_raw_fn = _send_raw_json(
+            b'{"observations":[{"id":17,"project":"sage-demo","score":Infinity}]}'
+        )
+        cli_inf = subprocess.run(
+            [
+                sys.executable,
+                "-m",
+                "examples.v2.claude_mem_mcp",
+                "--project",
+                "sage-demo",
+                "--query",
+                "architecture decision infinity cli check",
+                "--semantic",
+                "--worker-url",
+                base_url,
+            ],
+            capture_output=True,
+            text=True,
+            check=True,
+        )
+        parsed_cli_inf = json.loads(cli_inf.stdout, parse_constant=_strict_parse_constant)
+        assert parsed_cli_inf["ok"] is False
+        assert parsed_cli_inf["observations"] == []
+        assert parsed_cli_inf["fallback_used"] is None
+
+        # Also verify non-finite Infinity observation in /api/search is refused cleanly
+        state.requests.clear()
+        state.raw_next = _send_raw_json(
+            b'{"observations":[{"id":17,"project":"sage-demo","score":Infinity}]}'
+        )
+        s_inf_out, s_inf_items = client.search("architecture")
+        assert s_inf_out.ok is False
+        assert s_inf_out.refusal_code == "invalid_json"
+        assert s_inf_items == []
+
+        # 5. Strictly positive decimal integer observation IDs: reject "bogus", "0", "-1", etc.
+        state.timeline_override = (200, {"observations": [], "content": []})
+        state.search_override = (
+            200,
+            {
+                "observations": [
+                    {"id": "bogus", "project": "sage-demo", "title": "Bogus string ID"},
+                    {"id": "0", "project": "sage-demo", "title": "Zero string ID"},
+                    {"id": "-1", "project": "sage-demo", "title": "Negative string ID"},
+                    {"id": True, "project": "sage-demo", "title": "Bool ID"},
+                    {"id": 1.5, "project": "sage-demo", "title": "Float ID"},
+                ]
+            },
+        )
+        state.batch_override = (
+            200,
+            {
+                "observations": [
+                    {"id": "bogus", "project": "sage-demo", "title": "Bogus string ID"}
+                ]
+            },
+        )
+        bogus_res = client.recall("architecture")
+        assert bogus_res.observations == []
+        assert bogus_res.omitted_unverified == 5
+        assert any("malformed or missing-id" in n for n in bogus_res.notes)
+
+        bogus_batch_out, bogus_batch_rows = client.get_observations_batch(["17"])
+        assert bogus_batch_out.ok is True
+        assert bogus_batch_rows == []
+        assert bogus_batch_out.malformed_count == 1
+        assert bogus_batch_out.missing_ids == ["17"]
+
+        bad_req_batch_out, bad_req_batch_rows = client.get_observations_batch(["bogus"])
+        assert bad_req_batch_out.ok is False
+        assert bad_req_batch_rows == []
+
+        state.search_override = None
+        state.timeline_override = None
+        state.batch_override = None
     finally:
         server.shutdown()
         server.server_close()
