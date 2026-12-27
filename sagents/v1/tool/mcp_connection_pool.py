@@ -20,6 +20,7 @@ from mcp.client.sse import sse_client
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamablehttp_client
 from mcp.shared.exceptions import McpError
+from mcp.types import CallToolRequest
 
 from sagents.v1.utils.logger import logger
 
@@ -257,6 +258,32 @@ def _is_safe_to_retry_session_error(exc: BaseException) -> bool:
         if context is not None:
             pending.append(context)
     return False
+
+
+def _mark_unexecuted_tool_calls(session: ClientSession) -> None:
+    """Make a tool request that never ran raise McpConnectionStaleError.
+
+    Only the request itself can prove that: the SDK sends others after the reply,
+    and they can fail with the same errors.
+    """
+    send_request = session.send_request
+
+    async def send(request: Any, *args: Any, **kwargs: Any) -> Any:
+        try:
+            return await send_request(request, *args, **kwargs)
+        except (anyio.ClosedResourceError, McpError) as exc:
+            # Either the connection was closed before the request was sent, or the
+            # server refused it with 404 because it does not know the session.
+            unexecuted = isinstance(exc, anyio.ClosedResourceError) or (
+                exc.error.code == 32600 and exc.error.message == "Session terminated"
+            )
+            if unexecuted and isinstance(request.root, CallToolRequest):
+                raise McpConnectionStaleError(
+                    f"MCP tool call was not executed: {exc or type(exc).__name__}"
+                ) from exc
+            raise
+
+    setattr(session, "send_request", send)
 
 
 def _same_server_params(left: ServerParams, right: ServerParams) -> bool:
@@ -771,13 +798,9 @@ class McpHttpClientPoolEntry:
                         tool_call_id=tool_call_id,
                     )
                 )
-            # The SDK validates a result against the listed tools, and a new session
-            # has not listed any. Unless we do it first, it asks for them after the
-            # reply, and an error there looks like the call was never sent.
-            await asyncio.wait_for(
-                client.list_tools(),
-                timeout=self.list_tools_timeout_seconds,
-            )
+            if isinstance(self.server_params, StreamableHttpServerParameters):
+                await self._list_tools_before_call(client)
+            _mark_unexecuted_tool_calls(client.session)
             result = await client.call_tool_mcp(
                 tool_name,
                 arguments,
@@ -808,6 +831,24 @@ class McpHttpClientPoolEntry:
             await self._close_client_instance(client)
             if registered:
                 await self._checkin_client(client)
+
+    async def _list_tools_before_call(self, client: FastMCPClient) -> None:
+        # The SDK validates a result against the listed tools, and lists them after
+        # the reply if the session has not done so. Losing the session there would
+        # lose the result of a call that succeeded.
+        try:
+            await asyncio.wait_for(
+                client.list_tools(),
+                timeout=self.list_tools_timeout_seconds,
+            )
+        except asyncio.TimeoutError:
+            raise
+        except Exception as exc:
+            if not _is_connection_error(exc):
+                raise
+            raise McpConnectionStaleError(
+                f"MCP connection failed before the tool call: {exc}"
+            ) from exc
 
     async def _warn_if_call_stalled(
         self,
@@ -1035,15 +1076,8 @@ class McpConnectionPool:
                         f"server={key}, tool={tool_name}, error={exc}"
                     )
                 except Exception as exc:
-                    safe_to_retry = _is_safe_to_retry_session_error(exc)
-                    if entry.closed or safe_to_retry:
+                    if entry.closed or _is_safe_to_retry_session_error(exc):
                         await self._discard_http_client_entry(key, entry)
-                    if safe_to_retry and attempt + 1 < attempts:
-                        call_logger.warning(
-                            f"MCP session unavailable before tool execution; "
-                            f"reconnecting once: server={key}, tool={tool_name}"
-                        )
-                        continue
                     # The request may already have reached the MCP server. Do not
                     # retry automatically because tools may have side effects.
                     raise
