@@ -40,6 +40,7 @@ ref: v2-ENV_VARS
 | `SAGE_SERVER_COOKIE_SECURE` | `true`; explicitly use `false` only for local HTTP development |
 | `SAGE_SERVER_ADMIN_USERNAME` | `admin` (initial administrator) |
 | `SAGE_SERVER_ADMIN_PASSWORD` | No default; required when creating the initial administrator |
+| `SAGE_SERVER_SANDBOX_NETWORK_MODE` | `unrestricted`; `none` disables network access, `public_only` permits public destinations, and `unrestricted` permits all destinations. |
 | `SAGE_SERVER_EXECUTION_SHELL_MODE` | `sandboxed`; `ask` / `sandboxed` / `deny` |
 | `SAGE_SERVER_LINUX_EXECUTION_UID` | Unset; Linux sandbox execution user ID. Set together with GID; both must be integers from `1` to `4294967294` (non-root). |
 | `SAGE_SERVER_LINUX_EXECUTION_GID` | Unset; Linux sandbox execution group ID. Set together with UID; both must be integers from `1` to `4294967294` (non-root). |
