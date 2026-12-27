@@ -72,6 +72,8 @@ class AgentLoopCheckpointState(StrictModel):
     # a Tool and injects the Judge reason only into that inference request.
     force_tool_choice_required_next: bool = False
     pending_continuation_reason: str | None = None
+    # A terminal goal needs one text-only reply, including after a checkpoint.
+    goal_reply_summary: str | None = None
     # A Flow boundary is a one-shot host signal. It remains checkpointed while
     # tools run or the Run is suspended, then is consumed by FlowBoundaryRule.
     pending_flow_boundary: Literal["complete_node", "continue_node"] | None = None
@@ -142,6 +144,8 @@ class AgentLoopCheckpointCodec:
             "retry_model_step",
             "recovery_run_prefix",
         }
+        if state.goal_reply_summary is None:
+            excluded.add("goal_reply_summary")
         if not include_history_base:
             excluded.add("storage_history_base")
         payload = state.model_dump(mode="json", exclude=excluded)

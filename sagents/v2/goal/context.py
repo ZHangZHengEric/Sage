@@ -12,20 +12,10 @@ from sagents.v2.agent.policy import (
 )
 from sagents.v2.context.contracts import ContextSegment, ContextStability
 from sagents.v2.contracts.commands import StartRun
-from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo
 from sagents.v2.i18n import tr
 from sagents.v2.prompt_i18n import run_prompt_language
 
-from .contracts import GoalBlock
 from .state import GoalStateService
-
-
-def _blocked_params(blocker: GoalBlock) -> dict[str, str]:
-    return {
-        "reason": blocker.reason,
-        "remaining": blocker.remaining_work,
-        "resume": blocker.resume_conditions,
-    }
 
 
 def _goal_guidance(decision: ContinuationDecision, language: str | None) -> str:
@@ -64,11 +54,9 @@ class GoalContextProvider:
             instructions = tr("goal.create_instruction", language)
             body = f"<goal_mode>\n{instructions}\n</goal_mode>"
         else:
-            if state.blocker is not None:
+            if state.blocked:
                 status = "blocked"
-                instructions = escape(
-                    tr("goal.blocked_result", language, **_blocked_params(state.blocker))
-                )
+                instructions = tr("goal.blocked_explanation", language)
             elif state.completed:
                 status = "completed"
                 instructions = tr("goal.explanation_required", language)
@@ -106,26 +94,12 @@ class GoalCompletionGatePolicy:
         if not await self.goals.is_goal_mode(context.run_id):
             return await self.base.decide(context)
         state = await self.goals.get(context.run_id)
-        if state is not None and state.blocker is not None:
-            # End this attempt without a success signal or another model call.
-            params = _blocked_params(state.blocker)
-            message = tr("goal.blocked_result", context.language, **params)
-            return ContinuationDecision(
-                action=ContinuationAction.FAIL,
-                reason_code="goal.blocked",
-                reason=message,
-                error=RuntimeErrorInfo(
-                    code="goal.blocked",
-                    category=ErrorCategory.VALIDATION,
-                    message=message,
-                    message_key="goal.blocked_result",
-                    message_params=params,
-                    metadata=state.blocker.model_dump(mode="json"),
-                ),
-            )
-        if state is not None and state.completed:
-            # Text accompanying a Tool call precedes its result. Require a
-            # subsequent user-facing reply after completion has been confirmed.
+        if state is not None and (state.completed or state.blocked):
+            # A settled goal bypasses the judge. Text in the tool-calling response
+            # precedes the result, so collect one user-facing reply afterwards.
+            blocked = state.blocked
+            status = state.status
+            summary = state.blocked_summary if blocked else state.completion_summary
             needs_tool_result = any(
                 call.name != "turn_status" for call in context.response.tool_calls
             )
@@ -133,12 +107,17 @@ class GoalCompletionGatePolicy:
                 return ContinuationDecision(
                     action=ContinuationAction.CONTINUE_STEP,
                     reason_code="goal.explanation_required",
-                    reason=tr("goal.explanation_required", context.language),
+                    reason=tr(
+                        "goal.blocked_explanation" if blocked else "goal.explanation_required",
+                        context.language,
+                    ),
+                    metadata={"goal_status": status, "goal_summary": summary},
                 )
             return ContinuationDecision(
                 action=ContinuationAction.COMPLETE_RUN,
-                reason_code="goal.complete",
-                reason=tr("goal.complete_reason", context.language),
+                reason_code="goal.blocked" if blocked else "goal.complete",
+                reason=summary if blocked and summary else tr("goal.complete_reason", context.language),
+                metadata={"goal_status": status},
             )
 
         decision = await self.base.decide(context)

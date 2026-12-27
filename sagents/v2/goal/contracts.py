@@ -10,7 +10,7 @@ from sagents.v2.contracts.common import Identifier, StrictModel
 
 
 class GoalBlock(StrictModel):
-    """What prevented delivery and what would allow a new attempt."""
+    """Legacy structured blocker retained for replay of pre-summary journals."""
 
     reason: str = Field(min_length=1)
     attempted_alternatives: tuple[Annotated[str, Field(min_length=1)], ...]
@@ -27,9 +27,16 @@ class GoalState(StrictModel):
     completed: bool = False
     completion_summary: str | None = None
     completed_tool_call_id: Identifier | None = None
+    blocked_summary: str | None = None
     blocker: GoalBlock | None = None
     blocked_tool_call_id: Identifier | None = None
 
     @property
     def blocked(self) -> bool:
-        return self.blocker is not None
+        return self.blocked_summary is not None or self.blocker is not None
+
+    @property
+    def status(self) -> Literal["active", "completed", "blocked"]:
+        if self.blocked:
+            return "blocked"
+        return "completed" if self.completed else "active"

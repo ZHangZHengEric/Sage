@@ -201,7 +201,7 @@ async def test_exiting_goal_mode_does_not_inherit_questionnaire_goal():
 async def test_completed_goal_waits_for_post_tool_summary(tool_name, text, expected):
     goals = SimpleNamespace(
         is_goal_mode=AsyncMock(return_value=True),
-        get=AsyncMock(return_value=SimpleNamespace(completed=True, blocker=None)),
+        get=AsyncMock(return_value=GoalState(content="Ship", created_tool_call_id="submit", completed=True, completion_summary="Done")),
     )
     base = SimpleNamespace(decide=AsyncMock())
     response = ModelResponse(
@@ -249,7 +249,7 @@ async def test_goal_update_returns_summary_guidance_including_repeated_call(
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "mode,state",
-    [("goal", None), ("goal", SimpleNamespace(completed=False, blocker=None)), ("plan", None)],
+    [("goal", None), ("goal", GoalState(content="Ship", created_tool_call_id="submit")), ("plan", None)],
 )
 @pytest.mark.parametrize("action", list(ContinuationAction))
 async def test_completion_gate_preserves_host_decisions_and_only_blocks_completion(
@@ -307,7 +307,7 @@ async def test_completion_gate_preserves_host_decisions_and_only_blocks_completi
 
 @pytest.mark.asyncio
 async def test_goal_update_blocked_requires_active_goal_and_valid_evidence():
-    invocation = SimpleNamespace(call=SimpleNamespace(owner_run_id="run"))
+    invocation = SimpleNamespace(call=SimpleNamespace(owner_run_id="run"), request_context=SimpleNamespace(language="en"))
     active = GoalState(content="Deliver", created_tool_call_id="submit")
     blocker = GoalBlock(
         reason="No permission", attempted_alternatives=(),
@@ -319,22 +319,23 @@ async def test_goal_update_blocked_requires_active_goal_and_valid_evidence():
     tools = PlanningTools(
         cast("OfficialToolRuntime", SimpleNamespace(goal_state_service=goals))
     )
-    args = blocker.model_dump(mode="json")
+    args = {"summary": "  Need permission to publish.  "}
     with pytest.raises(ValueError, match="only in goal mode"):
         await tools.goal_update("blocked", invocation=invocation, **args)
     goals.is_goal_mode.return_value = True
-    with pytest.raises(ValueError):
-        await tools.goal_update("blocked", invocation=invocation, **{**args, "reason": " "})
     for invalid in (
-        {"status": "paused"},
-        {"status": "completed"},
+        {"status": "paused", "summary": "Waiting"},
         {"status": "completed", "summary": "  "},
-        {"status": "completed", "summary": "ok", "attempted_alternatives": []},
-        {"status": "blocked", **args, "summary": "ok"},
-        *({"status": "blocked", **args, key: None} for key in args),
+        {"status": "blocked", "summary": "  "},
+        {"status": "blocked", "summary": None},
     ):
         with pytest.raises(ValueError):
             await tools.goal_update(invocation=invocation, **invalid)
+    result = await tools.goal_update("blocked", invocation=invocation, **args)
+    assert result == {
+        "status": "blocked", "summary": args["summary"].strip(),
+        "next_step": tr("goal.blocked_explanation", "en"),
+    }
     for state in (
         None,
         active.model_copy(update={"completed": True}),
@@ -365,3 +366,7 @@ async def test_goal_replay_respects_first_successful_terminal_call(succeeded, le
     ])
     state = await GoalStateService(cast("GoalStateReader", journal)).get("run")
     assert state and state.blocked == succeeded and state.completed != succeeded
+    if succeeded:
+        assert state.blocker and state.blocker.resume_conditions == "Get license"
+        assert state.blocked_summary and "Missing license" in state.blocked_summary
+        assert state.status == "blocked"

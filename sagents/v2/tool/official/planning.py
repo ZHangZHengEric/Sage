@@ -4,7 +4,6 @@ from __future__ import annotations
 
 from typing import Any, Literal
 
-from sagents.v2.goal.contracts import GoalBlock
 from sagents.v2.i18n import tr
 from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
 from sagents.v2.tool import SideEffectLevel, ToolInvocation, tool
@@ -171,30 +170,19 @@ class PlanningTools:
 
     @tool(
         description=(
-            "Update the active goal. Use completed with a summary after verifying "
-            "every criterion. Use blocked with the reason, alternatives tried, "
-            "remaining work and resume conditions only after three consecutive "
-            "checks find the same unavoidable blocker, no progress and no viable "
-            "work left. Set fields for the other status to null."
+            "Update the active goal. Use completed after verifying every criterion. "
+            "Use blocked only after three consecutive checks find the same unavoidable "
+            "blocker, no progress and no viable work left. Summarize the result or "
+            "the blocker and what is needed to resume."
         ),
         input_schema={
             "type": "object",
             "properties": {
                 "status": {"type": "string", "enum": ["completed", "blocked"]},
-                "summary": {"type": ["string", "null"], "minLength": 1},
-                "reason": {"type": ["string", "null"], "minLength": 1},
-                "attempted_alternatives": {
-                    "type": ["array", "null"],
-                    "items": {"type": "string", "minLength": 1},
-                },
-                "remaining_work": {"type": ["string", "null"], "minLength": 1},
-                "resume_conditions": {"type": ["string", "null"], "minLength": 1},
+                "summary": {"type": "string", "minLength": 1},
                 "session_id": {"type": ["string", "null"]},
             },
-            "required": [
-                "status", "summary", "reason", "attempted_alternatives",
-                "remaining_work", "resume_conditions", "session_id",
-            ],
+            "required": ["status", "summary", "session_id"],
             "additionalProperties": False,
         },
         strict=True,
@@ -203,11 +191,7 @@ class PlanningTools:
         self,
         status: Literal["completed", "blocked"],
         invocation: ToolInvocation,
-        summary: str | None = None,
-        reason: str | None = None,
-        attempted_alternatives: list[str] | None = None,
-        remaining_work: str | None = None,
-        resume_conditions: str | None = None,
+        summary: str,
         session_id: str | None = None,
     ) -> dict[str, Any]:
         del session_id
@@ -223,28 +207,19 @@ class PlanningTools:
         if state.blocked:
             raise ValueError("a blocked goal cannot be updated")
 
+        if status not in {"completed", "blocked"}:
+            raise ValueError("goal_update status must be completed or blocked")
+        if not isinstance(summary, str) or not summary.strip():
+            raise ValueError("goal summary must not be empty")
+        normalized = summary.strip()
         if status == "blocked":
             if state.completed:
                 raise ValueError("a completed goal cannot be blocked")
-            if summary is not None:
-                raise ValueError("blocked requires a null summary")
-            blocker = GoalBlock.model_validate({
-                "reason": reason,
-                "attempted_alternatives": attempted_alternatives,
-                "remaining_work": remaining_work,
-                "resume_conditions": resume_conditions,
-            })
-            return {"status": status, **blocker.model_dump(mode="json")}
-
-        if status != "completed":
-            raise ValueError("goal_update status must be completed or blocked")
-        if any(value is not None for value in (
-            reason, attempted_alternatives, remaining_work, resume_conditions
-        )):
-            raise ValueError("completed requires null blocker fields")
-        normalized = (summary or "").strip()
-        if not normalized:
-            raise ValueError("completion summary must not be empty")
+            return {
+                "status": status,
+                "summary": normalized,
+                "next_step": tr("goal.blocked_explanation", invocation.request_context.language),
+            }
         return {
             "status": status,
             "content": state.content,

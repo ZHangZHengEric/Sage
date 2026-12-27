@@ -110,6 +110,7 @@ def test_every_fixed_error_and_validation_key_resolves_for_every_locale(language
         "goal.audit",
         "goal.feedback",
         "goal.blocked_result",
+        "goal.blocked_explanation",
         "plan.submitted_instruction",
         "plan.explanation_required",
         "plan.submitted_reason",

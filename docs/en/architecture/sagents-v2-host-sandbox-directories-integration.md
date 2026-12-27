@@ -74,9 +74,11 @@ Builder accepts host policies through public agent.continuation-policy without c
 
 While Goal is incomplete or Plan unsubmitted, existing CONTINUE_STEP, FAIL and REQUEST_INTERACTION decisions pass through with reason_code, reason, metadata and usage intact. Premature COMPLETE_RUN/COMPLETE_TURN/HANDOFF becomes continuation while preserving metadata and usage. goal_update(status='completed'), user-approved Plan submission and final explanation remain required.
 
-Goal mode exposes two goal tools. Use goal_submit to set the goal and goal_update to record its status. The strict schema requires summary for completed and reason, attempted_alternatives, remaining_work and resume_conditions for blocked. Pass null for fields belonging to the other status and an empty array if no alternatives were viable. Older calls remain replayable.
+Goal mode exposes two tools. Call `goal_submit` once for the objective and acceptance criteria. The strict `goal_update` schema requires `status` (`completed` or `blocked`), a nonblank `summary`, and a nullable `session_id`. Older structured blocker records remain readable.
 
-For an active Goal, the gate uses the Judge verdict to guide the next step. The agent resolves routine choices within its authority, tries viable alternatives and verifies delivery against the acceptance criteria. After three consecutive checks confirm the same unavoidable blocker without progress and no independent work remains, the agent can call `goal_update(status='blocked')` with the reason, attempted alternatives, remaining work and conditions to resume. The agent evaluates these checks. A successful call records the blocked goal and ends the Run as failed with code `goal.blocked`. A host can start a new Run when the conditions are met.
+While the goal is active, Judge feedback guides further work. Verify all criteria before recording completion. Record a blocker only after three consecutive checks confirm the same obstacle, no progress and no independent work left. Summarize the cause and conditions to resume. The agent evaluates these checks.
+
+Both outcomes bypass the Judge and request a final text-only reply. The Run then completes normally. Check `GoalStateService.get(run_id)` for the goal status or read the terminal continuation reason (`goal.complete` or `goal.blocked`). A blocked goal retains its outputs and can be pursued in a new Run once the blocker is resolved.
 
 Host recovery markers such as metadata.host_autonomous_replan persist in continuation.decided.data.details, while usage goes to usage.recorded. Count recoveries from canonical Run events so context reduction/restarts do not reset them. Existing judge.continue guidance enters the next inference normally.
 

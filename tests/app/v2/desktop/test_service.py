@@ -3412,10 +3412,6 @@ async def test_goal_mode_requires_goal_update_after_rechecking(tmp_path):
                                     arguments={
                                         "status": "completed",
                                         "summary": "All acceptance checks pass.",
-                                        "reason": None,
-                                        "attempted_alternatives": None,
-                                        "remaining_work": None,
-                                        "resume_conditions": None,
                                         "session_id": None,
                                     },
                                 ),
@@ -3476,8 +3472,7 @@ async def test_goal_survives_repeated_questionnaires_and_service_restart(tmp_pat
             steps.extend((step(assertion=active_goal), step(ModelToolCall(tool_call_id="complete", name="goal_update",
                 arguments={
                     "status": "completed", "summary": "Persistence verified.",
-                    "reason": None, "attempted_alternatives": None,
-                    "remaining_work": None, "resume_conditions": None, "session_id": None,
+                    "session_id": None,
                 }), text="Persistence verified.", assertion=active_goal), step()))
         service, _, _ = desktop(tmp_path, model=ScriptedModelProvider(tuple(steps)))
         try:
@@ -3515,8 +3510,7 @@ async def test_confirmed_plan_becomes_the_goal_system_context(tmp_path, rebuild_
     remaining = (step(text="The approved Plan has been saved."),
         step(ModelToolCall(tool_call_id="goal_update", name="goal_update", arguments={
                     "status": "completed", "summary": "The plan and checks passed.",
-                    "reason": None, "attempted_alternatives": None,
-                    "remaining_work": None, "resume_conditions": None, "session_id": None,
+                    "session_id": None,
                 }),
             text="The confirmed plan was executed and verified.", assertion=confirmed), step(text="Checks passed."))
     first = step(ModelToolCall(tool_call_id="submit_plan", name="goal_submit", arguments={"content": content}))

@@ -28,7 +28,9 @@ from sagents.v2.model.provider import ModelProvider
 from sagents.v2.tool.contracts import ToolDefinition
 from sagents.v2.tool.localization import localize_tool_definition
 from sagents.v2.tool.provider import ToolCatalog
-from sagents.v2.tool.selection import ToolSearchPolicy, ToolSelectionPolicy, ToolSelectionRequest
+from sagents.v2.tool.selection import (
+    ToolSearchPolicy, ToolSelectionPolicy, ToolSelectionRequest, ToolSelectionResult,
+)
 from sagents.v2.contracts.common import new_id
 
 
@@ -88,27 +90,36 @@ class DefaultAgentStepRequestBuilder:
         pending_continuation_reason: str | None,
         language: str | None,
         run_snapshot: RunSnapshot | None = None,
+        text_only: bool = False,
     ) -> PreparedAgentStep:
-        catalog_tools = await self.tool_catalog.list_tools(run_id=run_id)
-        catalog_tools = tools_for_invocation_mode(
-            catalog_tools, command.invocation_mode
-        )
         model_binding = command.config.model_bindings.get("primary", "primary")
         capabilities = await media_capabilities(self.model, model_binding)
-        catalog_tools = filter_media_tools(catalog_tools, capabilities)
-        search_policy = isinstance(self.tool_selection_policy, ToolSearchPolicy)
-        window = getattr(self.context_assembler, "windowed_ledger", None)
-        selection = self.tool_selection_policy.select(
-            ToolSelectionRequest(
-                run_id=run_id,
-                tools=catalog_tools,
-                direct_tools=self.direct_tools,
-                messages=(
-                    await window(command, messages, run_id=run_id)
-                    if window and not search_policy else messages
-                ),
+        search_policy = not text_only and isinstance(self.tool_selection_policy, ToolSearchPolicy)
+        if text_only:
+            # A terminal Goal reply has no executable tools or hidden tool index.
+            # Keep request-budget and tool-selection diagnostics consistent.
+            selection = ToolSelectionResult(
+                tools=(), strategy="text_only", catalog_count=0,
+                selected_count=0, schema_characters=0,
             )
-        )
+        else:
+            catalog_tools = await self.tool_catalog.list_tools(run_id=run_id)
+            catalog_tools = tools_for_invocation_mode(
+                catalog_tools, command.invocation_mode
+            )
+            catalog_tools = filter_media_tools(catalog_tools, capabilities)
+            window = getattr(self.context_assembler, "windowed_ledger", None)
+            selection = self.tool_selection_policy.select(
+                ToolSelectionRequest(
+                    run_id=run_id,
+                    tools=catalog_tools,
+                    direct_tools=self.direct_tools,
+                    messages=(
+                        await window(command, messages, run_id=run_id)
+                        if window and not search_policy else messages
+                    ),
+                )
+            )
         response_language = str(
             command.config.metadata.get("response_language") or language or "en"
         )

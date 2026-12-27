@@ -47,7 +47,7 @@ from sagents.v2.model.contracts import (
 )
 from sagents.v2.model.media_evidence import media_evidence
 from sagents.v2.model.delivery_text import clean_delivery_text
-from sagents.v2.contracts.model_recovery import ModelRecoveryAction, ModelRecoveryState, ModelFailure, ModelFailureKind
+from sagents.v2.contracts.model_recovery import ModelRecoveryAction, ModelRecoveryState, ModelFailure, ModelFailureKind, ModelTermination
 from sagents.v2.model.recovery_policy import (
     ModelRecoveryPolicy, checked_response, reserve_recovery, failure_from_error, project_retry_request,
 )
@@ -1823,13 +1823,15 @@ class AgentLoopEngine:
             # no process-local preparation state. Expanded tools were restored
             # from the checkpoint; prepare the current catalog before select().
             try:
-                await self._prepare_tool_selection(
-                    command=command,
-                    run_id=run.run_id,
-                    session_id=run.session_id,
-                    messages=state.messages,
-                    language=context.language,
-                )
+                text_only = state.goal_reply_summary is not None
+                if not text_only or not self._builtin_step_request_builder:
+                    await self._prepare_tool_selection(
+                        command=command,
+                        run_id=run.run_id,
+                        session_id=run.session_id,
+                        messages=state.messages,
+                        language=context.language,
+                    )
                 prepared_step = await self.step_request_builder.prepare(
                     command=command,
                     run_id=run.run_id,
@@ -1838,7 +1840,8 @@ class AgentLoopEngine:
                     messages=state.messages,
                     pending_continuation_reason=state.pending_continuation_reason,
                     language=context.language,
-                    **({"run_snapshot": run} if self._builtin_step_request_builder else {}),
+                    **({"run_snapshot": run, "text_only": text_only}
+                       if self._builtin_step_request_builder else {}),
                 )
             except SageV2Error as exc:
                 run = await self.runtime.get_run(run.run_id)
@@ -1868,6 +1871,13 @@ class AgentLoopEngine:
             with measure_framework_phase("model_dispatch_control_read"):
                 run = await self.runtime.get_run(run.run_id)
             tools = prepared_step.tools
+            if text_only and not self._builtin_step_request_builder:
+                # Custom builders use the original port without the text_only option.
+                tools = ()
+                request = request.model_copy(update={
+                    "tools": (), "tool_choice": None,
+                    "messages": tuple(m for m in request.messages if not m.metadata.get("runtime_tool_index")),
+                })
             projected_messages = request.messages
             system_requirements = self._system_requirements(request.messages)
             system_layout = self._system_layout(request.messages)
@@ -2504,6 +2514,10 @@ class AgentLoopEngine:
                 # runs created before Tool choice became explicitly auto.
                 "force_tool_choice_required_next": False,
                 "pending_continuation_reason": continuation_reason,
+                "goal_reply_summary": (
+                    decision.metadata.get("goal_summary")
+                    if decision.reason_code == "goal.explanation_required" else None
+                ),
             }
         )
         run, checkpoint = await self.persistence.commit_continuation(
@@ -3068,6 +3082,18 @@ class AgentLoopEngine:
                 if text and not response.text:
                     response = ModelResponse.model_validate({
                         **response.model_dump(), "text": text, "termination": None,
+                    })
+                if state.goal_reply_summary and (
+                    response.tool_calls or not response.text.strip()
+                ) and response.termination in {
+                    ModelTermination.COMPLETE, ModelTermination.TOOL_CALLS, ModelTermination.EMPTY,
+                }:
+                    # This step is text-only. Preserve usage, discard unsolicited
+                    # calls and fall back to the recorded summary for an empty reply.
+                    response = ModelResponse.model_validate({
+                        **response.model_dump(), "tool_calls": (), "finish_reason": "stop",
+                        "termination": None,
+                        "text": response.text if response.text.strip() else state.goal_reply_summary,
                     })
                 checked_response(response, request)
         except SageV2Error as exc:

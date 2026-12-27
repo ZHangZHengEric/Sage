@@ -170,12 +170,19 @@ class GoalStateService:
                 continue
             status = _LEGACY_UPDATES.get(call.tool_name, arguments.get("status"))
             if status == "blocked":
-                blocker = GoalBlock.model_validate({
-                    key: arguments[key] for key in GoalBlock.model_fields if key in arguments
+                summary = str(arguments.get("summary") or "").strip()
+                # Old goal_blocked and seven-field goal_update both used this shape.
+                blocker = None
+                if not summary:
+                    blocker = GoalBlock.model_validate({
+                        key: arguments[key] for key in GoalBlock.model_fields if key in arguments
+                    })
+                    summary = " ".join((blocker.reason, blocker.remaining_work, blocker.resume_conditions))
+                state = state.model_copy(update={
+                    "blocker": blocker,
+                    "blocked_summary": summary,
+                    "blocked_tool_call_id": call.tool_call_id,
                 })
-                state = state.model_copy(
-                    update={"blocker": blocker, "blocked_tool_call_id": call.tool_call_id}
-                )
             elif status == "completed":
                 state = state.model_copy(
                     update={
