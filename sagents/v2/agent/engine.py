@@ -164,7 +164,7 @@ from sagents.v2.contracts.run_state import (
 from sagents.v2.contracts.commands import CancelRun, InputItem, StartRun
 from sagents.v2.runtime.contracts import RuntimePort
 from sagents.v2.runtime.session.contracts import EventDraft
-from sagents.v2.prompt_i18n import run_prompt_language
+from sagents.v2.prompt_i18n import prompt_text, run_prompt_language
 from sagents.v2.i18n import (
     error_recovery_payload,
     localize_error,
@@ -407,6 +407,22 @@ class AgentLoopEngine:
             pending_flow_boundary=command.config.flow_boundary,
             self_configuration_revision=configuration_revision,
         )
+        opening_drafts = ()
+        if self.stream_conversation_replies:
+            from sagents.v2.agent.multi_agent.fibre import opening_for
+
+            opening = opening_for(command)
+            if opening:
+                item = self._item(
+                    new_id("item"), run.run_id, turn_id, None,
+                    MessageItemData(role="assistant", content=(TextBlock(text=opening),),
+                                    metadata={"fibre_opening": True}),
+                )
+                # Commit with the first checkpoint, before retrieval and model latency.
+                opening_drafts = (EventDraft(
+                    type="message.completed", turn_id=turn_id, item_id=item.item_id,
+                    data=ItemEventData(operation="completed", item=item, display_in_conversation=True),
+                ),)
         run, turn_checkpoint = await self.persistence.commit_step_checkpoint(
             run,
             state,
@@ -417,6 +433,7 @@ class AgentLoopEngine:
                     turn_id=turn_id,
                     data=TurnEventData(state="started"),
                 ),
+                *opening_drafts,
             ),
         )
         try:
@@ -1840,6 +1857,11 @@ class AgentLoopEngine:
             except Exception as exc:
                 return _DriveIteration(await self._fail(run, state, step_id, RuntimeErrorInfo(code='loop.request_preparation_failed', category=ErrorCategory.PROVIDER_PERMANENT, message=exception_diagnostic_message(exc), safe_to_resume=True), context), state, empty_response_retries, context_overflow_retries, stop=True)
             request = project_retry_request(prepared_step.request, state.model_recovery)
+            if self.stream_conversation_replies and state.stage_number == state.step_number == 1:
+                from sagents.v2.agent.multi_agent.fibre import opening_for, routing_request
+
+                if opening_for(command):
+                    request = routing_request(request)
             with measure_framework_phase("model_budget_check"):
                 budget = await evaluate_run_budget(
                     self.runtime.session_store, run, self.clock(),
@@ -1855,6 +1877,9 @@ class AgentLoopEngine:
             with measure_framework_phase("model_dispatch_control_read"):
                 run = await self.runtime.get_run(run.run_id)
             tools = prepared_step.tools
+            if len(request.tools) != len(tools):
+                visible = {tool.name for tool in request.tools}
+                tools = tuple(tool for tool in tools if tool.name in visible)
             system_requirements = self._system_requirements(request.messages)
             available_tools = tuple(tool.name for tool in tools)
             request_size = None
@@ -2189,12 +2214,21 @@ class AgentLoopEngine:
         signals = await self._continuation_signals(run.run_id, state)
         # Phase 5: completion is policy, not an implicit consequence of EOF
         # or a provider finish_reason.
+        ledger = state.messages
+        if command.background_delivery_of:
+            # The notice carries the original request, prior reply and worker evidence.
+            # Isolate both the judge and output checker from intervening chat.
+            for index in range(len(ledger) - 1, -1, -1):
+                if ledger[index].metadata.get("background_delivery_of") == command.background_delivery_of:
+                    ledger = ledger[index:]
+                    break
+        ledger = await self._windowed_ledger(command, run.run_id, ledger)
         continuation_context = ContinuationContext(
             run_id=run.run_id,
             step_number=state.step_number,
             max_steps=max_steps,
             response=response,
-            ledger=await self._windowed_ledger(command, run.run_id, state.messages),
+            ledger=ledger,
             language=run_prompt_language(command.config.metadata),
             agent_system_requirements=system_requirements,
             available_tools=available_tools,
@@ -2262,8 +2296,29 @@ class AgentLoopEngine:
                 return _DriveIteration(await self._fail(run, state, step_id, error, context),
                     state, empty_response_retries, context_overflow_retries, stop=True)
             run = await self.runtime.get_run(run.run_id)
+        if command.background_delivery_of and decision.action in {
+            ContinuationAction.COMPLETE_RUN, ContinuationAction.COMPLETE_TURN,
+        } and not response.tool_calls:
+            from sagents.v2.agent.multi_agent.fibre import progress_only
+
+            if progress_only(response.text):
+                plain_steps = 0
+                for message in reversed(ledger):
+                    if message.metadata.get("runtime_continuation_guidance"):
+                        continue
+                    if message.role in {"user", "tool"} or message.tool_calls:
+                        break
+                    if message.role == "assistant":
+                        plain_steps += 1
+                exhausted = state.step_number >= max_steps or plain_steps >= 3
+                decision = decision.model_copy(update={
+                    "action": ContinuationAction.FAIL if exhausted else ContinuationAction.CONTINUE_STEP,
+                    "reason_code": "delivery.no_progress" if exhausted else "judge.continue",
+                    "reason": prompt_text("fibre_resume", continuation_context.language),
+                })
         if command.config.autonomous_error_recovery and decision.reason_code not in {
             "budget.max_steps",
+            "delivery.no_progress",
             "status.missing_at_limit",
         }:
             from sagents.v2.agent.autonomous_recovery import autonomous_continuation
@@ -2336,6 +2391,7 @@ class AgentLoopEngine:
             decision.action == ContinuationAction.REQUEST_INTERACTION
             and decision.reason_code in {"budget.max_steps", "status.missing_at_limit"}
             and command.config.automatic_stage_continuation
+            and (not command.background_delivery_of or state.stage_number < 3)
             and command.config.flow_boundary is None
             and (command.config.max_stages is None or state.stage_number < command.config.max_stages)
             and (command.config.deadline_seconds is None or continuation_context.elapsed_seconds < command.config.deadline_seconds)
@@ -3020,7 +3076,7 @@ class AgentLoopEngine:
                     text = clean_delivery_text(original)
                     if response.text:
                         response = response.model_copy(update={"text": text})
-                    if original.strip() and not text.strip():
+                    if original.strip() and not text.strip() and not response.tool_calls:
                         raise SageV2Error(RuntimeErrorInfo(
                             code="model.delivery_protocol_output",
                             category=ErrorCategory.PROVIDER_PERMANENT,
@@ -3220,6 +3276,24 @@ class AgentLoopEngine:
             run_id=run.run_id, actor=context.actor, definition=definition, call=call,
             invocation_mode=invocation_mode,
         ))
+        if (definition.side_effect_level not in {SideEffectLevel.NONE, SideEffectLevel.READ}
+                and policy.action != ToolPolicyAction.DENY):
+            command = await _driving_command(self.runtime.session_store, run.run_id)
+            source = command
+            if command.background_of_run_id:
+                source = await self.runtime.session_store.get_start_command(command.background_of_run_id)
+            if source.background_delivery_of:
+                from sagents.v2.agent.multi_agent.fibre import delivery_write_barrier
+
+                reason = await delivery_write_barrier(
+                    self.runtime.session_store, run, source.background_delivery_of, call,
+                    source_session_id=source.session_id,
+                )
+                if reason:
+                    policy = policy.model_copy(update={
+                        "action": ToolPolicyAction.DENY, "reason": reason,
+                        "persistent_approval_allowed": False, "approval_matcher": None,
+                    })
         policy = await self._consult_approval_memory(run, policy)
         decision = self._tool_policy_draft(policy, turn_id, step_id)
         drafts = (proposal, decision) if batch else (decision,)

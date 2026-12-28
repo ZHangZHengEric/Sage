@@ -121,12 +121,12 @@ def load_composition(command: StartRun, *, user_id: str) -> RunComposition | Non
     enabled = command.config.enabled_skills
     from app.v2.server.skills.runtime import enabled_skill_names
     bundle = package or agent.package_bundle
-    if command.background_delivery_of is not None:
-        # The snapshot still identifies the original Agent and its pinned Skill
-        # versions. A delivery may only report the result, with no capabilities.
-        if enabled != () or command.config.enabled_tools != () or command.config.skill_attachments:
-            raise _invalid("background delivery requires empty Tool and Skill grants")
-    elif enabled is None or enabled_skill_names(skills, bundle) != tuple(enabled):
+    # Older report-only deliveries were admitted with explicit empty grants.
+    legacy_delivery = (
+        command.background_delivery_of is not None and enabled == ()
+        and command.config.enabled_tools == () and not command.config.skill_attachments
+    )
+    if not legacy_delivery and (enabled is None or enabled_skill_names(skills, bundle) != tuple(enabled)):
         raise _invalid("run composition does not match the Run Skill grant")
     return RunComposition(
         agent=agent,

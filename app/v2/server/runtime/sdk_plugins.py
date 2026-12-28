@@ -219,7 +219,7 @@ def server_registrations(host):
             # self-configuration needs its own storage adapter.
             return None
         key_id, admitted = frozen_execution(command, catalog_agent_id=frozen.agent.id)
-        if (run.command.parent_run_id or run.command.background_of_run_id or run.command.background_delivery_of or command.invocation_mode == "plan" or key_id is not None
+        if (run.command.parent_run_id or run.command.background_of_run_id or command.invocation_mode == "plan" or key_id is not None
                 or "server_v2.im" in command.config.metadata or admitted.shell == "deny"):
             return None
         async def authorize(request, request_context):

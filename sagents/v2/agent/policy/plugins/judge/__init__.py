@@ -274,6 +274,10 @@ class LLMContinuationJudge:
             text = cls._content_text(message, language=language).strip()
             if not text:
                 continue
+            if message.metadata.get("background_delivery_of"):
+                # Already bounded at admission, including result references.
+                lines.append(f"user: {text}")
+                continue
             if index != last_assistant_text_index and len(text) > 2_000:
                 text = text[:2_000] + (
                     f"\n...[{prompt_text('judge_truncated', language)} {len(text)}]"

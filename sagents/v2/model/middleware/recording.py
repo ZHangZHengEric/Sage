@@ -283,6 +283,8 @@ class RecordingModelProvider:
                 (
                     rule
                     for rule in (
+                        prompt_text("fibre_routing", "zh").split("{opening}")[0],
+                        prompt_text("fibre_routing", "en").split("{opening}")[0],
                         prompt_text("fibre_first_reply", "zh"),
                         prompt_text("fibre_first_reply", "en"),
                     )

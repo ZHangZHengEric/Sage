@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 from hashlib import sha256
 from html import escape
 
@@ -26,7 +27,8 @@ from sagents.v2.contracts.errors import (
 from sagents.v2.contracts.events import ItemEventData, ToolEventData
 from sagents.v2.contracts.interactions import InteractionStatus
 from sagents.v2.contracts.items import (
-    ItemStatus, MessageItemData, TextBlock, ToolResultItemData, Visibility,
+    AudioBlock, FileBlock, ImageBlock, ItemStatus, MessageItemData, ResourceRefBlock,
+    TextBlock, ToolResultItemData, Visibility,
 )
 from sagents.v2.contracts.run_state import RunState, TERMINAL_RUN_STATES
 from sagents.v2.runtime.observability.logs import get_logger
@@ -42,6 +44,56 @@ BACKGROUND_TOOLS = (
 BACKGROUND_INVOCATION = "background_delegation"
 _LOGGER = get_logger(__name__)
 PROGRESS_TOOL = "sys_report_background_progress"
+RESULT_PAGE_SIZE = 4096
+MAX_DELIVERY_ATTEMPTS = 3
+MAX_FOLLOWUP_DEPTH = 3
+
+
+def _input_text(command):
+    return "\n".join(
+        block.text for item in command.input if item.role == "user"
+        for block in item.content if isinstance(block, TextBlock)
+    )
+
+
+async def task_lineage(store, worker_id, session_id):
+    """Resolve only durable worker -> source links from the same conversation."""
+    chain = []
+    while worker_id:
+        worker = await store.get_start_command(worker_id)
+        source_id = worker.background_of_run_id
+        if not source_id or (await store.get_run(source_id)).session_id != session_id:
+            raise ValueError("Invalid background task lineage")
+        source = await store.get_start_command(source_id)
+        chain.append((worker_id, source_id, source))
+        if len(chain) > MAX_FOLLOWUP_DEPTH + 1:
+            raise ValueError("Background follow-up depth exceeded")
+        worker_id = source.background_delivery_of
+    return chain
+
+
+def delivery_message_id(result):
+    """Publish only the last accepted answer, never a provisional model step."""
+    if result is None or result.outcome != RunState.COMPLETED:
+        return None
+    for item in reversed(result.final_items):
+        if (item.visibility == Visibility.PUBLIC and item.status == ItemStatus.COMPLETED
+                and isinstance(item.data, MessageItemData) and item.data.role == "assistant"
+                and any(isinstance(block, (FileBlock, ImageBlock, AudioBlock, ResourceRefBlock))
+                        or (isinstance(block, TextBlock) and clean_delivery_text(block.text).strip())
+                        for block in item.data.content)):
+            return item.item_id
+    return None
+
+
+def _delivery_retryable(result):
+    # A new Run has a new operation namespace. Never replay after tool work.
+    return bool(
+        result and result.outcome == RunState.FAILED and result.error
+        and result.error.retryable and result.error.safe_to_resume
+        and result.error.category in {ErrorCategory.PROVIDER_TRANSIENT, ErrorCategory.RATE_LIMITED}
+        and not any(item.data.kind in {"tool_call", "tool_result"} for item in result.final_items)
+    )
 
 
 def _delivery_notice(command: StartRun, task: dict, language: str) -> str:
@@ -61,7 +113,23 @@ def _delivery_notice(command: StartRun, task: dict, language: str) -> str:
     fields.append(("原始任务要求" if zh else "Original request", original))
     if brief and brief != original:
         fields.append(("委派执行要求" if zh else "Delegated instructions", brief))
-    fields.append(("执行结果" if zh else "Result", task["summary"][:1200]))
+    if task.get("source_request"):
+        fields.append(("用户请求" if zh else "User request", task["source_request"]))
+    if task.get("previous_reply"):
+        fields.append(("此前已回复" if zh else "Previously sent", task["previous_reply"]))
+    result = task.get("result_text") or task["summary"]
+    references = json.dumps(task.get("artifacts", [])[:10], ensure_ascii=False)
+    if task.get("artifacts"):
+        fields.append(("产物" if zh else "Artifacts", references[:2048]))
+    if task.get("evidence"):
+        fields.append(("操作记录" if zh else "Operations", json.dumps(task["evidence"], ensure_ascii=False)))
+    if task.get("siblings"):
+        fields.append(("相关任务" if zh else "Related tasks", json.dumps(task["siblings"], ensure_ascii=False)))
+    if len(result) > RESULT_PAGE_SIZE or len(task.get("artifacts", ())) > 10 or len(references) > 2048:
+        fields.append(("截断" if zh else "Truncated",
+                       f"true; result_chars={len(result)}, artifacts={len(task['artifacts'])}; "
+                       "sys_get_background_task(task_id, offset=0, artifact_offset=0)"))
+    fields.append(("执行结果" if zh else "Result", result[:RESULT_PAGE_SIZE]))
     separator = "：" if zh else ": "
     data = "\n".join(f"{label}{separator}{escape(value, quote=False)}" for label, value in fields)
     return (
@@ -172,6 +240,9 @@ class BackgroundTasks:
         expected = None
         delivery_run_id = None
         delivery_finished = False
+        delivery_state = "cancelled" if run.state == RunState.CANCELLED else "pending"
+        delivery_attempt = 0
+        evidence = []
         delivery_messages = []
         hidden_delivery_message_ids = []
         latest_activity = None
@@ -195,6 +266,14 @@ class BackgroundTasks:
                 if not result_text and result.error is not None:
                     result_text = result.error.message
                 summary = result_text[:1200]
+                if include_result:
+                    names = {item.data.tool_call_id: item.data.tool_name for item in result.final_items
+                             if item.data.kind == "tool_call"}
+                    evidence = [
+                        {"tool": names.get(item.data.tool_call_id), "call_id": item.data.tool_call_id,
+                         "error": item.data.error.code if item.data.error else None}
+                        for item in result.final_items if isinstance(item.data, ToolResultItemData)
+                    ][-12:]
                 artifacts = [
                     value.model_dump(mode="json") for value in result.artifacts
                 ]
@@ -252,22 +331,23 @@ class BackgroundTasks:
             run.state in {RunState.COMPLETED, RunState.FAILED}
             or interaction is not None
         ):
-            delivery = await self.access.find_start_run(
-                origin_session_id, self._delivery_key(run), context
-            )
+            delivery, delivery_attempt = await self._latest_delivery(run, origin_session_id, context)
             if delivery is not None:
                 delivered = delivery[0]
                 delivery_run_id = delivered.run_id
+                delivery_state = delivered.state.value
                 if delivered.state in TERMINAL_RUN_STATES:
                     delivery_finished = True
                     # Older clients cached a synthetic chat message at this key.
                     hidden_delivery_message_ids.append(self._delivery_key(run))
                     result = await self.store.get_run_result(delivered.run_id)
-                    can_publish = result is not None and (
-                        delivered.state == RunState.COMPLETED
-                        or result.error is not None
-                        and result.error.code == "judge.plain_text_no_progress"
-                    )
+                    final_id = delivery_message_id(result)
+                    if final_id:
+                        delivery_state = "delivered"
+                    elif delivered.state == RunState.COMPLETED:
+                        delivery_state = "no_answer"
+                    elif delivery_attempt < MAX_DELIVERY_ATTEMPTS and _delivery_retryable(result):
+                        delivery_state = "retry_pending"
                     if result is not None:
                         for item in result.final_items:
                             if (
@@ -282,7 +362,7 @@ class BackgroundTasks:
                                 if isinstance(block, TextBlock)
                             ).strip()
                             text = clean_delivery_text(original)
-                            if text and can_publish:
+                            if text and item.item_id == final_id:
                                 delivery_messages.append({
                                     "id": item.item_id,
                                     "created_at": item.created_at.isoformat(),
@@ -306,14 +386,16 @@ class BackgroundTasks:
             "interaction_expected": expected,
             "delivery_run_id": delivery_run_id,
             "delivery_finished": delivery_finished,
+            "delivery_state": delivery_state,
+            "delivery_attempt": delivery_attempt,
+            "delivery_succeeded": delivery_state == "delivered",
+            "summary_truncated": len(result_text) > len(summary),
             "delivery_messages": delivery_messages,
             "hidden_delivery_message_ids": hidden_delivery_message_ids,
             **({
                 "result_text": result_text,
-                "brief": "\n".join(
-                    block.text for item in command.input if item.role == "user"
-                    for block in item.content if isinstance(block, TextBlock)
-                ),
+                "evidence": evidence,
+                "brief": _input_text(command),
             } if include_result else {}),
             "cursor": run.last_run_sequence,
         }
@@ -444,9 +526,6 @@ class BackgroundTasks:
         for session_id in await self.store.list_background_delivery_sessions():
             try:
                 await self._deliver_session(session_id, submit)
-            except NotFoundError:
-                # The source or worker Session was removed by the owner.
-                await self.store.mark_background_delivery_settled(session_id)
             except SageV2Error as exc:
                 if exc.info.category != ErrorCategory.CONFLICT:
                     _LOGGER.exception(
@@ -464,7 +543,12 @@ class BackgroundTasks:
                 )
 
     async def _deliver_session(self, session_id, submit):
-        for run in await self.store.list_session_runs(session_id):
+        try:
+            runs = await self.store.list_session_runs(session_id)
+        except NotFoundError:
+            await self.store.mark_background_delivery_settled(session_id)
+            return
+        for run in runs:
             command = await self.store.get_start_command(run.run_id)
             if command.background_of_run_id is None or run.state not in {
                 *TERMINAL_RUN_STATES,
@@ -474,15 +558,31 @@ class BackgroundTasks:
             if run.state == RunState.CANCELLED:
                 await self.store.mark_background_delivery_settled(session_id)
                 return
-            context = await self.store.get_run_context(command.background_of_run_id)
-            origin = await self.access.get_run(command.background_of_run_id, context)
-            source = await self.store.get_start_command(origin.run_id)
-            key = self._delivery_key(run)
-            terminal = run.state in TERMINAL_RUN_STATES
-            if await self.access.find_start_run(origin.session_id, key, context):
-                if terminal:
-                    await self.store.mark_background_delivery_settled(session_id)
+            try:
+                context = await self.store.get_run_context(command.background_of_run_id)
+                origin = await self.access.get_run(command.background_of_run_id, context)
+                source = await self.store.get_start_command(origin.run_id)
+            except NotFoundError:
+                # Only a missing source is conclusive. Admission errors remain recoverable.
+                await self.store.mark_background_delivery_settled(session_id)
                 return
+            terminal = run.state in TERMINAL_RUN_STATES
+            if origin.state == RunState.CANCELLED:
+                await self.store.mark_background_delivery_settled(session_id)
+                return
+            delivery, attempt = await self._latest_delivery(run, origin.session_id, context)
+            if delivery is not None:
+                delivered = delivery[0]
+                if delivered.state not in TERMINAL_RUN_STATES:
+                    return
+                result = await self.store.get_run_result(delivered.run_id)
+                if result is None:
+                    return
+                if attempt >= MAX_DELIVERY_ATTEMPTS or not _delivery_retryable(result):
+                    if terminal:
+                        await self.store.mark_background_delivery_settled(session_id)
+                    return
+            key = self._delivery_key(run, attempt + 1)
             if (
                 await self.access.get_session(origin.session_id, context)
             ).active_serial_run_id:
@@ -490,20 +590,31 @@ class BackgroundTasks:
             task = await self._detail(run, command, origin.session_id, context, include_result=True)
             if not terminal and task["interaction"] is None:
                 return
-            trusted_context = context.model_copy(
-                update={
-                    "deadline": None,
-                    "actor": context.actor.model_copy(
-                        update={
-                            "scopes": tuple(
-                                dict.fromkeys(
-                                    (*context.actor.scopes, "session.trusted_input")
-                                )
-                            )
-                        }
-                    ),
-                }
-            )
+            root = source
+            if source.background_delivery_of:
+                chain = await task_lineage(self.store, run.run_id, origin.session_id)
+                root = chain[-1][2]
+            task["source_request"] = _input_text(root)[:4096]
+            if origin.state in TERMINAL_RUN_STATES:
+                previous = await self.store.get_run_result(origin.run_id)
+                if previous is not None:
+                    task["previous_reply"] = "\n".join(
+                        block.text for item in previous.final_items
+                        if isinstance(item.data, MessageItemData) and item.data.role == "assistant"
+                        for block in item.data.content if isinstance(block, TextBlock)
+                    )[-1200:]
+            task["siblings"] = []
+            for child in await self.store.managed_session_heads(origin.run_id):
+                if (child.first.invocation_mode != BACKGROUND_INVOCATION
+                        or child.first.created_at < origin.created_at
+                        or child.first.run_id == run.run_id or child.latest.state == RunState.CANCELLED):
+                    continue
+                related = await self.store.get_start_command(child.first.run_id)
+                if related.background_of_run_id == origin.run_id:
+                    task["siblings"].append({"task_id": child.first.run_id, "state": child.latest.state.value})
+                    if len(task["siblings"]) == 16:
+                        break
+            delivery_context = context.model_copy(update={"deadline": None})
             language = source.config.metadata.get("response_language") or context.language
             await submit(
                 origin.run_id,
@@ -520,19 +631,28 @@ class BackgroundTasks:
                             content=(TextBlock(text=_delivery_notice(command, task, language)),),
                         ),
                     ),
-                    config=source.config.model_copy(
-                        update={
-                            "enabled_tools": (),
-                            "enabled_skills": (),
-                            "skill_attachments": (),
-                        }
-                    ),
+                    config=source.config,
+                    invocation_mode=source.invocation_mode,
                 ),
-                trusted_context,
+                delivery_context,
             )
-            if terminal:
-                await self.store.mark_background_delivery_settled(session_id)
+            # Admission only. The scanner observes terminal delivery on a later pass.
+            return
+
+    async def _latest_delivery(self, run, origin_session_id, context):
+        last = None
+        for attempt in range(1, MAX_DELIVERY_ATTEMPTS + 1):
+            found = await self.access.find_start_run(
+                origin_session_id, self._delivery_key(run, attempt), context
+            )
+            if found is None:
+                return last, attempt - 1
+            last = found
+            if found[0].state != RunState.FAILED:
+                return last, attempt
+        return last, MAX_DELIVERY_ATTEMPTS
 
     @staticmethod
-    def _delivery_key(run):
-        return f"background-delivery:{run.run_id}:{run.revision}"
+    def _delivery_key(run, attempt=1):
+        key = f"background-delivery:{run.run_id}:{run.revision}"
+        return key if attempt == 1 else f"{key}:retry:{attempt}"

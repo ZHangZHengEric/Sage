@@ -4768,7 +4768,7 @@ async def test_desktop_fibre_preset_delegates_to_spawned_worker(tmp_path, preset
             if command.parent_run_id is not None or command.background_of_run_id is not None:
                 return step(text="Worker result")
             if command.background_delivery_of is not None:
-                assert not request.tools
+                assert delegate_tool in {tool.name for tool in request.tools}
                 return step(text="Delivered from background")
             results = {
                 message.tool_call_id: message

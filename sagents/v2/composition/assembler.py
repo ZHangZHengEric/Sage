@@ -754,7 +754,7 @@ class ApplicationAssembler:
                 )
                 active_self_configuration = None
                 selection = _selection(runtime_config, "agent.self-configuration")
-                if selection is not None and active_command.background_delivery_of is None:
+                if selection is not None:
                     active_self_configuration = await open_active_capability(
                         capability="agent.self-configuration", default_plugin=selection.plugin,
                         agent_id=entry_descriptor.agent_id,
@@ -803,13 +803,7 @@ class ApplicationAssembler:
                     active_skills = (skill_catalog, skill_catalog, skill_workspace)
                 active_continuation = active_components.continuation_policy
                 selection = _selection(runtime_config, "agent.output-checker")
-                if active_command.background_delivery_of is not None:
-                    from sagents.v2.agent.policy.plugins.continuation import CompositeContinuationPolicy
-
-                    # A delivery reports an already settled outcome. Historical
-                    # chat messages cannot make its final text "no progress".
-                    active_continuation = CompositeContinuationPolicy()
-                elif selection is not None:
+                if selection is not None:
                     from sagents.v2.agent.policy.output_self_check import OutputSelfCheckPolicy
                     checker = await open_active_capability(
                         capability="agent.output-checker", default_plugin=selection.plugin,
@@ -919,13 +913,6 @@ class ApplicationAssembler:
                             }
                         )
                         run_models.setdefault(definition_id, run_models[selected_agent])
-                    if active_command.background_delivery_of is not None:
-                        delivery_definition = effective_resolved.agents[definition_id].model_copy(update={
-                            "tools": (), "skills": (), "preload_skills": (), "default_visible_skills": (),
-                        })
-                        effective_resolved = effective_resolved.model_copy(update={
-                            "agents": {**effective_resolved.agents, definition_id: delivery_definition},
-                        })
                     definition = effective_resolved.agents[definition_id]
                     member_components = active_components
                     skill_loader = None
@@ -1043,7 +1030,7 @@ class ApplicationAssembler:
                         goal_state_service=goal_state_service,
                         tool_selection_policy=active_tool_selection,
                         additional_runtime_tools=runtime_tools,
-                        granted_catalogs=() if active_command.background_delivery_of is not None else configured_catalog_grants,
+                        granted_catalogs=configured_catalog_grants,
                         skill_loader=skill_loader,
                         self_configuration=self_configuration,
                         additional_context_providers=(
@@ -1228,8 +1215,6 @@ class ApplicationAssembler:
                     raise ValueError("admitted background worker identity does not match its Run")
                 register_dynamic_configuration(worker)
                 return worker
-            if command.background_delivery_of is not None:
-                return root_descriptor.model_copy(update={"allow_delegation": False})
             if command.agent_id in descriptors_by_id:
                 return descriptors_by_id[command.agent_id]
             if command.parent_run_id is None:

@@ -89,9 +89,28 @@ def background_runtime(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("first_verdict", ["continue", "completed"])
 async def test_spawned_background_worker_runs_python_with_default_grants(
-    tmp_path, monkeypatch
+    tmp_path, monkeypatch, first_verdict
 ):
+    from sagents.v2.agent.policy.plugins.judge import LLMContinuationJudge
+    from tests.sagents.v2.test_continuation_judge_matrix import _judge_step
+
+    verdicts = ScriptedModelProvider((
+        _judge_step(first_verdict, reason="Check the computed file and give the answer."),
+        _judge_step("completed"),
+    ))
+    original_decide = LLMContinuationJudge.decide
+
+    async def judge(self, context):
+        if any(m.metadata.get("background_delivery_of") for m in context.ledger):
+            self.model = verdicts
+            return await original_decide(self, context)
+        return await original_decide(LLMContinuationJudge(
+            ScriptedModelProvider((_judge_step("completed"),))
+        ), context)
+
+    monkeypatch.setattr(LLMContinuationJudge, "decide", judge)
     package = BuiltinPackageFactory.create("assistant", package_id="test.spawn-python")
     root = package.entrypoint.agent
     definition = package.agents[root].model_copy(
@@ -137,7 +156,14 @@ async def test_spawned_background_worker_runs_python_with_default_grants(
                 ),
             ),
             response("Submitted"),
-            response("Delivered"),
+            response("我再核实一下。"),
+            response("", ModelToolCall(
+                tool_call_id="verify", name="execute_shell_command",
+                arguments={"command": shlex.join(["python3", "-I", "-S", "-c",
+                    "from pathlib import Path; n=int(Path('answer.txt').read_text()); "
+                    "assert n == 6*7; Path('verified.txt').write_text(str(n))"])},
+            )),
+            response("Verified: 42"),
         )
     )
     script = "from pathlib import Path; Path('answer.txt').write_text(str(6 * 7))"
@@ -159,7 +185,7 @@ async def test_spawned_background_worker_runs_python_with_default_grants(
     app = await build_registered_app(
         tmp_path,
         models=TEST_MODELS,
-        runtime=background_runtime(tmp_path),
+        runtime=background_runtime(tmp_path, continuation="sage.agent.continuation.llm-judge"),
         model_factory=lambda context, _: (
             router if context.agent_id == package.metadata.id else worker
         ),
@@ -176,13 +202,21 @@ async def test_spawned_background_worker_runs_python_with_default_grants(
                 agent_id=loaded.id,
                 resolved_spec_hash=loaded.composition_hash,
                 idempotency_key="spawn-python",
-                input=(message("Delegate a Python calculation"),),
+                input=(message("Run Python to verify 6 * 7"),),
             ),
             context,
             agent=loaded,
         )
         parent_result = await asyncio.wait_for(parent.wait(), timeout=5)
         assert parent_result.state == RunState.COMPLETED
+        first = router.requests[0]
+        assert first.reasoning_mode == "minimum" and first.tool_choice == "required"
+        assert {tool.name for tool in first.tools} == {"sys_spawn_agent", "sys_submit_background_tasks"}
+        events = await app.runtime.session_store.read_events(parent.handle.run_id)
+        openings = [e for e in events if e.type == "message.completed" and e.data.display_in_conversation
+                    and e.data.item.data.metadata.get("fibre_opening")]
+        assert len(openings) == 1
+        assert openings[0].run_sequence < next(e.run_sequence for e in events if e.type == "step.started")
         spawned = router.requests[1].messages[-1].content[0]
         assert isinstance(spawned, JsonBlock), spawned
         assert spawned.value["tools"] == ["execute_shell_command"]
@@ -202,6 +236,22 @@ async def test_spawned_background_worker_runs_python_with_default_grants(
         assert isinstance(shell_result, JsonBlock), shell_result
         assert shell_result.value["exit_code"] == 0, shell_result.value
         assert (tmp_path / "workspace" / "answer.txt").read_text() == "42"
+
+        async def delivered():
+            await tasks.settle_deliveries(
+                app.service("execution.dispatcher")._recovery_agent.submit_background_delivery
+            )
+            detail = await tasks.detail(task["task_id"], context)
+            return detail if detail["delivery_finished"] else None
+
+        completed = await until(delivered)
+        assert completed["delivery_succeeded"], completed
+        assert (tmp_path / "workspace" / "verified.txt").read_text() == "42"
+        assert [m["text"] for m in completed["delivery_messages"]] == ["Verified: 42"]
+        assert len(verdicts.requests) == 2
+        assert "我再核实一下" in str(verdicts.requests[0].messages)
+        assert "execute_shell_command" in str(verdicts.requests[1].messages)
+        assert completed["delivery_attempt"] == 1
     finally:
         await app.close()
 
@@ -224,7 +274,10 @@ async def test_fibre_background_runs_leave_chat_free_and_deliver_once(
     from sagents.v2.agent.policy.plugins.judge import LLMJudgeContinuationPolicy
 
     async def judge(self, context):
-        assert "background_delivery_of" not in str(context.ledger)
+        if any(m.metadata.get("background_delivery_of") for m in context.ledger):
+            assert context.ledger[0].metadata.get("background_delivery_of")
+            assert "17 加 26" not in str(context.ledger)
+            assert "Delegate two tasks" in str(context.ledger)
         return await CompositeContinuationPolicy().decide(context)
 
     monkeypatch.setattr(LLMJudgeContinuationPolicy, "decide", judge)
@@ -521,10 +574,9 @@ async def test_fibre_background_runs_leave_chat_free_and_deliver_once(
             assert "Delegated instructions" not in text
         assert "账面库存 47 件，实盘 44 件，盘亏 3 件" in str(notice[-1].content)
         assert "as a leaf agent" not in str(router.requests[-1].messages)
-        assert all(
-            "worker-only-tail" not in str(request.messages)
-            for request in router.requests
-        )
+        assert "worker-only-tail" in text
+        assert "sys_get_background_task" in {tool.name for tool in router.requests[-1].tools}
+        assert task["delivery_succeeded"] is not protocol_only
         assert (
             len(
                 await app.runtime.session_store.list_session_runs(
@@ -582,7 +634,10 @@ async def test_fibre_background_runs_leave_chat_free_and_deliver_once(
             get_run_result = tasks.store.get_run_result
 
             async def failed_delivery(*args, **kwargs):
-                run, command = await find_start_run(*args, **kwargs)
+                found = await find_start_run(*args, **kwargs)
+                if found is None:
+                    return None
+                run, command = found
                 return run.model_copy(update={"state": RunState.FAILED}), command
 
             async def failed_result(run_id):
@@ -590,6 +645,7 @@ async def test_fibre_background_runs_leave_chat_free_and_deliver_once(
                 if run_id != delivery_id:
                     return result
                 return result.model_copy(update={
+                    "outcome": RunState.FAILED,
                     "error": RuntimeErrorInfo(
                         code="judge.plain_text_no_progress",
                         category=ErrorCategory.VALIDATION,
@@ -600,7 +656,8 @@ async def test_fibre_background_runs_leave_chat_free_and_deliver_once(
             monkeypatch.setattr(tasks.access, "find_start_run", failed_delivery)
             monkeypatch.setattr(tasks.store, "get_run_result", failed_result)
             recovered = await tasks.detail(first["task_id"], context)
-            assert recovered["delivery_messages"] == task["delivery_messages"]
+            assert recovered["delivery_messages"] == []
+            assert recovered["delivery_state"] == "failed"
 
             async def malformed_result(run_id):
                 result = await failed_result(run_id)
@@ -718,9 +775,14 @@ async def test_background_approval_is_projected_from_and_resumes_the_worker():
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("complex_task", [True, False])
+@pytest.mark.parametrize("prompt, early", [
+    ("比较两种共读方式的利弊", False),
+    ("六乘七是多少？", False),
+    ("设计完整的七天亲子阅读方案", True),
+    ("请推导并证明这个不等式对所有自然数成立", True),
+])
 async def test_text_only_fibre_streams_first_reply_before_completion(
-    tmp_path, complex_task
+    tmp_path, prompt, early
 ):
     from sagents.v2.contracts.commands import RunConfig
     from sagents.v2.prompt_i18n import prompt_text
@@ -733,12 +795,17 @@ async def test_text_only_fibre_streams_first_reply_before_completion(
         config,
     )
 
-    prompt = "设计完整的亲子阅读方案" if complex_task else "六乘七是多少？"
+    complex_task = prompt != "六乘七是多少？"
     opening = "我先按年龄和每天能投入的时间安排共读计划。" if complex_task else "42"
     release = asyncio.Event()
 
     class PausedStream(FakeStream):
         async def _iterate(self):
+            if early:
+                # No model token arrives until the client has seen the durable opening.
+                await release.wait()
+                yield chunk(content="完整答案", finish="stop")
+                return
             yield chunk(content=opening)
             await release.wait()
             yield chunk(
@@ -786,13 +853,21 @@ async def test_text_only_fibre_streams_first_reply_before_completion(
             agent=loaded,
         )
 
-        visible = []
+        visible, receipts = [], []
         async with asyncio.timeout(5):
             async for event in run.events:
+                if (event.type == "message.completed" and event.data.display_in_conversation
+                        and event.data.item.data.metadata.get("fibre_opening")):
+                    receipts.append(event.data.item.data.content[0].text)
+                    release.set()
                 if event.type == "message.delta" and event.data.display_in_conversation:
                     visible.append(event.data.delta)
                     release.set()
-        assert visible[0] == opening
+        if early:
+            assert len(receipts) == 1
+            assert ("七天" if "七天" in prompt else "推导") in receipts[0]
+        else:
+            assert not receipts and visible[0] == opening
         assert (
             await asyncio.wait_for(run.wait(), timeout=5)
         ).state == RunState.COMPLETED
@@ -800,7 +875,11 @@ async def test_text_only_fibre_streams_first_reply_before_completion(
         system = "\n".join(
             str(m["content"]) for m in sent["messages"] if m["role"] == "system"
         )
-        assert system.count(prompt_text("fibre_first_reply", "zh")) == 1
+        if early:
+            assert sent["tool_choice"] == "required"
+            assert prompt_text("fibre_routing", "zh", opening=receipts[0]) in system
+        else:
+            assert system.count(prompt_text("fibre_first_reply", "zh")) == 1
         assert "按用户的需求回答。" in system
         assert "能直接回答就直接回答" not in system
     finally:
