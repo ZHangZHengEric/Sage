@@ -653,7 +653,23 @@ async def test_delegated_team_child_can_delegate_with_fixed_roster_only():
 
 
 @pytest.mark.asyncio
-async def test_fibre_dynamic_agent_roster_survives_a_fresh_projection():
+@pytest.mark.parametrize(
+    "config, expected_tools, expected_skills",
+    [
+        (RunConfig(), ("file_read", "file_write"), ("python", "review")),
+        (RunConfig(enabled_tools=(), enabled_skills=()), (), ()),
+        (
+            RunConfig(
+                enabled_tools=("file_read", "extra"), enabled_skills=("python", "extra")
+            ),
+            ("file_read",),
+            ("python",),
+        ),
+    ],
+)
+async def test_fibre_dynamic_agent_roster_survives_a_fresh_projection(
+    config, expected_tools, expected_skills
+):
     runtime = ephemeral_runtime()
     leader = AgentDescriptor(
         agent_id="leader",
@@ -661,8 +677,8 @@ async def test_fibre_dynamic_agent_roster_survives_a_fresh_projection():
         description="Fibre leader",
         instructions="Create a specialist, then finish.",
         mode=AgentMode.FIBRE,
-        tools=("file_read",),
-        skills=("python",),
+        tools=("file_read", "file_write"),
+        skills=("python", "review"),
     )
     registry = AgentRegistry()
     spawn = ModelToolCall(
@@ -703,10 +719,7 @@ async def test_fibre_dynamic_agent_roster_survives_a_fresh_projection():
         StartRun(
             agent_id=leader.agent_id,
             input=(InputItem(role="user", content=(TextBlock(text="work"),)),),
-            config=RunConfig(
-                enabled_tools=leader.tools,
-                enabled_skills=leader.skills,
-            ),
+            config=config,
             resolved_spec_hash="sha256:dynamic-roster",
             idempotency_key="dynamic_roster",
         ),
@@ -724,8 +737,8 @@ async def test_fibre_dynamic_agent_roster_survives_a_fresh_projection():
     assert len(restored) == 1
     assert restored[0].name == "Coder"
     assert restored[0].dynamic is True
-    assert restored[0].tools == ("file_read",)
-    assert restored[0].skills == ("python",)
+    assert restored[0].tools == expected_tools
+    assert restored[0].skills == expected_skills
 
 
 @pytest.mark.asyncio

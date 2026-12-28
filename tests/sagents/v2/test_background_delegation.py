@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import shlex
 
 import pytest
 
@@ -8,7 +9,7 @@ from sagents.v2.agent.multi_agent.background import BackgroundTasks
 from sagents.v2.context.session_history import SessionHistoryLedgerBuilder
 from sagents.v2.contracts.commands import InputItem, StartRun
 from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
-from sagents.v2.contracts.items import MessageItemData, TextBlock, Visibility
+from sagents.v2.contracts.items import JsonBlock, MessageItemData, TextBlock, Visibility
 from sagents.v2.contracts.principals import ActorRef, PrincipalType, RequestContext
 from sagents.v2.contracts.run_state import RunState
 from sagents.v2.model import (
@@ -63,6 +64,146 @@ async def until(check):
             if result:
                 return result
             await asyncio.sleep(0.025)
+
+
+def background_runtime(
+    tmp_path, *, continuation="sage.agent.continuation.deterministic"
+):
+    return RuntimeConfig.model_validate(
+        {
+            "capabilities": {
+                "execution.binding": {
+                    "plugin": "sage.execution.binding.local-workspace",
+                    "config": {"workspace": str(tmp_path / "workspace")},
+                },
+                "tool.provider": {"plugin": "sage.tool.official"},
+                "agent.tool-policy": {
+                    "plugin": "sage.agent.tool-policy.default",
+                    "config": {"approval_strategy": "auto_approve"},
+                },
+                "tool.selection-policy": {"plugin": "sage.tool-selection.direct"},
+                "agent.continuation-policy": {"plugin": continuation},
+            }
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_spawned_background_worker_runs_python_with_default_grants(
+    tmp_path, monkeypatch
+):
+    package = BuiltinPackageFactory.create("assistant", package_id="test.spawn-python")
+    root = package.entrypoint.agent
+    definition = package.agents[root].model_copy(
+        update={
+            "mode": "fibre",
+            "background_delegation": True,
+            "tools": ("execute_shell_command",),
+        }
+    )
+    package = package.model_copy(update={"agents": {root: definition}})
+    # Keep the target ID predictable for the scripted second model turn.
+    monkeypatch.setattr(
+        "sagents.v2.tool.plugins.delegation.new_id", lambda prefix: "agent_coder"
+    )
+    router = ScriptedModelProvider(
+        (
+            response(
+                "",
+                ModelToolCall(
+                    tool_call_id="spawn",
+                    name="sys_spawn_agent",
+                    arguments={
+                        "name": "Coder",
+                        "description": "Python",
+                        "system_prompt": "Run Python.",
+                    },
+                ),
+            ),
+            response(
+                "",
+                ModelToolCall(
+                    tool_call_id="submit",
+                    name="sys_submit_background_tasks",
+                    arguments={
+                        "tasks": [
+                            {
+                                "agent_id": "agent_coder",
+                                "task_name": "Compute",
+                                "content": "Compute 6 * 7",
+                            }
+                        ]
+                    },
+                ),
+            ),
+            response("Submitted"),
+            response("Delivered"),
+        )
+    )
+    script = "from pathlib import Path; Path('answer.txt').write_text(str(6 * 7))"
+    worker = ScriptedModelProvider(
+        (
+            response(
+                "",
+                ModelToolCall(
+                    tool_call_id="python",
+                    name="execute_shell_command",
+                    arguments={
+                        "command": shlex.join(["python3", "-I", "-S", "-c", script])
+                    },
+                ),
+            ),
+            response("Done"),
+        )
+    )
+    app = await build_registered_app(
+        tmp_path,
+        models=TEST_MODELS,
+        runtime=background_runtime(tmp_path),
+        model_factory=lambda context, _: (
+            router if context.agent_id == package.metadata.id else worker
+        ),
+    )
+    context = RequestContext(
+        actor=ActorRef(
+            principal_id="owner", tenant_id="tenant", principal_type=PrincipalType.USER
+        )
+    )
+    try:
+        loaded = await app.load_agent(package)
+        parent = await app.entrypoint().run_stream(
+            StartRun(
+                agent_id=loaded.id,
+                resolved_spec_hash=loaded.composition_hash,
+                idempotency_key="spawn-python",
+                input=(message("Delegate a Python calculation"),),
+            ),
+            context,
+            agent=loaded,
+        )
+        parent_result = await asyncio.wait_for(parent.wait(), timeout=5)
+        assert parent_result.state == RunState.COMPLETED
+        spawned = router.requests[1].messages[-1].content[0]
+        assert isinstance(spawned, JsonBlock), spawned
+        assert spawned.value["tools"] == ["execute_shell_command"]
+        tasks = BackgroundTasks(app.runtime)
+        (task,) = (await tasks.page((parent.handle.session_id,), context))["items"]
+
+        async def finished():
+            detail = await tasks.detail(task["task_id"], context)
+            return detail if detail["state"] in {"completed", "failed"} else None
+
+        assert (await until(finished))["state"] == "completed"
+        assert {tool.name for tool in worker.requests[0].tools} == {
+            "execute_shell_command",
+            "sys_report_background_progress",
+        }
+        shell_result = worker.requests[-1].messages[-1].content[0]
+        assert isinstance(shell_result, JsonBlock), shell_result
+        assert shell_result.value["exit_code"] == 0, shell_result.value
+        assert (tmp_path / "workspace" / "answer.txt").read_text() == "42"
+    finally:
+        await app.close()
 
 
 @pytest.mark.asyncio
@@ -192,25 +333,7 @@ async def test_fibre_background_runs_leave_chat_free_and_deliver_once(
             response("Follow-up"),
         )
     )
-    runtime = RuntimeConfig.model_validate(
-        {
-            "capabilities": {
-                "execution.binding": {
-                    "plugin": "sage.execution.binding.local-workspace",
-                    "config": {"workspace": str(tmp_path / "workspace")},
-                },
-                "tool.provider": {"plugin": "sage.tool.official"},
-                "agent.tool-policy": {
-                    "plugin": "sage.agent.tool-policy.default",
-                    "config": {"approval_strategy": "auto_approve"},
-                },
-                "tool.selection-policy": {"plugin": "sage.tool-selection.direct"},
-                "agent.continuation-policy": {
-                    "plugin": "sage.agent.continuation.llm-judge"
-                },
-            }
-        }
-    )
+    runtime = background_runtime(tmp_path, continuation="sage.agent.continuation.llm-judge")
 
     def model_factory(context, _):
         return router if context.agent_id == package.metadata.id else worker

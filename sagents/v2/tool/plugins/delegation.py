@@ -148,14 +148,15 @@ class MultiAgentToolPlugin:
         coordinator: MultiAgentCoordinator,
         runtime: RuntimePort,
         background_tasks=None,
+        parent: AgentDescriptor | None = None,
     ) -> None:
         if coordinator.mode == AgentMode.TEAM:
             provider = DecoratedToolProvider(_TeamToolMethods(coordinator, runtime))
         elif background_tasks is None:
-            provider = DecoratedToolProvider(_FibreToolMethods(coordinator, runtime))
+            provider = DecoratedToolProvider(_FibreToolMethods(coordinator, runtime, parent))
         else:
             provider = DecoratedToolProvider(
-                _FibreSpawnMethods(coordinator, runtime),
+                _FibreSpawnMethods(coordinator, runtime, parent),
                 _BackgroundToolMethods(coordinator, runtime, background_tasks),
             )
         self.catalog = provider
@@ -431,7 +432,28 @@ class _BackgroundToolMethods(_DelegationMethods):
                                      source_session_id=origin.session_id)
 
 
+def _inherited_grant(
+    declared: tuple[str, ...] | None, enabled: tuple[str, ...] | None
+) -> tuple[str, ...]:
+    # Standalone plugin hosts without a descriptor can only supply explicit grants.
+    if declared is None:
+        return enabled or ()
+    if enabled is None:
+        return declared
+    allowed = frozenset(enabled)
+    return tuple(name for name in declared if name in allowed)
+
+
 class _FibreSpawnMethods(_DelegationMethods):
+    def __init__(
+        self,
+        coordinator: MultiAgentCoordinator,
+        runtime: RuntimePort,
+        parent: AgentDescriptor | None,
+    ) -> None:
+        super().__init__(coordinator, runtime)
+        self.parent = parent
+
     @tool(
         description=(
             "Create a new general-purpose expert sub-agent. The system_prompt "
@@ -457,12 +479,12 @@ class _FibreSpawnMethods(_DelegationMethods):
                 description=description,
                 instructions=system_prompt,
                 mode=AgentMode.SIMPLE,
-                # Match v1 Fibre: a dynamically spawned expert inherits the
-                # parent's narrowed Tool/Skill grant. Without this, a coding
-                # child is created with an empty Tool catalog and can only
-                # describe work instead of reading, writing, or testing it.
-                tools=command.config.enabled_tools or (),
-                skills=command.config.enabled_skills or (),
+                tools=_inherited_grant(
+                    self.parent.tools if self.parent else None, command.config.enabled_tools
+                ),
+                skills=_inherited_grant(
+                    self.parent.skills if self.parent else None, command.config.enabled_skills
+                ),
                 dynamic=True,
             )
         )
