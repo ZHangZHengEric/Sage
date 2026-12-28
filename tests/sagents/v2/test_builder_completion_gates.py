@@ -68,6 +68,7 @@ POLICY_USAGE = UsageSummary(input_tokens=11, output_tokens=2, cost=0.001)
 class PolicyConfig(StrictModel):
     max_replans: int = 3
     premature_completion: bool = False
+    verdict: str = ""
 
 
 class HostPolicy:
@@ -80,6 +81,13 @@ class HostPolicy:
                 action=ContinuationAction.CONTINUE_STEP,
                 reason_code="tool.pending",
                 reason="Read the tool result.",
+            )
+        if self.config.verdict:
+            return ContinuationDecision(
+                action=ContinuationAction.COMPLETE_RUN,
+                reason_code=f"judge.{self.config.verdict}",
+                reason="Missing   source <clip> " + "x" * 500,
+                usage=POLICY_USAGE,
             )
         if self.config.premature_completion:
             return ContinuationDecision(
@@ -125,9 +133,10 @@ class HostPolicy:
 
 
 class Model:
-    def __init__(self, *, mode="goal", checkpoint=False, complete=False):
+    def __init__(self, *, mode="goal", checkpoint=False, complete=False, block=False):
         self.mode, self.checkpoint, self.complete = mode, checkpoint, complete
         self.requests = []
+        self.block = block
 
     async def capabilities(self, binding):
         return ModelCapabilities(
@@ -150,12 +159,20 @@ class Model:
                     {"content": "Deliver verified output", "session_id": None},
                 )
             elif stage == 3:
-                call = ("goal_complete", {"summary": "Verified output"})
+                call = ("goal_update", {
+                    "status": "completed", "summary": "Verified output",
+                    "session_id": None,
+                })
         elif self.mode == "goal" and stage == 0:
             call = (
                 "goal_submit",
                 {"content": "Deliver verified output", "session_id": None},
             )
+        elif self.block and stage == 2:
+            call = ("goal_update", {
+                "status": "blocked", "summary": "Missing original clip. Provide original source.",
+                "session_id": None,
+            })
         elif self.checkpoint and stage == (3 if self.mode == "goal" else 2):
             call = (
                 (
@@ -189,7 +206,7 @@ class Model:
         )
 
 
-async def open_app(root, model, *, premature_completion=False):
+async def open_app(root, model, *, premature_completion=False, verdict=""):
     store = FilesystemSessionStore(root / "store")
     bindings = LocalWorkspaceExecutionBindingProvider(
         root / "workspace", process_enabled=False
@@ -223,7 +240,7 @@ async def open_app(root, model, *, premature_completion=False):
                 ),
                 "agent.continuation-policy": CapabilitySelection(
                     plugin=registration.descriptor.plugin_id,
-                    config={"premature_completion": premature_completion},
+                    config={"premature_completion": premature_completion, "verdict": verdict},
                 ),
             }
         }
@@ -334,7 +351,7 @@ async def test_builder_completion_gate_preserves_recovery_budget_guidance_and_us
 
 
 @pytest.mark.asyncio
-async def test_builder_goal_rejects_completion_until_goal_complete_and_summary(
+async def test_builder_goal_rejects_completion_until_goal_update_and_summary(
     tmp_path,
 ):
     model = Model(complete=True)
@@ -343,6 +360,13 @@ async def test_builder_goal_rejects_completion_until_goal_complete_and_summary(
         result = await start(app, loaded, "goal")
         assert result.state.value == "completed"
         assert len(model.requests) == 5
+        assert not model.requests[-1].tools
+        final = model.requests[-1]
+        assert final.tool_choice is None
+        assert final.metadata["tool_selection"]["selected_count"] == 0
+        assert final.metadata["tool_selection"]["schema_characters"] == 0
+        assert final.metadata["tool_selection"]["hidden_index_count"] == 0
+        assert final.metadata["request_budget"]["projected_message_count"] == len(final.messages)
         events = await app.runtime.session_store.read_events(result.run_id)
         blocked = [
             e
@@ -364,6 +388,105 @@ async def test_builder_goal_rejects_completion_until_goal_complete_and_summary(
         assert len(usage) == 2
         goal = await GoalStateService(app.runtime.session_store).get(result.run_id)
         assert goal is not None and goal.completed
+    finally:
+        await app.close()
+        await bindings.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("verdict,key", [
+    ("need_user_input", "goal.resolve_choice"),
+    ("blocked", "goal.try_alternatives"),
+    ("completed", "goal.audit"),
+])
+async def test_goal_guidance_and_explicit_block_end_the_attempt(tmp_path, verdict, key):
+    from sagents.v2.i18n import tr
+
+    model = Model(block=True)
+    app, bindings, loaded = await open_app(tmp_path, model, verdict=verdict)
+    try:
+        result = await start(app, loaded, "goal")
+        assert result.state.value == "completed"
+        assert len(model.requests) == 4
+        assert not model.requests[-1].tools
+        final = model.requests[-1]
+        assert final.tool_choice is None
+        assert final.metadata["tool_selection"]["selected_count"] == 0
+        assert final.metadata["tool_selection"]["schema_characters"] == 0
+        assert final.metadata["tool_selection"]["hidden_index_count"] == 0
+        assert final.metadata["request_budget"]["projected_message_count"] == len(final.messages)
+        schema = next(t for t in model.requests[-2].tools if t.name == "goal_update")
+        assert set(schema.input_schema["required"]) == {"session_id", "summary", "status"}
+        assert set(schema.input_schema["properties"]) == set(schema.input_schema["required"])
+        guidance, = (
+            m for m in model.requests[-2].messages
+            if m.metadata.get("runtime_continuation_guidance")
+        )
+        assert guidance.role == "user"
+        assert guidance.metadata["inference_view_only"]
+        text = guidance.content[0].text
+        assert any(tr(key, lang) in text for lang in ("zh", "en"))
+        assert "Missing source [clip]" in text and "x" * 241 not in text
+        if verdict != "completed":
+            assert "goal_update(status='blocked')" in text
+        store = app.runtime.session_store
+        goal = await GoalStateService(store).get(result.run_id)
+        assert goal and goal.blocked and not goal.completed
+        assert goal.blocked_tool_call_id == "call-2"
+        assert goal.blocked_summary == "Missing original clip. Provide original source."
+        assert goal.status == "blocked"
+        events = await store.read_events(result.run_id)
+        decisions = [e.data for e in events if e.type == "continuation.decided"]
+        assert decisions[-2].reason_code == "goal.explanation_required"
+        assert decisions[-1].reason_code == "goal.blocked"
+        assert decisions[-1].action == "complete_run"
+        assert decisions[-1].details["goal_status"] == "blocked"
+        assert events[-1].type == "run.completed"
+        assert any(e.type == "message.completed" and "blocked-3" in str(e.data) for e in events)
+    finally:
+        await app.close()
+        await bindings.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("unexpected_call", [False, True])
+async def test_blocked_final_reply_falls_back_without_reopening_tools(tmp_path, unexpected_call):
+    class InvalidFinalReply(Model):
+        async def stream(self, request):
+            if len(self.requests) < 3:
+                async for event in super().stream(request):
+                    yield event
+                return
+            assert len(self.requests) == 3
+            assert not request.tools
+            self.requests.append(request)
+            calls = (ModelToolCall(
+                tool_call_id="unexpected", name="file_write",
+                arguments={"file_path": "unexpected.txt", "content": "unwanted"},
+            ),) if unexpected_call else ()
+            yield ModelStreamEvent(
+                kind=cast("ModelEventKind", "completed"),
+                response=ModelResponse(
+                    response_id="final", tool_calls=calls,
+                    finish_reason="tool_calls" if calls else "stop",
+                ),
+            )
+
+    model = InvalidFinalReply(block=True)
+    app, bindings, loaded = await open_app(tmp_path, model, verdict="blocked")
+    try:
+        result = await start(app, loaded, "goal")
+        assert result.state.value == "completed"
+        events = await app.runtime.session_store.read_events(result.run_id)
+        assert not any(
+            e.type == "tool.call.proposed" and getattr(e.data, "tool_name", "") == "file_write"
+            for e in events
+        )
+        assert any(
+            e.type == "message.completed" and "Missing original clip. Provide original source." in str(e.data)
+            for e in events
+        )
+        assert len(model.requests) == 4
     finally:
         await app.close()
         await bindings.close()
