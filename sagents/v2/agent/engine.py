@@ -204,6 +204,25 @@ class _DriveReads:
 _ACTIVE_DRIVE_READS: ContextVar[_DriveReads | None] = ContextVar("agent_drive_reads", default=None)
 
 
+def _has_executable_call(calls: list[ToolCall], definitions: dict[str, ToolDefinition]) -> bool:
+    """Only a batch consisting entirely of malformed calls stays in model repair."""
+    from jsonschema import SchemaError, ValidationError, validate
+
+    for call in calls:
+        definition = definitions.get(call.tool_call_id)
+        if definition is None:  # Previously dispatched, now being reconciled.
+            return True
+        try:
+            validate(instance=call.arguments, schema=definition.input_schema)
+        except ValidationError:
+            continue
+        except SchemaError:
+            # A broken tool schema belongs to the executor, not the model.
+            return True
+        return True
+    return False
+
+
 def _request_tool_names(request) -> tuple[str, ...]:
     if request.tool_choice == "none":
         return ()
@@ -2095,6 +2114,21 @@ class AgentLoopEngine:
                     prepared_calls.append(tool_call)
                     prepared_definitions[tool_call.tool_call_id] = definition
 
+            # A valid model response ends the model retry window before tools
+            # queue or run. Keep the Run-wide retry count and execution budgets.
+            from sagents.v2.model.recovery_scope import current_recovery_scope
+
+            scope = current_recovery_scope()
+            if (
+                scope is not None
+                and scope.episode_counts.get(scope.step_key)
+                and response.termination.value != "truncated"
+                and (approval_calls or _has_executable_call(prepared_calls, prepared_definitions))
+            ):
+                await scope.finish_episode()
+                scope.primary_recovery = False
+                run = await self.runtime.get_run(run.run_id)
+
             run, state, batch_results = await self._execute_tool_batch(
                 run, prepared_calls, crossed, context, state, step_id,
                 definitions=prepared_definitions,
@@ -2265,17 +2299,17 @@ class AgentLoopEngine:
                 or command.config.metadata.get("max_total_tokens")
             ),
         )
-        failed_tool_results = [
-            result for result in completed_tool_results if result.error is not None
+        invalid_tool_results = [
+            result for result in completed_tool_results
+            if result.error is not None
+            and not result.error.metadata.get("tool_result_received")
+            and result.error.code in {"tool.not_found", "tool.arguments_invalid", "tool.input_schema_invalid"}
         ]
-        invalid_tool_results = [result for result in completed_tool_results if result.error is not None
-            and result.error.code in {"tool.not_found", "tool.arguments_invalid", "tool.input_schema_invalid"}]
         from sagents.v2.model.recovery_scope import current_recovery_scope
         scope = current_recovery_scope()
         if (
             scope is not None
             and not invalid_tool_results
-            and not (command.config.autonomous_error_recovery and failed_tool_results)
             and response.termination.value != "truncated"
             and f"{scope.step_key}:output_repair" not in scope.states
         ):
@@ -2327,21 +2361,8 @@ class AgentLoopEngine:
                 "openui.validation_retry",
                 "output.self_check_retry",
                 "tool.validation_retry",
-                "loop.inspection_correction",
-                "loop.pattern_correction",
                 "agent.autonomous_repair",
             }
-        ) or (
-            command.config.autonomous_error_recovery
-            and failed_tool_results
-            and (
-                decision.action == ContinuationAction.CONTINUE_STEP
-                or (
-                    decision.reason_code
-                    in {"budget.max_steps", "status.missing_at_limit"}
-                    and command.config.automatic_stage_continuation
-                )
-            )
         ):
             from sagents.v2.model.recovery_scope import reserve_additional_request, current_recovery_scope
             try:
