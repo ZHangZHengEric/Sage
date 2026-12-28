@@ -20,6 +20,7 @@ from sagents.v2.model.contracts import (
     ModelStreamEvent,
 )
 from sagents.v2.model.provider import ModelProvider
+from sagents.v2.prompt_i18n import prompt_text
 from sagents.v2.model.wire_diagnostics import WireCapture, wire_capture, wire_request_observer
 from sagents.v2.runtime.observability.content import trace_content
 from sagents.v2.runtime.observability.contracts import (
@@ -41,6 +42,52 @@ from sagents.v2.runtime.observability.traces import (
 
 
 _run_session: ContextVar[tuple[str, str] | None] = ContextVar("model_trace_run_session", default=None)
+
+
+def _fibre_instructions(request: ModelRequest) -> tuple[str, ...]:
+    # Tool selection may hide spawn on a particular step, so also check
+    # the roster segment in the assembled system messages.
+    if not any(tool.name == "sys_spawn_agent" for tool in request.tools) and not any(
+        message.role == "system"
+        and isinstance(
+            ids := message.metadata.get("context_segment_ids"), (tuple, list)
+        )
+        and "agent_roster" in ids
+        for message in request.messages
+    ):
+        return ()
+    return tuple(
+        block.text
+        for message in request.messages
+        if message.role in ("system", "developer")
+        for block in message.content
+        if block.kind == "text" and block.text
+    )
+
+
+def _wire_instruction_texts(payload):
+    """Check only instruction fields, never echoed user text or tool results."""
+
+    def parts(content):
+        if isinstance(content, str):
+            yield content
+        elif isinstance(content, (list, tuple)):
+            for part in content:
+                if isinstance(part, Mapping) and isinstance(part.get("text"), str):
+                    yield part["text"]
+
+    for key in ("instructions", "system", "systemInstruction", "system_instruction"):
+        value = payload.get(key)
+        yield from parts(value.get("parts") if isinstance(value, Mapping) else value)
+    for key in ("messages", "input"):
+        messages = payload.get(key)
+        if isinstance(messages, (list, tuple)):
+            for message in messages:
+                if isinstance(message, Mapping) and message.get("role") in (
+                    "system",
+                    "developer",
+                ):
+                    yield from parts(message.get("content"))
 
 
 def _model_span_content(sink: TraceSink | None, value: Any) -> Any:
@@ -169,8 +216,6 @@ class RecordingModelProvider:
         else:
             with measure_framework_phase("model_trace_session_lookup"):
                 session_id = await self.session_id_resolver(request.run_id)
-        if request.session_id != session_id:
-            request = request.model_copy(update={"session_id": session_id})
         started_at = utc_now()
         purpose = (
             request.metadata.get("purpose")
@@ -229,6 +274,24 @@ class RecordingModelProvider:
                 },
             },
         )
+        instructions = (
+            _fibre_instructions(request) if self.trace_sink is not None else ()
+        )
+        policy = None
+        if instructions:
+            policy = next(
+                (
+                    rule
+                    for rule in (
+                        prompt_text("fibre_first_reply", "zh"),
+                        prompt_text("fibre_first_reply", "en"),
+                    )
+                    if any(rule in text for text in instructions)
+                ),
+                None,
+            )
+        if policy or any(tool.name == "sys_spawn_agent" for tool in request.tools):
+            span.span.attributes["sage.fibre.first_reply.assembled"] = bool(policy)
         began = False
         latest_attempt = None
 
@@ -261,6 +324,14 @@ class RecordingModelProvider:
             span.span.attributes.update(
                 model=model, request_model=model, provider=provider, model_parameters=parameters,
             )
+            if policy:
+                wire = tuple(_wire_instruction_texts(payload))
+                span.span.attributes["sage.fibre.first_reply.wire"] = any(
+                    policy in text for text in wire
+                )
+                span.span.attributes["sage.fibre.missing_instruction_blocks"] = sum(
+                    not any(block in text for text in wire) for block in instructions
+                )
             if not began:
                 latest_attempt = payload, model, provider
 

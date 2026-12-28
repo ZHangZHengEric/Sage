@@ -243,11 +243,16 @@ async def test_background_fibre_uses_role_specific_prompts(language, expected):
     cmd = command(language)
     roster = AgentRosterContextProvider(AgentRegistry(), AgentMode.FIBRE, background_delegation=True)
     main_prompt = (await roster.segments(cmd))[0].content
+    rule = _TEXT[expected]["fibre_first_reply"]
+    assert rule in main_prompt
+    standard = AgentRosterContextProvider(AgentRegistry(), AgentMode.FIBRE)
+    assert rule in (await standard.segments(cmd))[0].content
     assert _TEXT[expected]["fibre_background"] in main_prompt
     assert "sys_update_background_task" in main_prompt
     assert "sys_delegate_task" not in main_prompt
     team = AgentRosterContextProvider(AgentRegistry(), AgentMode.TEAM, background_delegation=True)
     assert "sys_submit_background_tasks" not in (await team.segments(cmd))[0].content
+    assert rule not in (await team.segments(cmd))[0].content
 
     worker = AgentRosterContextProvider(AgentRegistry(), AgentMode.SIMPLE, allow_delegation=False)
     worker_cmd = cmd.model_copy(update={"background_of_run_id": "origin-run"})
@@ -257,6 +262,9 @@ async def test_background_fibre_uses_role_specific_prompts(language, expected):
 
     delivery_cmd = cmd.model_copy(update={"background_delivery_of": "worker-run"})
     assert not await worker.segments(delivery_cmd)
+    resumed = (await roster.segments(delivery_cmd))[0].content
+    assert rule not in resumed and _TEXT[expected]["fibre_resume"] in resumed
+    assert all(rule not in segment.content for segment in worker_segments)
 
 
 @pytest.mark.parametrize(

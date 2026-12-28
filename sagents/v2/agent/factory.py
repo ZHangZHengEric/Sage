@@ -459,7 +459,7 @@ class AgentCompositionFactory:
             self_configuration=self_configuration,
             skill_loader=skill_loader,
             preload_skills=(*agent.preload_skills, *additional_preload_skills),
-            stream_conversation_replies=agent.background_delegation,
+            stream_conversation_replies=agent.mode == "fibre" and agent.background_delegation,
             tool_policy=(tool_policy or DefaultToolPolicy()).with_approval_config(
                 agent.tool_approval
             ),

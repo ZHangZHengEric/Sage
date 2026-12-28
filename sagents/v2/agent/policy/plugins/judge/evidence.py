@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import re
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from typing import Any
@@ -13,7 +12,15 @@ from sagents.v2.model import ModelMessage
 
 _BASE_CHARS = 2_400
 _MAX_CHARS = 6_000
-_SUCCESS = {"ok", "success", "succeeded", "completed", "passed", "done", "call_succeeded"}
+_SUCCESS = {
+    "ok",
+    "success",
+    "succeeded",
+    "completed",
+    "passed",
+    "done",
+    "call_succeeded",
+}
 _IDS = ("task_id", "item_id", "run_id", "agent_id")
 _DELEGATION = {"sys_delegate_task", "sys_team_delegate_task"}
 _SHELL = {"execute_shell_command", "await_shell"}
@@ -51,8 +58,10 @@ def _payload(message: ModelMessage) -> dict[str, Any]:
 
 
 def _identifier(value: Any) -> str:
-    if isinstance(value, (str, int)) and re.fullmatch(r"[\w.:-]{1,96}", str(value)):
-        return str(value)
+    if isinstance(value, (str, int)):
+        text = str(value)
+        if 0 < len(text) <= 96 and all(c.isalnum() or c in "_.:-" for c in text):
+            return text
     return ""
 
 
@@ -112,11 +121,14 @@ def _filename(path: Any) -> str:
     if (
         not isinstance(path, str)
         or len(path) > 4096
-        or re.search(r"://|[?#\r\n]|^data:", path)
+        or path.startswith("data:")
+        or any(marker in path for marker in ("://", "?", "#", "\r", "\n"))
     ):
         return ""
     name = path.replace("\\", "/").rsplit("/", 1)[-1]
-    return name if re.fullmatch(r"[\w][\w. ()-]{0,119}", name) else ""
+    if not name or len(name) > 120 or not (name[0].isalnum() or name[0] == "_"):
+        return ""
+    return name if all(c.isalnum() or c in "_. ()-" for c in name) else ""
 
 
 EvidenceExtractor = Callable[[str, str, Mapping[str, Any]], Mapping[str, Any]]
@@ -170,9 +182,15 @@ def _receipt(
     *,
     has_output: bool = False,
 ) -> dict:
-    row: dict[str, Any] = {"tool": name, "status": _status(data, metadata, has_output=has_output)}
+    row: dict[str, Any] = {
+        "tool": name,
+        "status": _status(data, metadata, has_output=has_output),
+    }
     # Historical payloads may contain positive claims without a runtime receipt.
-    confirmed = metadata.get("runtime_tool_status") == "completed" and row["status"] != "unknown"
+    confirmed = (
+        metadata.get("runtime_tool_status") == "completed"
+        and row["status"] != "unknown"
+    )
     if not confirmed and row["status"] in _SUCCESS:
         row["claimed_status"] = row["status"]
         row["status"] = "unverified"
@@ -229,7 +247,9 @@ class _Group:
         return self.priority
 
     def header_priority(self) -> int:
-        return min((self.detail_priority(d) for d in self.details), default=self.priority)
+        return min(
+            (self.detail_priority(d) for d in self.details), default=self.priority
+        )
 
 
 def _pack(groups: list[_Group], limit: int) -> str:
@@ -254,7 +274,9 @@ def _pack(groups: list[_Group], limit: int) -> str:
             cost = len(_encode({"targets": [first.details[0]]})) - 1
             if cost <= limit // 4:
                 reserved_detail = cost
-                remaining -= cost + len(_encode({"omitted_details": len(first.details)})) - 1
+                remaining -= (
+                    cost + len(_encode({"omitted_details": len(first.details)})) - 1
+                )
                 first.header["omitted_details"] = len(first.details)
 
     kept = []
@@ -328,7 +350,14 @@ def _summarize(rows: list[dict], effects: Mapping[str, str] | None = None) -> st
         if name in _SHELL and (job := row.get("task_id")):
             if status in {"pending", "running", "in_progress"} and job in finished_jobs:
                 continue
-            if status in {"completed", "success", "succeeded", "failed", "cancelled", "done"}:
+            if status in {
+                "completed",
+                "success",
+                "succeeded",
+                "failed",
+                "cancelled",
+                "done",
+            }:
                 finished_jobs.add(job)
         groups.setdefault((name, status), []).append(row)
         outcomes.setdefault(operation, set()).add(status)
@@ -415,9 +444,16 @@ def tool_evidence(
                     for child in children
                 )
                 continue
-        rows.append(_receipt(
-            name, args, data, message.metadata, extractor, has_output=_has_output(message)
-        ))
+        rows.append(
+            _receipt(
+                name,
+                args,
+                data,
+                message.metadata,
+                extractor,
+                has_output=_has_output(message),
+            )
+        )
     rows.extend(
         _receipt(call.name, call.arguments, {}, {}, extractor)
         for call in calls.values()

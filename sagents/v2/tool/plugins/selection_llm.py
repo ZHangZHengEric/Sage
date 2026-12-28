@@ -69,7 +69,6 @@ class LLMToolSelectionPolicy(ToolSelectionState):
         request = ModelRequest(
             request_id=new_id("tool_selection"),
             run_id=context.run_id,
-            session_id=context.session_id,
             model_binding="fast",
             messages=(
                 ModelMessage(

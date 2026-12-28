@@ -16,7 +16,6 @@ ref: v2-ENV_VARS
 
 | 变量 | 默认值 / 用途 |
 | --- | --- |
-| `SAGE_SERVER_SANDBOX_NETWORK_MODE` | 控制沙箱出站网络访问。默认值为 `unrestricted`，也可设为 `public_only` 或 `none`。 |
 | `SAGE_SERVER_SANDBOX_PLUGIN` | `sage.sandbox.local-workspace`；单 Server 可显式选择 `sage.sandbox.cube-volume`。 |
 | `SAGE_SERVER_CUBE_API_URL` | 默认空；Cube 模式必填的控制面地址。 |
 | `SAGE_SERVER_CUBE_TEMPLATE_ID` | 默认空；Cube 模式必填的 Linux 模板 ID。 |

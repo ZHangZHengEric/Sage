@@ -207,9 +207,9 @@ The inventory below follows the registered router source. Jaeger routes depend o
 | `GET` | `/api/agents/{agent_id}/runs/{thread_id}/{run_id}/recover` | `conversations` |
 | `POST` | `/api/agents/{agent_id}/runs/{thread_id}/{run_id}/reply` | `conversations` |
 | `GET` | `/api/agents/{agent_id}/sessions/messages/stream` | `conversations` |
-| `DELETE` | `/api/agents/{agent_id}/sessions/{session_id}` | `conversations` |
 | `GET` | `/api/agents/{agent_id}/sessions/{session_id}/messages` | `conversations` |
 | `GET` | `/api/agents/{agent_id}/sessions/{session_id}/messages/stream` | `conversations` |
+| `DELETE` | `/api/agents/{agent_id}/sessions/{session_id}` | `conversations` |
 | `GET` | `/api/agents/{agent_id}/sessions/{session_id}/missing-history-images` | `conversations` |
 | `DELETE` | `/api/agents/{agent_id}/tenant-data` | `conversations` |
 | `GET` | `/api/agents/{agent_id}/workspace/file` | `conversations` |

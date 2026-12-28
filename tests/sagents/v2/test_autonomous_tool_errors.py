@@ -269,8 +269,11 @@ async def test_repeated_tool_failures_remain_bounded_across_automatic_stages():
     )
     result = await engine.execute(handle.run_id, native.CONTEXT)
     assert result.state == native.RunState.FAILED
-    assert len(provider.requests) <= 7
-    await assert_no_manual(runtime, handle.run_id)
+    # Different arguments avoid the repeated-cycle guard, but the cross-stage
+    # no-progress limit still applies independently of model repair budgets.
+    assert len(provider.requests) == 12
+    events = await assert_no_manual(runtime, handle.run_id)
+    assert next(e.data.error.code for e in events if e.type == "run.failed") == "loop.no_progress"
 
 
 async def test_tool_error_and_approval_keep_canonical_ledger_resumable():
@@ -604,3 +607,75 @@ async def test_child_budget_failure_still_reports_unverified_tool_effects():
         engine.tool_executor.calls[0].operation_id
     ]
     await assert_no_manual(runtime, handle.run_id)
+
+
+@pytest.mark.parametrize("transient_first, mixed", [(False, False), (True, False), (True, True)])
+async def test_slow_tool_errors_do_not_spend_model_recovery(monkeypatch, transient_first, mixed):
+    from datetime import datetime, timedelta, timezone
+    from sagents.v2.model.recovery_scope import current_recovery_scope
+
+    now = datetime.now(timezone.utc)
+    observed = []
+
+    async def queued(tool_call, context):
+        nonlocal now
+        scope = current_recovery_scope()
+        observed.append((tool_call.tool_call_id, scope.run_requests, bool(scope.episode_deadlines)))
+        now += timedelta(seconds=130 if transient_first else 90)
+        return ToolExecutionResult(
+            tool_call_id=tool_call.tool_call_id,
+            operation_id=tool_call.operation_id,
+            error=RuntimeErrorInfo(
+                code="mcp.tool_error", category=ErrorCategory.VALIDATION,
+                message="Queue timeout", safe_to_resume=True,
+                metadata={"tool_result_received": True},
+            ),
+        )
+
+    steps = []
+    if transient_first:
+        steps.append(ScriptedModelStep(events=(), error=RuntimeErrorInfo(
+            code="model.provider_transient", category=ErrorCategory.PROVIDER_TRANSIENT,
+            message="temporarily unavailable", retryable=True, safe_to_resume=True,
+        )))
+    first = (call(identifier="first"),)
+    if mixed:
+        first = (call(identifier="invalid", key=42), *first)
+    steps.extend([step(calls=first), step(calls=(call(identifier="second"),))])
+
+    def slow_reply(request):
+        nonlocal now
+        now += timedelta(seconds=45)
+        assert "Queue timeout" in str(request.messages)
+
+    steps.append(ScriptedModelStep(assertion=slow_reply, events=(native.completed("Queue unavailable."),)))
+    provider = ScriptedModelProvider(tuple(steps))
+    monkeypatch.setattr(native.AgentLoopEngine, "_PROVIDER_RETRY_BASE_SECONDS", 0)
+    runtime, handle, engine, _ = await setup(
+        provider, handlers={"read_value": queued}, clock=lambda: now,
+    )
+    result = await engine.execute(handle.run_id, native.CONTEXT)
+    events = await assert_no_manual(runtime, handle.run_id)
+    assert result.state == native.RunState.COMPLETED
+    assert observed == [
+        ("first", int(transient_first), False),
+        ("second", int(transient_first) + int(mixed), False),
+    ]
+    assert len(provider.requests) == len(steps)
+    repairs = [
+        event.data.error.metadata["recovery"]["counter"] for event in events
+        if getattr(event.data, "error", None) and event.data.error.code == "model.request_repair"
+    ]
+    assert repairs == (["arguments"] if mixed else [])
+
+
+async def test_malformed_tool_arguments_still_exhaust_model_argument_repairs():
+    provider = ScriptedModelProvider(tuple(
+        step(calls=(call(identifier=f"bad-{n}", key=n),)) for n in range(4)
+    ))
+    runtime, handle, engine, _ = await setup(provider)
+    result = await engine.execute(handle.run_id, native.CONTEXT)
+    events = await assert_no_manual(runtime, handle.run_id)
+    assert result.state == native.RunState.FAILED
+    assert len(provider.requests) == 3
+    assert next(e.data.error.code for e in events if e.type == "run.failed") == "model.recovery_exhausted"

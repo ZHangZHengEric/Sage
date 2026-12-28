@@ -70,7 +70,20 @@ class GoalStateService:
         # No process-local cache: the same state must survive application restart.
         chain = [run_id]
         while await self.is_goal_mode(chain[-1]):
-            previous = await self._questionnaire_predecessor(chain[-1])
+            current = await self.reader.get_start_command(chain[-1])
+            if current.background_delivery_of:
+                # Intervening chat cannot identify the goal. Follow the worker
+                # receipt to its originating Run, never across user Sessions.
+                worker = await self.reader.get_start_command(current.background_delivery_of)
+                previous = worker.background_of_run_id
+                if not previous or not await self.is_goal_mode(previous):
+                    break
+                origin = await self.reader.get_run(previous)
+                delivery = await self.reader.get_run(chain[-1])
+                if origin.session_id != delivery.session_id or origin.state != RunState.COMPLETED:
+                    break
+            else:
+                previous = await self._questionnaire_predecessor(chain[-1])
             if previous is None or previous in chain:
                 break
             chain.append(previous)

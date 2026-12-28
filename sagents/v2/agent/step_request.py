@@ -96,6 +96,7 @@ class DefaultAgentStepRequestBuilder:
         capabilities = await media_capabilities(self.model, model_binding)
         search_policy = not text_only and isinstance(self.tool_selection_policy, ToolSearchPolicy)
         if text_only:
+            catalog_tools = ()
             # A terminal Goal reply has no executable tools or hidden tool index.
             # Keep request-budget and tool-selection diagnostics consistent.
             selection = ToolSelectionResult(
@@ -124,6 +125,12 @@ class DefaultAgentStepRequestBuilder:
             command.config.metadata.get("response_language") or language or "en"
         )
         request_tools = _model_tool_definitions(selection.tools, response_language)
+        # The index advertises policy-authorized deferred tools by name even
+        # when their schemas are omitted. Preserve that distinction on replay.
+        indexed_names = {name for name, _ in selection.hidden_tool_index}
+        indexed_deferred = tuple(
+            t.name for t in catalog_tools if t.defer_loading and t.name in indexed_names
+        )
         hidden_index_messages = (
             (self._tool_index_message(selection.hidden_tool_index, language),)
             if selection.hidden_tool_index
@@ -158,11 +165,6 @@ class DefaultAgentStepRequestBuilder:
         request = ModelRequest(
             request_id=new_id("model_request"),
             run_id=run_id,
-            session_id=(
-                run_snapshot.session_id
-                if run_snapshot is not None and run_snapshot.run_id == run_id
-                else command.session_id
-            ),
             model_binding=model_binding,
             messages=prepared_messages,
             tools=request_tools,
@@ -197,6 +199,7 @@ class DefaultAgentStepRequestBuilder:
                     "selected_count": selection.selected_count,
                     "schema_characters": selection.schema_characters,
                     "hidden_index_count": len(selection.hidden_tool_index),
+                    **({"indexed_deferred": indexed_deferred} if indexed_deferred else {}),
                     "index_characters": selection.index_characters,
                     "expanded_tools": selection.expanded_tools,
                 },

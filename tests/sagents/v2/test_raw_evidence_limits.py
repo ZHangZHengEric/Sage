@@ -305,3 +305,53 @@ def test_raw_trace_content_snapshots_containers_and_preserves_wire_values():
     source["messages"][1]["media"] = ""
     assert snapshot == expected
     assert snapshot["messages"][1]["media"] is text
+
+
+@pytest.mark.parametrize("large_input", [True, False])
+def test_oversized_model_trace_retains_reply_diagnostics_and_input_when_possible(
+    large_input,
+):
+    from uuid import uuid4
+    from sagents.v2.runtime.observability.contracts import TraceSpan
+
+    exporter = InMemorySpanExporter()
+    trace = PhoenixTraceSink(
+        endpoint="http://unused/v1/traces",
+        exporter=exporter,
+        content_mode="raw",
+        max_retained_bytes=65536,
+    )
+    huge = "大" * 100000
+    span = TraceSpan(
+        trace_id=uuid4().hex,
+        span_id=uuid4().hex[:16],
+        name="model.request",
+        attributes={"input": huge if large_input else {"messages": ["short"]}},
+    )
+    try:
+        trace.start_span(span)
+        span.attributes.update(
+            {
+                "output": huge,
+                "first_text_ms": 1234,
+                "ttfb_ms": 71,
+                "sage.fibre.first_reply.assembled": True,
+                "sage.fibre.first_reply.wire": False,
+            }
+        )
+        trace.end_span(span)
+        (exported,) = exporter.get_finished_spans()
+        attrs = exported.attributes
+        assert attrs["sage.content.incomplete"] is True
+        assert attrs["sage.content.incomplete_reason"] == "completion_byte_limit"
+        assert attrs["sage.fibre.first_reply.assembled"] is True
+        assert attrs["sage.fibre.first_reply.wire"] is False
+        assert attrs["first_text_ms"] == 1234 and attrs["ttfb_ms"] == 71
+        assert "output.value" not in attrs
+        if large_input:
+            assert "input.value" not in attrs
+        else:
+            assert json.loads(attrs["input.value"]) == {"messages": ["short"]}
+        assert trace.statistics()["retained_bytes"] == 0
+    finally:
+        trace.close()

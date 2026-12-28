@@ -121,6 +121,10 @@ class GoalCompletionGatePolicy:
             )
 
         decision = await self.base.decide(context)
+        # A verified handoff releases only the foreground Run. The delivery
+        # Run resumes this same goal and still has to satisfy the goal gate.
+        if context.judge_phase == "handoff" and decision.reason_code == "judge.delegated":
+            return decision
         if decision.action in {
             # The gate restricts completion, not an existing continuation. Host
             # recovery guidance, counters and policy usage must remain intact.

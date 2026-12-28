@@ -216,7 +216,7 @@ ToolArgumentPresentation toolArgumentPresentation(
       final blocked = status == 'blocked';
       return _presentation(
         localizedToolName(blocked ? 'goal_blocked' : 'goal_complete', language),
-        [_firstText(arguments, [blocked ? 'reason' : 'summary'])],
+        [_firstText(arguments, const ['summary', 'reason'])],
       );
     case 'goal_blocked':
       return _presentation(_firstText(arguments, const ['reason']), const []);

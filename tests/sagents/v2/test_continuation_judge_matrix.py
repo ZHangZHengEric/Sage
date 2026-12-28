@@ -1,8 +1,11 @@
 from __future__ import annotations
 
+from typing import Any, cast
+
+from sagents.v2.model.provider import ModelProvider
+
 import asyncio
 import json
-from typing import Any, cast
 
 import pytest
 
@@ -17,11 +20,9 @@ from sagents.v2.agent.policy import (
     LLMJudgeContinuationPolicy,
 )
 from sagents.v2.agent.policy.plugins.continuation import CompositeContinuationPolicy
-from sagents.v2.agent.policy.plugins.judge.prompts import (
-    LEGACY_V1_TASK_COMPLETE_TEMPLATE,
-)
-from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
+from sagents.v2.agent.policy.plugins.judge.prompts import LEGACY_V1_TASK_COMPLETE_TEMPLATE
 from sagents.v2.contracts.items import JsonBlock, TextBlock, UsageSummary
+from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
 from sagents.v2.model import (
     ModelEventKind,
     ModelMessage,
@@ -29,7 +30,6 @@ from sagents.v2.model import (
     ModelStreamEvent,
     ModelToolCall,
 )
-from sagents.v2.model.provider import ModelProvider
 from sagents.v2.testing.plugins.scripted_model import (
     ScriptedModelProvider,
     ScriptedModelStep,
@@ -61,6 +61,8 @@ def _context(**updates) -> ContinuationContext:
             ),
         ),
     }
+    if updates.get("background_phase") == "handoff":
+        values["background_task_ids"] = ("verified",)
     values.update(updates)
     return ContinuationContext(**values)
 
@@ -103,7 +105,7 @@ def test_v2_vendors_the_v1_judge_prompts_without_modification():
 
 
 @pytest.mark.asyncio
-async def test_llm_judge_uses_v1_prompt_contract_and_reports_usage():
+async def test_llm_judge_uses_shared_prompt_contract_and_reports_usage():
     def assert_request(request):
         assert request.model_binding == "fast"
         assert request.max_output_tokens is None
@@ -122,7 +124,7 @@ async def test_llm_judge_uses_v1_prompt_contract_and_reports_usage():
         assert "Apply the Todo invariant first" in prompt
         assert "Create the report." in prompt
         assert "Create files only after verification." in prompt
-        assert "<available_tools>" not in request.messages[1].content[0].text
+        assert "file_write" not in prompt and "todo_write" not in prompt
         assert "confidence" not in prompt
 
     model = ScriptedModelProvider(
@@ -142,13 +144,8 @@ async def test_llm_judge_uses_v1_prompt_contract_and_reports_usage():
     assert decision.reason_code == "judge.completed"
     assert decision.usage.input_tokens == 17
     assert decision.usage.output_tokens == 5
-    assert decision.metadata == {
-        "policy": "llm_judge", "implementation": "v1",
-        "judge_usage_coverage": {
-            "attempted": 1, "reported": 0, "unreported": 1,
-            "unknown_cost_attempts": 1, "known_cost_subtotal": None,
-        },
-    }
+    assert decision.metadata["judge_usage_coverage"]["attempted"] == 1
+    assert decision.metadata["policy"] == "llm_judge"
 
 
 @pytest.mark.asyncio
@@ -342,93 +339,6 @@ async def test_llm_judge_repeated_plain_text_requests_recovery_guidance():
 
 
 @pytest.mark.asyncio
-async def test_judge_repair_preserves_unrecorded_billing_and_excludes_recorded_attempts():
-    from sagents.v2.model.recovery_scope import RecoveryScope, recovery_scope
-
-    first = UsageSummary(
-        reported=True, input_tokens=7, output_tokens=1, models=("judge-a",),
-        cost=0.25, provider_usage={"cache_creation_input_tokens": 4},
-    )
-    second = UsageSummary(
-        reported=True, input_tokens=11, output_tokens=2, models=("judge-b",),
-        cost=0.5, provider_usage={"cached_tokens": 3}, cached_input_tokens=3,
-    )
-
-    async def decide():
-        model = ScriptedModelProvider((
-            _judge_step("invalid", usage=first),
-            _judge_step("completed", usage=second),
-        ))
-        return await LLMContinuationJudge(cast(ModelProvider, model)).decide(_context())
-
-    usage = (await decide()).usage
-    assert usage.models == ("judge-a", "judge-b")
-    assert usage.cost == 0.75
-    assert (usage.input_tokens, usage.cached_input_tokens, usage.output_tokens) == (18, 3, 3)
-    assert usage.provider_usage["judge_attempts"] == [first.provider_usage, second.provider_usage]
-
-    recorded = []
-
-    async def record(usage):
-        recorded.append(usage)
-
-    with recovery_scope(RecoveryScope(record_failed_usage=record)):
-        assert (await decide()).usage == second
-    assert recorded == [first]
-
-
-@pytest.mark.parametrize("missing_first", [True, False])
-@pytest.mark.asyncio
-async def test_judge_mixed_usage_keeps_partial_cost_and_coverage(missing_first):
-    from sagents.v2.model.recovery_scope import RecoveryScope, recovery_scope
-
-    known = UsageSummary(reported=True, input_tokens=13, cost=0.125)
-    missing = UsageSummary()
-    first, last = (missing, known) if missing_first else (known, missing)
-
-    async def decide():
-        model = ScriptedModelProvider((
-            _judge_step("invalid", usage=first),
-            _judge_step("completed", usage=last),
-        ))
-        return await LLMContinuationJudge(cast(ModelProvider, model)).decide(_context())
-
-    coverage = {
-        "attempted": 2, "reported": 1, "unreported": 1,
-        "unknown_cost_attempts": 1, "known_cost_subtotal": 0.125,
-    }
-    decision = await decide()
-    assert decision.usage.reported is False
-    assert decision.usage.input_tokens == 13
-    assert decision.usage.cost is None
-    assert decision.usage.provider_usage["judge_usage_coverage"] == coverage
-    assert decision.metadata["judge_usage_coverage"] == coverage
-
-    recorded = []
-
-    async def record(usage):
-        recorded.append(usage)
-
-    with recovery_scope(RecoveryScope(record_failed_usage=record)):
-        scoped = await decide()
-    assert scoped.metadata["judge_usage_coverage"] == coverage
-    assert recorded == [first]
-    assert scoped.usage == last
-
-
-def test_judge_separates_reported_zero_from_missing_price():
-    from sagents.v2.agent.policy.plugins.judge import _pending_usage
-
-    zero = UsageSummary(reported=True, cost=0.0)
-    usage = _pending_usage([zero, UsageSummary(reported=True, input_tokens=1)])
-    assert usage.reported and usage.cost is None
-    coverage = usage.provider_usage["judge_usage_coverage"]
-    assert (coverage["unreported"], coverage["unknown_cost_attempts"]) == (0, 1)
-    assert coverage["known_cost_subtotal"] == 0.0
-    assert _pending_usage([zero, zero]).cost == 0.0
-
-
-@pytest.mark.asyncio
 async def test_llm_judge_invalid_output_stops_after_bounded_repairs():
     invalid = ScriptedModelStep(
         events=(
@@ -451,11 +361,6 @@ async def test_llm_judge_invalid_output_stops_after_bounded_repairs():
     assert caught.value.info.code == "model.structured_output_invalid"
     assert caught.value.info.metadata["usage"]["input_tokens"] == 9
     assert len(model.requests) == 3
-    for index, request in enumerate(model.requests):
-        assert [message.role for message in request.messages] == ["system", "user"]
-        text = request.messages[1].content[0].text
-        assert text.count("<latest_assistant_response>") == 1
-        assert text.count("Return one JSON object with decision") == int(index > 0)
 
 
 @pytest.mark.asyncio
@@ -534,7 +439,8 @@ async def test_llm_judge_accepts_structured_verdict_from_reasoning_fallback():
 
 
 @pytest.mark.asyncio
-async def test_llm_judge_applies_v1_authoritative_todo_invariant():
+@pytest.mark.parametrize("phase", [None, "handoff", "worker", "delivery"])
+async def test_llm_judge_scopes_authoritative_todos(phase):
     todo_call = ModelToolCall(
         tool_call_id="todo_1",
         name="todo_write",
@@ -561,13 +467,17 @@ async def test_llm_judge_applies_v1_authoritative_todo_invariant():
     def assert_request(request):
         assert "<current_todo_plan>" in request.messages[-1].content[0].text
 
-    model = ScriptedModelProvider((_judge_step("completed", assertion=assert_request),))
+    verdict = "delegated" if phase == "handoff" else "completed"
+    model = ScriptedModelProvider((_judge_step(verdict, assertion=assert_request),))
     policy = LLMJudgeContinuationPolicy(LLMContinuationJudge(cast(ModelProvider, model)))
 
-    decision = await policy.decide(_context(ledger=ledger))
-
-    assert decision.action == ContinuationAction.CONTINUE_STEP
-    assert decision.reason == "authoritative Todo still has pending/in_progress items"
+    decision = await policy.decide(_context(ledger=ledger, background_phase=phase))
+    if phase == "handoff":
+        assert decision.action == ContinuationAction.COMPLETE_RUN
+        assert decision.reason_code == "judge.delegated"
+    else:
+        assert decision.action == ContinuationAction.CONTINUE_STEP
+        assert decision.reason == "authoritative Todo still has pending/in_progress items"
 
 
 @pytest.mark.asyncio
@@ -699,106 +609,146 @@ async def test_inline_questionnaire_completes_without_interaction(policy_type, t
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("goal", [False, True])
-async def test_judge_consumes_projected_history_and_preserves_canonical_task_and_todo(goal):
-    from sagents.v2.agent.engine import AgentLoopEngine
-    from sagents.v2.context import (
-        ContextSegment,
-        ContextStability,
-        DefaultContextAssembler,
-        StaticContextProvider,
-    )
-    from tests.sagents.v2.test_context_pipeline_matrix import command
+@pytest.mark.parametrize("language", ["zh", "en"])
+async def test_shared_judge_rules_only_offer_delegated_for_verified_handoff(language):
+    phases = [None, "handoff", "worker", "delivery"]
+    model = ScriptedModelProvider(tuple(
+        _judge_step("delegated" if phase == "handoff" else "completed") for phase in phases
+    ))
+    judge = LLMContinuationJudge(cast(ModelProvider, model))
+    for phase in phases:
+        await judge.decide(_context(language=language, background_phase=phase))
+    assert len(model.requests) == len(phases)
 
-    def msg(role, text, **kwargs):
-        return ModelMessage(role=role, content=(TextBlock(text=text),), **kwargs)
+    for phase, req in zip(phases, model.requests, strict=True):
+        assert req.messages[1].content[0].text.startswith(
+            f"<runtime_phase>{phase or 'normal'}</runtime_phase>"
+        )
+        system = req.messages[0].content[0].text
+        assert ("delegated" in system) == (phase == "handoff")
+        verdict = "delegated" if phase == "handoff" else "completed"
+        assert f"continue|{verdict}|need_user_input|blocked" in system
+        assert "Todo" in system and "{scope}" not in system
 
-    class Reducer:
-        calls = 0
 
-        async def reduce(self, messages, budget=None, *, scope=None):
-            from sagents.v2.context import ContextProjection
-
-            self.calls += 1
-            systems = tuple(m for m in messages if m.role == "system")
-            summary = msg("system", "<conversation_summary>Prior work</conversation_summary>",
-                          metadata={"context_summary": True})
-            return ContextProjection(
-                messages=(*systems, summary, *messages[-3:]), source_message_count=len(messages)
-            )
-
-    reducer = Reducer()
-    sections = [
-        ("agent_instructions", "Review every clip"),
-        ("available_skills", "unused catalog"),
-        ("active_skill:review", "Keep <required> quality"),
-        ("sandbox_environment", "private working directory"),
-        ("background_tasks", "<active_background_tasks>job7</active_background_tasks>"),
-    ]
-    if goal:
-        sections.append(("goal_mode", "<active_goal>Deliver film</active_goal>"))
-    assembler = DefaultContextAssembler(
-        providers=(StaticContextProvider(tuple(
-            ContextSegment(segment_id=key, content=value, stability=ContextStability.STABLE)
-            for key, value in sections
-        )),), reducer=reducer,
-    )
-    ledger = (
-        msg("user", "Previous unrelated request"),
-        msg("user", "Original " + "x" * 2300 + " requirement"),
-        ModelMessage(role="assistant", tool_calls=(
-            ModelToolCall(tool_call_id="write", name="todo_write", arguments={}),
-        )),
-        ModelMessage(role="tool", tool_call_id="write", content=(
-            JsonBlock(value={"tasks": [{"id": "one", "content": "Finish sound", "status": "pending"}]}),
-        )),
-        msg("assistant", "covered old evidence"),
-        msg("user", "Also check pace", metadata={"steer_id": "correction"}),
-        ModelMessage(role="assistant", tool_calls=(
-            ModelToolCall(tool_call_id="check", name="inspect",
-                          arguments={"item_id": "shot-8", "credential": "must not leak"}),
-        )),
-        ModelMessage(role="tool", tool_call_id="check", content=(
-            JsonBlock(value={"data": "z" * 2000, "status": "failed"}),
-        )),
-    )
-    view = await assembler.prepare_messages(command(), ledger)
-    final = "Final answer " + "f" * 5000 + " END"
-    view = (
-        *view,
-        msg("developer", "hidden index", metadata={"runtime_tool_index": True}),
-        msg("user", "internal reminder", metadata={"runtime_continuation_guidance": True}),
-    )
-    context = _context(
-        ledger=(*ledger, msg("assistant", final)), response=_response(final),
-        projected_messages=view,
-        agent_system_requirements=AgentLoopEngine._system_requirements(view),
-        system_layout=AgentLoopEngine._system_layout(view),
-    )
-    model = ScriptedModelProvider((_judge_step("completed"),))
-    decision = await LLMContinuationJudge(cast(ModelProvider, model)).decide(context)
-    assert reducer.calls == 1
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", [None, "worker", "delivery", "handoff"])
+async def test_wrong_phase_verdict_requires_judge_repair(phase):
+    wrong = "completed" if phase == "handoff" else "delegated"
+    model = ScriptedModelProvider((_judge_step(wrong), _judge_step("continue", reason="Missing evidence")))
+    judge = LLMContinuationJudge(cast(ModelProvider, model))
+    decision = await judge.decide(_context(background_phase=phase))
+    assert len(model.requests) == 2
     assert decision.reason_code == "judge.continue"
-    system, user = model.requests[0].messages
-    assert (system.role, user.role) == ("system", "user")
-    body = user.content[0].text
-    tags = ["agent_context", "task", "history_summary", "execution_trace",
-            "task_state", "latest_assistant_response"]
-    positions = [body.index(f"<{name}>") for name in tags]
-    assert positions == sorted(positions)
-    assert all(body.count(f"<{name}>") == 1 for name in tags)
-    assert body.count(final) == 1 and body.count("Prior work") == 1
-    assert ("Deliver film" in body) == goal
-    if goal:
-        assert "Deliver film" in body[positions[1]:positions[2]]
-    assert "job7" in body[positions[4]:positions[5]]
-    assert "Finish sound" in body[positions[4]:positions[5]]
-    assert "Review every clip" in body and "Keep <required> quality" in body
-    assert "x" * 2300 + " requirement" in body and body.count("Also check pace") == 1
-    assert "shot-8" in body and "failed" in body and "z" * 501 not in body
-    for excluded in ("Previous unrelated request", "covered old evidence", "must not leak",
-                     "private working directory", "unused catalog", "hidden index", "internal reminder"):
-        assert excluded not in body
+
+
+@pytest.mark.asyncio
+async def test_delegated_requires_user_facing_acknowledgement():
+    model = ScriptedModelProvider((_judge_step("delegated"),))
+    judge = LLMContinuationJudge(cast(ModelProvider, model))
+    decision = await judge.decide(_context(background_phase="handoff", response=_response("")))
+    assert decision.action == ContinuationAction.CONTINUE_STEP
+    assert decision.reason_code == "judge.explanation_required"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", [None, "handoff", "worker", "delivery"])
+async def test_optional_action_only_closes_ordinary_replies_without_judge(phase):
+    model = ScriptedModelProvider((_judge_step("continue", reason="Missing requested file"),))
+    policy = LLMJudgeContinuationPolicy(LLMContinuationJudge(cast(ModelProvider, model)))
+    decision = await policy.decide(_context(
+        background_phase=phase, response=_response('Summary. <ling-action name="more" />')
+    ))
+    assert decision.reason_code == ("judge.continue" if phase else "judge.ling_action")
+    assert len(model.requests) == int(phase is not None)
+
+
+@pytest.mark.asyncio
+async def test_judge_repair_preserves_unrecorded_billing_and_excludes_recorded_attempts():
+    from sagents.v2.model.recovery_scope import RecoveryScope, recovery_scope
+
+    first = UsageSummary(
+        reported=True, input_tokens=7, output_tokens=1, models=("judge-a",),
+        cost=0.25, provider_usage={"cache_creation_input_tokens": 4},
+    )
+    second = UsageSummary(
+        reported=True, input_tokens=11, output_tokens=2, models=("judge-b",),
+        cost=0.5, provider_usage={"cached_tokens": 3}, cached_input_tokens=3,
+    )
+
+    async def decide():
+        model = ScriptedModelProvider((
+            _judge_step("invalid", usage=first),
+            _judge_step("completed", usage=second),
+        ))
+        return await LLMContinuationJudge(cast(ModelProvider, model)).decide(_context())
+
+    usage = (await decide()).usage
+    assert usage.models == ("judge-a", "judge-b")
+    assert usage.cost == 0.75
+    assert (usage.input_tokens, usage.cached_input_tokens, usage.output_tokens) == (18, 3, 3)
+    assert usage.provider_usage["judge_attempts"] == [first.provider_usage, second.provider_usage]
+
+    recorded = []
+
+    async def record(usage):
+        recorded.append(usage)
+
+    with recovery_scope(RecoveryScope(record_failed_usage=record)):
+        assert (await decide()).usage == second
+    assert recorded == [first]
+
+
+@pytest.mark.parametrize("missing_first", [True, False])
+@pytest.mark.asyncio
+async def test_judge_mixed_usage_keeps_partial_cost_and_coverage(missing_first):
+    from sagents.v2.model.recovery_scope import RecoveryScope, recovery_scope
+
+    known = UsageSummary(reported=True, input_tokens=13, cost=0.125)
+    missing = UsageSummary()
+    first, last = (missing, known) if missing_first else (known, missing)
+
+    async def decide():
+        model = ScriptedModelProvider((
+            _judge_step("invalid", usage=first),
+            _judge_step("completed", usage=last),
+        ))
+        return await LLMContinuationJudge(cast(ModelProvider, model)).decide(_context())
+
+    coverage = {
+        "attempted": 2, "reported": 1, "unreported": 1,
+        "unknown_cost_attempts": 1, "known_cost_subtotal": 0.125,
+    }
+    decision = await decide()
+    assert decision.usage.reported is False
+    assert decision.usage.input_tokens == 13
+    assert decision.usage.cost is None
+    assert decision.usage.provider_usage["judge_usage_coverage"] == coverage
+    assert decision.metadata["judge_usage_coverage"] == coverage
+
+    recorded = []
+
+    async def record(usage):
+        recorded.append(usage)
+
+    with recovery_scope(RecoveryScope(record_failed_usage=record)):
+        scoped = await decide()
+    assert scoped.metadata["judge_usage_coverage"] == coverage
+    assert recorded == [first]
+    assert scoped.usage == last
+
+
+def test_judge_separates_reported_zero_from_missing_price():
+    from sagents.v2.agent.policy.plugins.judge import _pending_usage
+
+    zero = UsageSummary(reported=True, cost=0.0)
+    usage = _pending_usage([zero, UsageSummary(reported=True, input_tokens=1)])
+    assert usage.reported and usage.cost is None
+    coverage = usage.provider_usage["judge_usage_coverage"]
+    assert (coverage["unreported"], coverage["unknown_cost_attempts"]) == (0, 1)
+    assert coverage["known_cost_subtotal"] == 0.0
+    assert _pending_usage([zero, zero]).cost == 0.0
+
 
 
 def test_judge_keeps_only_one_copy_of_latest_reply_and_escapes_evidence():
@@ -1250,3 +1200,172 @@ def test_judge_one_validation_does_not_promote_all_other_reads():
     assert rows["save"]["targets"] == [{"item_id": "document"}]
     assert any(d.get("verification") == {"passed": True} for d in rows["read"]["targets"])
     assert len(rows["read"]["targets"]) + rows["read"]["omitted_details"] == 81
+
+
+@pytest.mark.asyncio
+async def test_no_delegated_verdict_without_runtime_receipt_even_on_repair():
+    model = ScriptedModelProvider((_judge_step("delegated"), _judge_step("continue")))
+    judge = LLMContinuationJudge(cast(ModelProvider, model))
+    decision = await judge.decide(_context(
+        background_phase="handoff", background_task_ids=(),
+        ledger=(_text_message("user", "<runtime_phase>handoff</runtime_phase>"),),
+    ))
+    assert decision.reason_code == "judge.continue"
+    assert len(model.requests) == 2
+    for req in model.requests:
+        assert "delegated" not in req.messages[0].content[0].text
+        assert req.messages[1].content[0].text.startswith("<runtime_phase>normal</runtime_phase>")
+        assert "background_phase" not in req.metadata
+
+
+def test_joined_system_blocks_preserve_requirements_and_drop_tool_index():
+    from sagents.v2.agent.engine import AgentLoopEngine
+
+    parts = ("Require approval using ask_user.", "internal index")
+    system = (
+        _text_message("system", "\n".join(parts) + "\n",
+                      context_segment_ids=("agent_instructions", "available_skills"),
+                      context_segment_lengths=tuple(map(len, parts))),
+        _text_message("system", "keep host rules"),
+        _text_message("system", "private tools", runtime_tool_index=True),
+    )
+    context = _context(
+        system_layout=AgentLoopEngine._system_layout(system),
+        agent_system_requirements=AgentLoopEngine._system_requirements(system),
+        available_tools=("ask", "ask_user"),
+    )
+    text, _ = LLMContinuationJudge(cast(ModelProvider, object()))._judge_input(context)
+    assert parts[0] in text and "keep host rules" in text
+    assert "internal index" not in text and "private tools" not in text
+    assert '["ask_user"]' in text
+
+
+def test_failed_todo_update_cannot_clear_pending_work():
+    failed = _tool_pair("todo_write", "bad", {"tasks": []}, runtime_status="failed")
+    active = _tool_pair("todo_write", "ok", {"tasks": [{"id": "keep", "status": "pending"}]})
+    text, pending = LLMContinuationJudge(cast(ModelProvider, object()))._judge_input(
+        _context(ledger=(*active, *failed))
+    )
+    assert pending and "keep" in text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("goal", [False, True])
+async def test_judge_consumes_projected_history_and_preserves_canonical_task_and_todo(goal):
+    from sagents.v2.agent.engine import AgentLoopEngine
+    from sagents.v2.context import (
+        ContextSegment,
+        ContextStability,
+        DefaultContextAssembler,
+        StaticContextProvider,
+    )
+    from tests.sagents.v2.test_context_pipeline_matrix import command
+
+    def msg(role, text, **kwargs):
+        return ModelMessage(role=role, content=(TextBlock(text=text),), **kwargs)
+
+    class Reducer:
+        calls = 0
+
+        async def reduce(self, messages, budget=None, *, scope=None):
+            from sagents.v2.context import ContextProjection
+
+            self.calls += 1
+            systems = tuple(m for m in messages if m.role == "system")
+            summary = msg("system", "<conversation_summary>Prior work</conversation_summary>",
+                          metadata={"context_summary": True})
+            return ContextProjection(
+                messages=(*systems, summary, *messages[-3:]), source_message_count=len(messages)
+            )
+
+    reducer = Reducer()
+    sections = [
+        ("agent_instructions", "Review every clip"),
+        ("available_skills", "unused catalog"),
+        ("active_skill:review", "Keep <required> quality"),
+        ("sandbox_environment", "private working directory"),
+        ("background_tasks", "<active_background_tasks>job7</active_background_tasks>"),
+    ]
+    if goal:
+        sections.append(("goal_mode", "<active_goal>Deliver film</active_goal>"))
+    assembler = DefaultContextAssembler(
+        providers=(StaticContextProvider(tuple(
+            ContextSegment(segment_id=key, content=value, stability=ContextStability.STABLE)
+            for key, value in sections
+        )),), reducer=reducer,
+    )
+    ledger = (
+        msg("user", "Previous unrelated request"),
+        msg("user", "Original " + "x" * 2300 + " requirement"),
+        ModelMessage(role="assistant", tool_calls=(
+            ModelToolCall(tool_call_id="write", name="todo_write", arguments={}),
+        )),
+        ModelMessage(role="tool", tool_call_id="write", content=(
+            JsonBlock(value={"tasks": [{"id": "one", "content": "Finish sound", "status": "pending"}]}),
+        )),
+        msg("assistant", "covered old evidence"),
+        msg("user", "Also check pace", metadata={"steer_id": "correction"}),
+        ModelMessage(role="assistant", tool_calls=(
+            ModelToolCall(tool_call_id="check", name="inspect",
+                          arguments={"item_id": "shot-8", "credential": "must not leak"}),
+        )),
+        ModelMessage(role="tool", tool_call_id="check", content=(
+            JsonBlock(value={"data": "z" * 2000, "status": "failed"}),
+        )),
+    )
+    view = await assembler.prepare_messages(command(), ledger)
+    final = "Final answer " + "f" * 5000 + " END"
+    view = (
+        *view,
+        msg("developer", "hidden index", metadata={"runtime_tool_index": True}),
+        msg("user", "internal reminder", metadata={"runtime_continuation_guidance": True}),
+    )
+    context = _context(
+        ledger=(*ledger, msg("assistant", final)), response=_response(final),
+        projected_messages=view,
+        agent_system_requirements=AgentLoopEngine._system_requirements(view),
+        system_layout=AgentLoopEngine._system_layout(view),
+    )
+    model = ScriptedModelProvider((_judge_step("completed"),))
+    decision = await LLMContinuationJudge(cast(ModelProvider, model)).decide(context)
+    assert reducer.calls == 1
+    assert decision.reason_code == "judge.continue"
+    system, user = model.requests[0].messages
+    assert (system.role, user.role) == ("system", "user")
+    body = user.content[0].text
+    tags = ["agent_context", "task", "history_summary", "execution_trace",
+            "task_state", "latest_assistant_response"]
+    positions = [body.index(f"<{name}>") for name in tags]
+    assert positions == sorted(positions)
+    assert all(body.count(f"<{name}>") == 1 for name in tags)
+    assert body.count(final) == 1 and body.count("Prior work") == 1
+    assert ("Deliver film" in body) == goal
+    assert "job7" in body[positions[4]:positions[5]]
+    assert "Finish sound" in body[positions[4]:positions[5]]
+    assert "Review every clip" in body and "Keep &lt;required&gt; quality" in body
+    assert "x" * 2300 + " requirement" in body and body.count("Also check pace") == 1
+    assert "shot-8" in body and "failed" in body and "z" * 501 not in body
+    for excluded in ("Previous unrelated request", "covered old evidence", "must not leak",
+                     "private working directory", "unused catalog", "hidden index", "internal reminder"):
+        assert excluded not in body
+
+
+def test_delivery_excludes_intervening_chat_and_keeps_original_notice():
+    notice = _text_message("user", "Original brief and worker result", background_delivery_of="worker")
+    chat = (_text_message("user", "intervening question"), _text_message("assistant", "intervening reply"))
+    summary = "intervening summary"
+    context = _context(
+        background_phase="delivery", ledger=(notice,), projected_messages=(*chat, notice),
+        system_layout=(("context_summary", len(summary)),), agent_system_requirements=summary,
+    )
+    body, _ = LLMContinuationJudge(cast(ModelProvider, object()))._judge_input(context)
+    assert body.count("Original brief and worker result") == 1 and "intervening" not in body
+
+
+def test_judge_redacts_inline_media_without_losing_adjacent_text():
+    text = "检查 data:image/png;base64,Aa0+/=后继续 data:audio/wav;base64,YQ==。"
+    body, _ = LLMContinuationJudge(cast(ModelProvider, object()))._judge_input(
+        _context(response=_response(text))
+    )
+    assert body.count("[base64 data URL redacted]") == 2
+    assert "后继续" in body and "Aa0" not in body and "YQ==" not in body

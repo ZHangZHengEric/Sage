@@ -62,13 +62,7 @@ Sage 回归覆盖越权 roster 拒绝、独立模型绑定与技能 preload、�
 
 标准 Builder 继续通过公开 `agent.continuation-policy` capability 接入宿主策略，无需宿主自建 loop 或新增完成门扩展点。
 
-Goal 未完成或 Plan 尚未成功提交时，已有的 `CONTINUE_STEP`、`FAIL`、`REQUEST_INTERACTION` 决策原样通过，保留 reason_code、reason、metadata 和 usage。完成门仍将提前结束请求（COMPLETE_RUN / COMPLETE_TURN / HANDOFF）改为继续执行，并保留宿主 metadata 与 usage；Goal 的 `goal_update(status='completed')`、Plan 的用户批准提交及最终说明要求不变。
-
-目标模式提供两个工具。用 `goal_submit` 提交目标和验收标准。严格模式下 `goal_update` 要求提供 `status`（`completed` 或 `blocked`）、非空的 `summary` 和可为 null 的 `session_id`。旧会话的结构化阻塞记录仍可回放。
-
-目标活动期间，Agent 根据 Judge 的反馈继续工作。完成前逐项核实验收标准。只有连续三次检查确认同一障碍无法解决、无实质进展且已无独立工作可做时，才可标记受阻，在摘要中写明原因和恢复条件。检查次数由 Agent 自行判断。
-
-两种终态都跳过 Judge，由主模型生成最终文字答复，随后 Run 正常结束。宿主通过 `GoalStateService.get(run_id)` 的 `status` 或最终决策的原因码（`goal.complete` 或 `goal.blocked`）区分目标结果。受阻时保留成果，满足恢复条件后可开启新 Run。
+Goal 未完成或 Plan 尚未成功提交时，已有的 `CONTINUE_STEP`、`FAIL`、`REQUEST_INTERACTION` 决策原样通过，保留 reason_code、reason、metadata 和 usage。完成门仍将提前结束请求（COMPLETE_RUN / COMPLETE_TURN / HANDOFF）改为继续执行，并保留宿主 metadata 与 usage；Goal 的 `goal_complete`、Plan 的用户批准提交及最终说明要求不变。
 
 宿主恢复标记（例如 `metadata.host_autonomous_replan`）持久化到 `continuation.decided.data.details`，计费用量进入 `usage.recorded`。恢复次数应从原 Run 的规范事件累计，避免上下文缩减或进程重启重置次数。现有 `judge.continue` 的恢复指导会按原机制进入下一次模型请求。
 

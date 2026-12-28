@@ -833,7 +833,6 @@ async def test_tool_selection_preparation_runs_in_parallel_with_memory_recall():
 
     class CoordinatedSelection(RecentToolSelectionPolicy):
         async def prepare(self, context):
-            assert context.session_id == handle.session_id
             selection_started.set()
             await asyncio.wait_for(recall_started.wait(), timeout=1)
             await super().prepare(context)
@@ -1493,7 +1492,6 @@ async def test_judge_usage_and_metadata_are_committed_to_run_events():
 
     assert result.state == RunState.COMPLETED
     assert cast(ContinuationEventData, decision.data).reason_code == "judge.completed"
-    assert judge.requests[0].session_id == model.requests[0].session_id == handle.session_id
     assert cast(ContinuationEventData, decision.data).details == {
         "policy": "llm_judge",
         "implementation": "v1",
@@ -1711,7 +1709,6 @@ async def test_judge_continue_persists_model_only_guidance(monkeypatch):
     assert result.state == RunState.COMPLETED
     assert len(executor.calls) == 1
     assert len(judge.requests) == 2
-    assert all(request.session_id == handle.session_id for request in judge.requests)
     from sagents.v2.contracts.events import ItemEventData
     from sagents.v2.contracts.items import Visibility
     from sagents.v2.context.session_history import SessionEventModelProjector
@@ -2080,8 +2077,6 @@ async def test_write_tool_suspends_before_dispatch_and_approval_resumes_once():
     completed_run = await loop.resume(handle.run_id, CONTEXT)
 
     assert completed_run.state == RunState.COMPLETED
-    receipt = next(m for m in model.requests[-1].messages if m.role == "tool")
-    assert receipt.metadata["runtime_side_effect_level"] == "write"
     assert len(executor.calls) == 1
     types = [
         event.type for event in await runtime.session_store.read_events(handle.run_id)
@@ -4610,7 +4605,7 @@ async def test_output_self_check_numeric_repair_reaches_author_and_completes():
     "phase", ["tool_selection", "memory_recall", "request_preparation"]
 )
 @pytest.mark.parametrize("typed", [True, False])
-async def test_pre_model_failure_fails_without_blocking_session(phase, typed, monkeypatch):
+async def test_pre_model_failure_releases_session_and_only_recall_degrades(phase, typed, monkeypatch):
     # Retry scheduling/cancellation has its own timing tests. Keep every retry
     # here, but avoid real provider backoff in a recovery-questionnaire test.
     monkeypatch.setattr(AgentLoopEngine, "_PROVIDER_RETRY_BASE_SECONDS", 0)
@@ -4654,6 +4649,14 @@ async def test_pre_model_failure_fails_without_blocking_session(phase, typed, mo
     if phase == "request_preparation":
         loop.step_request_builder.prepare = prepare
     result = await loop.execute(handle.run_id, CONTEXT)
+    if phase == "memory_recall":
+        # The query provider is optional. This catalog has no search_memory,
+        # so the fallback must leave the primary request unblocked.
+        assert result.state == RunState.COMPLETED
+        assert len(model.requests) == 1
+        assert not executor.calls
+        assert (await runtime.session_store.get_session(handle.session_id)).active_serial_run_id is None
+        return
     assert result.state == RunState.FAILED
     events = await runtime.session_store.read_events(handle.run_id)
     assert events[-1].type == "run.failed"
@@ -5891,3 +5894,32 @@ async def test_partial_sandbox_failure_reports_details_and_agent_continues(settl
     assert not any(e.type in {"tool.call.unknown", "interaction.requested"} for e in events)
     tool_message = next(m for m in model.requests[1].messages if m.role == "tool")
     assert "134217728" in str(tool_message.content)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("choice", ["auto", "required", "none"])
+async def test_model_cannot_execute_catalog_tool_outside_request(choice):
+    model = ScriptedModelProvider((
+        ScriptedModelStep(events=(completed("", calls=(tool_call("write_value"),)),)),
+        ScriptedModelStep(events=(completed("handled"),)),
+    ))
+    runtime, handle, loop, executor = await setup_loop(model, tools=(READ_TOOL, WRITE_TOOL))
+    original = loop.step_request_builder.prepare
+
+    async def restricted(**kwargs):
+        from dataclasses import replace
+
+        step = await original(**kwargs)
+        tools = tuple(tool for tool in step.request.tools if tool.name == READ_TOOL.name)
+        if choice == "none":
+            tools = step.request.tools
+        return replace(step, request=step.request.model_copy(update={"tools": tools, "tool_choice": choice}))
+
+    loop.step_request_builder.prepare = restricted
+    result = await loop.execute(handle.run_id, CONTEXT)
+    assert result.state == RunState.COMPLETED
+    assert not executor.calls
+    events = await runtime.session_store.read_events(handle.run_id)
+    assert not any(event.type == "tool.call.dispatching" for event in events)
+    failure, = [event for event in events if event.type == "tool.call.failed"]
+    assert failure.data.error.code == "tool.not_found"

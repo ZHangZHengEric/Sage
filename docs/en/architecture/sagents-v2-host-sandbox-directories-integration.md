@@ -72,13 +72,7 @@ Sage regression coverage includes forbidden rosters, independent models and Skil
 
 Builder accepts host policies through public agent.continuation-policy without custom host loops or new gate extension points.
 
-While Goal is incomplete or Plan unsubmitted, existing CONTINUE_STEP, FAIL and REQUEST_INTERACTION decisions pass through with reason_code, reason, metadata and usage intact. Premature COMPLETE_RUN/COMPLETE_TURN/HANDOFF becomes continuation while preserving metadata and usage. goal_update(status='completed'), user-approved Plan submission and final explanation remain required.
-
-Goal mode exposes two tools. Call `goal_submit` once for the objective and acceptance criteria. The strict `goal_update` schema requires `status` (`completed` or `blocked`), a nonblank `summary`, and a nullable `session_id`. Older structured blocker records remain readable.
-
-While the goal is active, Judge feedback guides further work. Verify all criteria before recording completion. Record a blocker only after three consecutive checks confirm the same obstacle, no progress and no independent work left. Summarize the cause and conditions to resume. The agent evaluates these checks.
-
-Both outcomes bypass the Judge and request a final text-only reply. The Run then completes normally. Check `GoalStateService.get(run_id)` for the goal status or read the terminal continuation reason (`goal.complete` or `goal.blocked`). A blocked goal retains its outputs and can be pursued in a new Run once the blocker is resolved.
+While Goal is incomplete or Plan unsubmitted, existing CONTINUE_STEP, FAIL and REQUEST_INTERACTION decisions pass through with reason_code, reason, metadata and usage intact. Premature COMPLETE_RUN/COMPLETE_TURN/HANDOFF becomes continuation while preserving metadata and usage. goal_complete, user-approved Plan submission and final explanation remain required.
 
 Host recovery markers such as metadata.host_autonomous_replan persist in continuation.decided.data.details, while usage goes to usage.recorded. Count recoveries from canonical Run events so context reduction/restarts do not reset them. Existing judge.continue guidance enters the next inference normally.
 

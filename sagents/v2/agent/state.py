@@ -53,10 +53,9 @@ class AgentLoopCheckpointState(StrictModel):
     pending_response_finish_reason: str = "tool_calls"
     pending_response_has_message: bool = True
     pending_response_system_requirements: str = ""
-    # Segment offsets reference the text above. Never checkpoint a second
-    # copy of the model request (which may include large media attachments).
     pending_response_system_layout: tuple[tuple[str, int], ...] = ()
     pending_response_tool_names: tuple[str, ...] = ()
+    background_task_ids: tuple[Identifier, ...] = ()
     pending_questionnaire_completed: bool = False
     retry_model_step: bool = False
     model_recovery: ModelRecoveryState = Field(default_factory=ModelRecoveryState)
@@ -72,7 +71,6 @@ class AgentLoopCheckpointState(StrictModel):
     # a Tool and injects the Judge reason only into that inference request.
     force_tool_choice_required_next: bool = False
     pending_continuation_reason: str | None = None
-    # A terminal goal needs one text-only reply, including after a checkpoint.
     goal_reply_summary: str | None = None
     # A Flow boundary is a one-shot host signal. It remains checkpointed while
     # tools run or the Run is suspended, then is consumed by FlowBoundaryRule.

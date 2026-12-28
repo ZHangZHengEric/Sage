@@ -14,22 +14,16 @@ from sagents.v2.contracts.common import new_id
 from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
 from sagents.v2.contracts.items import TextBlock
 from sagents.v2.model.contracts import ModelMessage, ModelRequest
-from sagents.v2.model.provider import ModelProvider
-from sagents.v2.model.provider import (
-    DEFAULT_AUXILIARY_MODEL_TIMEOUT_SECONDS,
-    auxiliary_model_timeout_error,
-)
+from sagents.v2.memory.query import MEMORY_QUERY_TIMEOUT_SECONDS
+from sagents.v2.model.provider import ModelProvider, auxiliary_model_timeout_error
 
 
-def memory_recall_query_request(
-    source: str, *, run_id: str, language: str, session_id: str | None = None
-) -> ModelRequest:
+def memory_recall_query_request(source: str, *, run_id: str, language: str) -> ModelRequest:
     system = prompt_text("memory_system", language)
     prompt = prompt_text("memory_request", language)
     return ModelRequest(
         request_id=new_id("memory_query"),
         run_id=run_id,
-        session_id=session_id,
         model_binding="fast",
         messages=(
             ModelMessage(role="system", content=(TextBlock(text=system),)),
@@ -37,6 +31,8 @@ def memory_recall_query_request(
         ),
         tools=(),
         tool_choice="none",
+        reasoning_mode="minimum",
+        max_output_tokens=512,
         metadata={
             "purpose": "memory_recall_query",
             "response_language": language,
@@ -64,29 +60,26 @@ class LLMMemoryRecallQueryGenerator:
         model: ModelProvider,
         *,
         language: str = "en",
-        timeout_seconds: float = DEFAULT_AUXILIARY_MODEL_TIMEOUT_SECONDS,
+        timeout_seconds: float = MEMORY_QUERY_TIMEOUT_SECONDS,
     ) -> None:
         if timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be greater than zero")
         self.model = model
         self.language = language
-        self.timeout_seconds = float(timeout_seconds)
+        self.timeout_seconds = min(float(timeout_seconds), MEMORY_QUERY_TIMEOUT_SECONDS)
 
     @scoped_recovery
     async def generate(
-        self, user_input: str, *, run_id: str, language: str | None = None,
-        session_id: str | None = None,
+        self, user_input: str, *, run_id: str, language: str | None = None
     ) -> str:
         source = user_input.strip()
         if not source:
             return ""
         language = prompt_language(language if language is not None else self.language)
-        request = memory_recall_query_request(
-            source, run_id=run_id, language=language, session_id=session_id
-        )
+        request = memory_recall_query_request(source, run_id=run_id, language=language)
         response = None
         stream = stream_auxiliary_model(
-            self.model, request, timeout_seconds=self.timeout_seconds,
+            self.model, request, timeout_seconds=self.timeout_seconds, transient_retries=0,
             timeout_error=auxiliary_model_timeout_error(
                 code="memory.recall_query.model_timeout", operation="LLM Memory recall query generation",
                 timeout_seconds=self.timeout_seconds, plugin_id=self.plugin_id,

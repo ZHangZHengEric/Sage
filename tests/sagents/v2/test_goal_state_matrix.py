@@ -86,6 +86,8 @@ class Journal:
         )
         self.commands[run_id] = SimpleNamespace(
             invocation_mode=mode,
+            background_delivery_of=None,
+            background_of_run_id=None,
             config=SimpleNamespace(metadata={}),
         )
         self.events[run_id] = tuple(events)
@@ -370,3 +372,35 @@ async def test_goal_replay_respects_first_successful_terminal_call(succeeded, le
         assert state.blocker and state.blocker.resume_conditions == "Get license"
         assert state.blocked_summary and "Missing license" in state.blocked_summary
         assert state.status == "blocked"
+
+
+@pytest.mark.asyncio
+async def test_verified_fibre_handoff_releases_run_but_delivery_keeps_goal():
+    from sagents.v2.agent.policy import ContinuationDecision
+
+    journal = Journal()
+    journal.add("root", "goal", tool_events("goal", "goal_submit", {"content": "Verify the report"}))
+    journal.add("worker", "background", session="child")
+    journal.commands["worker"].background_of_run_id = "root"
+    journal.add("chat", "normal")
+    journal.add("delivery", "goal")
+    journal.commands["delivery"].background_delivery_of = "worker"
+    goals = GoalStateService(cast("GoalStateReader", journal))
+    verdict = ContinuationDecision(action=ContinuationAction.COMPLETE_RUN,
+                                   reason_code="judge.delegated", reason="Accepted")
+    base = SimpleNamespace(decide=AsyncMock(return_value=verdict))
+    gate = GoalCompletionGatePolicy(cast("ContinuationPolicy", base), goals)
+    context = ContinuationContext(
+        run_id="root", step_number=2, max_steps=10,
+        background_phase="handoff", background_task_ids=("worker",),
+        response=ModelResponse(response_id="r", text="Accepted", finish_reason="stop"),
+    )
+    assert await gate.decide(context) is verdict
+    goal = await goals.get("delivery")
+    assert goal and goal.status == "active" and goal.content == "Verify the report"
+    base.decide.return_value = verdict.model_copy(update={"reason_code": "judge.completed"})
+    result = await gate.decide(context.model_copy(update={"run_id": "delivery", "background_phase": "delivery"}))
+    assert result.reason_code == "goal.incomplete"
+    journal.add("other", "goal", session="different")
+    journal.commands["other"].background_delivery_of = "worker"
+    assert await goals.get("other") is None

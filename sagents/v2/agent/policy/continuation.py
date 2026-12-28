@@ -6,7 +6,7 @@ import hashlib
 import json
 from collections.abc import Awaitable, Callable
 from enum import Enum
-from typing import Any, Protocol
+from typing import Any, Literal, Protocol
 
 from pydantic import Field
 
@@ -33,19 +33,16 @@ class InteractionDraft(StrictModel):
 
 class ContinuationContext(StrictModel):
     run_id: Identifier
-    session_id: Identifier | None = None
     step_number: int = Field(ge=1)
     max_steps: int = Field(gt=0)
     response: ModelResponse
     ledger: tuple[ModelMessage, ...] = ()
-    # Pre-response inference view, including the reducer's validated summary.
-    # The canonical ledger stays available to rules, Todo and user boundaries.
-    projected_messages: tuple[ModelMessage, ...] | None = Field(
-        default=None, exclude=True, repr=False
-    )
     language: str = "en"
-    agent_system_requirements: str = ""
+    projected_messages: tuple[ModelMessage, ...] | None = Field(default=None, exclude=True, repr=False)
     system_layout: tuple[tuple[str, int], ...] = ()
+    background_task_ids: tuple[str, ...] = ()
+    background_phase: Literal["handoff", "worker", "delivery"] | None = None
+    agent_system_requirements: str = ""
     available_tools: tuple[str, ...] = ()
     pending_tool_calls: int = Field(default=0, ge=0)
     repeated_fingerprint_count: int = Field(default=0, ge=0)
@@ -61,6 +58,13 @@ class ContinuationContext(StrictModel):
     deadline_seconds: float | None = Field(default=None, gt=0)
     total_tokens: int = Field(default=0, ge=0)
     max_total_tokens: int | None = Field(default=None, gt=0)
+
+    @property
+    def judge_phase(self) -> str | None:
+        """Only the runtime can supply task IDs verified against the originating Run."""
+        if self.background_phase == "handoff" and not self.background_task_ids:
+            return None
+        return self.background_phase
 
 
 class ContinuationDecision(StrictModel):
