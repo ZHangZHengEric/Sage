@@ -5923,3 +5923,79 @@ async def test_model_cannot_execute_catalog_tool_outside_request(choice):
     assert not any(event.type == "tool.call.dispatching" for event in events)
     failure, = [event for event in events if event.type == "tool.call.failed"]
     assert failure.data.error.code == "tool.not_found"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("history", ["events", "large", "inline", "tampered"])
+async def test_pre_judge_checkpoint_repairs_invalid_json_after_worker_upgrade(monkeypatch, history):
+    from sagents.v2.agent import engine
+
+    class PartialModel(ScriptedModelProvider):
+        async def stream(self, request):
+            if len(self.requests) == 1:
+                self.requests.append(request)
+                yield ModelStreamEvent(kind=ModelEventKind.TEXT_DELTA, delta="discard this draft")
+                raise SageV2Error(argument_error(truncated=False))
+            async for event in super().stream(request):
+                yield event
+
+    writes = []
+
+    async def write(call, context):
+        writes.append(call.arguments["value"])
+        result = await tool_handler(call, context)
+        if history == "large":
+            result.metadata["padding"] = "x" * (257 * 1024)
+        return result
+
+    policy = DefaultToolPolicy(approval_strategy=ApprovalStrategy.AUTO_APPROVE)
+    first = tool_call("write_value")
+    repaired = ModelToolCall(tool_call_id="fixed", name="write_value", arguments={"key": "b", "value": "2"})
+    model = PartialModel((
+        ScriptedModelStep(events=(completed("", calls=(first,)),)),
+        ScriptedModelStep(events=(completed("", calls=(repaired,)),)),
+        ScriptedModelStep(events=(completed("done"),)),
+    ))
+    runtime, handle, loop, executor = await setup_loop(model, handlers={"write_value": write}, tool_policy=policy)
+    original = AgentLoopEngine._tool_result_message
+
+    def old_result(result):
+        message = original(result)
+        message.metadata.pop("runtime_tool_status")
+        if history == "tampered":
+            return message.model_copy(update={"content": (TextBlock(text="different result"),)})
+        return message
+
+    with monkeypatch.context() as patch:
+        patch.setattr(AgentLoopEngine, "_tool_result_message", staticmethod(old_result))
+        patch.setattr(engine, "can_defer_run", lambda *a, **kw: len(model.requests) == 2)
+        if history in {"large", "inline"}:
+            encode = loop.persistence.history.encode
+
+            async def encode_with_base(sid, state, context, **kwargs):
+                return await encode(sid, state.model_copy(update={"storage_history_base": ()}), context, **kwargs)
+
+            patch.setattr(loop.persistence.history, "encode", encode_with_base)
+        run = await loop.execute(handle.run_id, CONTEXT)
+    assert run.state == RunState.RUNNING
+    checkpoint = await runtime.session_store.get_checkpoint(run.checkpoint_id)
+    assert ("recovery_run_prefix" in checkpoint.state) == (history == "inline")
+    events = await runtime.session_store.read_events(handle.run_id)
+    assert any(e.type == "item.completed" and e.data.item.status == "cancelled" for e in events)
+    assert events[-2].type == "step.retry_scheduled"
+    fresh = AgentLoopEngine(runtime=runtime, model=model, tool_catalog=loop.tool_catalog,
+                            tool_executor=executor, tool_policy=policy)
+    if history == "tampered":
+        with pytest.raises(SageV2Error) as mismatch:
+            await fresh.recover_interrupted(handle.run_id, CONTEXT)
+        assert mismatch.value.info.code == "loop.checkpoint_ledger_mismatch"
+        assert writes == ["1"]
+        assert len(model.requests) == 2
+        return
+    recovered = await fresh.recover_interrupted(handle.run_id, CONTEXT)
+    assert recovered.state == RunState.COMPLETED
+    assert writes == ["1", "2"]
+    messages = model.requests[2].messages
+    assert [m.metadata.get("runtime_tool_status") for m in messages if m.role == "tool"] == ["completed"]
+    assert "discard this draft" not in str(messages)
+    assert "Do not continue its partial JSON" in str(messages)

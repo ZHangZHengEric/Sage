@@ -121,6 +121,9 @@ class SessionEventModelProjector:
         {Visibility.PUBLIC, Visibility.MODEL_VISIBLE}
     )
 
+    def __init__(self, *, judge_metadata: bool = True):
+        self.judge_metadata = judge_metadata
+
     def project(self, events: tuple[RuntimeEvent, ...]) -> tuple[ModelMessage, ...]:
         projected: list[_ProjectedMessage] = []
         cancelled: set[str] = set()
@@ -211,7 +214,7 @@ class SessionEventModelProjector:
                             content=source.content,
                             metadata={
                                 **source.metadata,
-                                **({"hidden_from_chat": True} if source.role == "assistant" and (
+                                **({"hidden_from_chat": True} if self.judge_metadata and source.role == "assistant" and (
                                     item.visibility != Visibility.PUBLIC or data.display_in_conversation is False
                                 ) else {}),
                                 **self._metadata(event, item.item_id),
@@ -265,19 +268,18 @@ class SessionEventModelProjector:
                     )
                 if source.error is not None and source.metadata.get("autonomous_error_recovery"):
                     content = with_recovery_feedback(content, source.error)
+                metadata = dict(source.metadata)
+                if self.judge_metadata:
+                    metadata["runtime_tool_status"] = (
+                        ItemStatus.FAILED.value if source.error is not None else item.status.value
+                    )
                 projected.append(
                     _ProjectedMessage(
                         message=ModelMessage(
                             role="tool",
                             tool_call_id=source.tool_call_id,
                             content=content,
-                            metadata={
-                                **source.metadata,
-                                "runtime_tool_status": (
-                                    ItemStatus.FAILED.value if source.error is not None else item.status.value
-                                ),
-                                **self._metadata(event, item.item_id),
-                            },
+                            metadata={**metadata, **self._metadata(event, item.item_id)},
                         ),
                         step_key=step_key,
                     )
@@ -731,6 +733,18 @@ class SessionHistoryLedgerBuilder:
         )
         return await self._rebuild_current(
             command, run_id, base_ledger, through_run_sequence=through_run_sequence,
+        )
+
+    async def rebuild_before_judge_metadata(self, command, *, run_id, base, through_run_sequence, events):
+        """Reproduce the original agent-loop/4 projection for hash verification only."""
+        legacy = SessionHistoryLedgerBuilder(
+            self.reader, SessionEventModelProjector(judge_metadata=False),
+            history_window=self.history_window, context_budget=self.context_budget,
+        )
+        if base is None:
+            base = await legacy._build_base(run_id, select_window=command.continuation_of_run_id is None)
+        return await legacy._rebuild_current(
+            command, run_id, base, through_run_sequence=through_run_sequence, events=events,
         )
 
     async def prepare_rebuild(self, run_id: str):

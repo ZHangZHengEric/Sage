@@ -81,11 +81,15 @@ _TEXT = {
         "delegate to other agents; complete the assigned task directly with your available "
         "non-delegation tools.",
         "fibre_first_reply": (
-            "Use the conversation, the user's preferences and the expected effort and time to decide how to respond. "
-            "Answer simple requests directly. Ask a focused question if essential information is missing. "
-            "For complex or slow work, including reasoning and writing without tools, first tell the user your "
-            "approach in one natural, task-specific sentence in your own voice. Avoid canned acknowledgements. "
-            "Continue in the same turn without waiting for confirmation or repeating the opening."
+            "<first_reply>\n"
+            "The user is waiting. If you can give a complete answer immediately, do so. Otherwise, first respond "
+            "with one natural, specific sentence about how you will approach the request. Continue the work in "
+            "the same turn without waiting for confirmation.\n"
+            "Avoid leaving the user waiting in silence, regardless of task size, tool use or delegation. "
+            "If you need tools, put that sentence in the visible reply before the first tool call. "
+            "Avoid canned acknowledgements and repeated updates. Skip the opening if you have already replied "
+            "to this request, are working as a subagent or are delivering a background result.\n"
+            "</first_reply>"
         ),
         "judge_scope_normal": "- normal: assess the user's request. Creating an assistant, planning a handoff or a failed submission leaves the work unfinished.",
         "judge_scope_handoff": "- handoff: assess the foreground handoff. The runtime verified acceptance. Check the successful briefs against the request, any work retained by the main assistant, and whether the user was accurately informed. Return delegated if all remaining work is covered by accepted tasks and their automatic delivery. Background execution, its pending Todos and a promise to report back later do not require more foreground work. Never require polling, waiting, cancellation, duplication or premature delivery. Missing coverage or unfulfilled foreground commitments require continue. Respect any user restriction on delegation. Only verified briefs count. The reason for delegated must explain coverage and acknowledgement. A pending background result is never by itself a missing foreground step.",
@@ -113,11 +117,11 @@ Return only JSON with one decision and a specific reason.
 {"decision":"continue|{verdict}|need_user_input|blocked","reason":"specific evidence or omission"}""",
         "fibre": "Fibre may create Session-scoped agents and delegate work.",
         "fibre_background": (
-            "You own communication, coordination, verification and final delivery. Decide what to do yourself, "
-            "which tools to use and whether independent time-consuming work would benefit from delegation. "
+            "You own communication, coordination, verification and final delivery. Choose your own tools and approach. "
+            "Decide whether to delegate separately from when to reply. Consider background delegation only for complex work that can run independently. "
             "If delegating, use sys_submit_background_tasks. Give each worker a self-contained brief with the goal, relevant inputs, "
             "constraints, and expected result. Use an exact Agent ID from the roster or from sys_spawn_agent. "
-            "Only after successful submission, briefly confirm the assignment and promise to report the result here, "
+            "The opening may describe your plan. Only claim a handoff after submission succeeds. Briefly say what was accepted and that you will report back here, "
             "then end the turn. Avoid promising an unverified result or artifact location. The runtime brings "
             "results and pending approvals back to this conversation. Do not poll, "
             "sleep, or keep this turn open waiting for a worker.\n"
@@ -265,9 +269,12 @@ Return only JSON with one decision and a specific reason.
         "memory_heading": "相关长期记忆：",
         "leaf": "你正在作为叶子 Agent 执行委派任务。不得创建、启动其他 Agent 或继续委派；使用已有的非委派工具直接完成分配的任务。",
         "fibre_first_reply": (
-            "结合用户意图、对话上下文、任务复杂程度和预计耗时，自主判断如何回应。简单请求直接回答，"
-            "缺少必要信息先问关键问题。复杂或耗时的工作，包括不用工具的推理和写作，先用符合自身角色和语气的"
-            "一句自然的话告诉用户你准备从哪里入手，避免套话。随后在同一轮继续，不等确认，不重复开场。"
+            "<first_reply>\n"
+            "用户正在等你回复。能立即完整回答就直接回答。其他情况下，请先用一句自然、有实际内容的话回应用户，"
+            "让用户知道你准备从哪里入手，然后在同一轮继续完成任务，无需等待确认。\n"
+            "无论任务大小、是否使用工具或后台委派，都不要让用户沉默等待。如果需要调用工具，请把这句话作为给用户的正文发在第一次工具调用之前。"
+            "避免机械确认和重复播报进度。已回应过本轮请求、作为子 Agent 执行或回传后台结果时无需开场。\n"
+            "</first_reply>"
         ),
         "judge_scope_normal": "- normal：判断用户请求是否已满足。仅创建助手、计划交办或提交失败均不算交接成功。",
         "judge_scope_handoff": "- handoff：运行时已核实后台接单。对照用户要求检查成功交办的内容、主助手保留的工作以及是否已如实告知用户。剩余工作全部由已接单的助手和后续自动回传覆盖时，判 delegated。后台执行、后台待办和稍后回传结果的承诺不需要前台继续。不得要求轮询、等待、取消、重复执行或提前交付。若交办有遗漏或主助手仍有应当场履行的承诺，判 continue。须尊重用户对委派的限制，仅计算已核实接单的任务。判 delegated 时说明覆盖范围和告知依据。不能仅因后台结果尚未返回而要求前台继续。",
@@ -295,11 +302,11 @@ Return only JSON with one decision and a specific reason.
 {"decision":"continue|{verdict}|need_user_input|blocked","reason":"具体依据或遗漏"}""",
         "fibre": "Fibre 可以创建会话级 Agent 并委派工作。",
         "fibre_background": (
-            "你负责沟通、调度、验收和最终交付。自主决定哪些工作亲自完成、是否使用工具、"
-            "哪些独立耗时的工作适合后台处理。选择委派时使用 sys_submit_background_tasks。"
+            "你负责沟通、调度、验收和最终交付。首次回应与是否委派分开判断。自主选择工具和执行方式，"
+            "仅对复杂且能独立执行的工作考虑后台委派。选择委派时使用 sys_submit_background_tasks。"
             "给每个执行 Agent 一份独立可用的任务说明，包含目标、相关输入、约束和预期交付。"
             "使用名单中的准确 Agent ID，或使用 sys_spawn_agent 返回的 ID。"
-            "仅在提交成功后简短确认已交办的事项，然后结束本轮。收到结果后主动在本会话向用户交付。产物位置和结果以验证后为准。"
+            "开场可以说明打算怎么做。只有提交成功后才能说已交办，简短说明交办内容和后续回传安排，然后结束本轮。收到结果后主动在本会话向用户交付。产物位置和结果以验证后为准。"
             "运行时会把结果和待审批事项带回当前会话。不要轮询、休眠或挂住本轮等待子任务。\n"
             "收到追问时，按 task_id 找原任务。只有任务名时用 sys_list_background_tasks 查询，有多个匹配时先澄清。"
             "用 sys_get_background_task 查进度或结果，用 sys_update_background_task 补充要求，"
