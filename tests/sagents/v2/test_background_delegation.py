@@ -886,3 +886,41 @@ async def test_text_only_fibre_streams_first_reply_before_completion(
     finally:
         release.set()
         await app.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["simple", "team", "fibre"])
+async def test_chat_without_background_receipts_has_only_four_judge_verdicts(tmp_path, mode):
+    package = BuiltinPackageFactory.create("assistant", package_id="test.judge-mode")
+    root = package.entrypoint.agent
+    agent = package.agents[root].model_copy(update={
+        "mode": mode, "background_delegation": mode == "fibre", "tools": (),
+    })
+    package = package.model_copy(update={"agents": {root: agent}})
+    model = ScriptedModelProvider((
+        response("Hello!"),
+        response('{"decision":"completed","reason":"Answered the greeting."}'),
+    ))
+    app = await build_registered_app(
+        tmp_path, models=TEST_MODELS,
+        runtime=background_runtime(tmp_path, continuation="sage.agent.continuation.llm-judge"),
+        model_factory=lambda *_: model,
+    )
+    try:
+        loaded = await app.load_agent(package)
+        run = await app.entrypoint().run_stream(
+            StartRun(agent_id=loaded.id, resolved_spec_hash=loaded.composition_hash,
+                     idempotency_key="chat", input=(message("Hi"),)),
+            RequestContext(actor=ActorRef(
+                principal_id="owner", tenant_id="tenant", principal_type=PrincipalType.USER,
+            )),
+            agent=loaded,
+        )
+        assert (await asyncio.wait_for(run.wait(), timeout=5)).state == RunState.COMPLETED
+        _, judge = model.requests
+        assert judge.metadata["purpose"] == "continuation_judge"
+        system = judge.messages[0].content[0].text
+        assert "continue|completed|need_user_input|blocked" in system
+        assert "delegated" not in system
+    finally:
+        await app.close()

@@ -15,7 +15,13 @@ from sagents.v2.contracts.items import ToolCallItemData
 from sagents.v2.contracts.run_state import RunSnapshot, RunState
 from sagents.v2.context.plan_execution import preceding_plan
 
-from .contracts import GoalState
+from .contracts import GoalBlock, GoalState
+
+
+# Historical journals use separate tool names. New runs only expose goal_update.
+_LEGACY_UPDATES = {"goal_complete": "completed", "goal_blocked": "blocked"}
+_SUBMISSIONS = {"goal_submit", "goal_create", "plan_submit"}
+_GOAL_TOOLS = _SUBMISSIONS | {"goal_update", *_LEGACY_UPDATES}
 
 
 class GoalStateReader(Protocol):
@@ -64,7 +70,20 @@ class GoalStateService:
         # No process-local cache: the same state must survive application restart.
         chain = [run_id]
         while await self.is_goal_mode(chain[-1]):
-            previous = await self._questionnaire_predecessor(chain[-1])
+            current = await self.reader.get_start_command(chain[-1])
+            if current.background_delivery_of:
+                # Intervening chat cannot identify the goal. Follow the worker
+                # receipt to its originating Run, never across user Sessions.
+                worker = await self.reader.get_start_command(current.background_delivery_of)
+                previous = worker.background_of_run_id
+                if not previous or not await self.is_goal_mode(previous):
+                    break
+                origin = await self.reader.get_run(previous)
+                delivery = await self.reader.get_run(chain[-1])
+                if origin.session_id != delivery.session_id or origin.state != RunState.COMPLETED:
+                    break
+            else:
+                previous = await self._questionnaire_predecessor(chain[-1])
             if previous is None or previous in chain:
                 break
             chain.append(previous)
@@ -80,8 +99,8 @@ class GoalStateService:
                     source="plan",
                 )
         for entry in reversed(chain):
-            # A completed goal is never resurrected by a later user answer.
-            if state is not None and state.completed:
+            # A terminal goal is never resurrected by a later user answer.
+            if state is not None and (state.completed or state.blocked):
                 state = None
             state = await self._apply_run(entry, state)
         return state
@@ -127,8 +146,7 @@ class GoalStateService:
                 and isinstance(data, ItemEventData)
                 and data.item is not None
                 and isinstance(data.item.data, ToolCallItemData)
-                and data.item.data.tool_name
-                in {"goal_submit", "goal_create", "plan_submit", "goal_complete"}
+                and data.item.data.tool_name in _GOAL_TOOLS
             ):
                 calls.append(data.item.data)
             if (
@@ -141,10 +159,13 @@ class GoalStateService:
         command = await self.reader.get_start_command(run_id)
         mode = command.invocation_mode or "normal"
         for call in calls:
+            # Keep the first terminal decision even if calls shared a batch.
+            if state is not None and (state.completed or state.blocked):
+                break
             if call.tool_call_id not in succeeded:
                 continue
             arguments = call.arguments or {}
-            if call.tool_name in {"goal_submit", "goal_create", "plan_submit"}:
+            if call.tool_name in _SUBMISSIONS:
                 content = str(arguments.get("content") or "").strip()
                 if not content:
                     continue
@@ -157,7 +178,25 @@ class GoalStateService:
                         else "direct"
                     ),
                 )
-            elif call.tool_name == "goal_complete" and state is not None:
+                continue
+            if state is None:
+                continue
+            status = _LEGACY_UPDATES.get(call.tool_name, arguments.get("status"))
+            if status == "blocked":
+                summary = str(arguments.get("summary") or "").strip()
+                # Old goal_blocked and seven-field goal_update both used this shape.
+                blocker = None
+                if not summary:
+                    blocker = GoalBlock.model_validate({
+                        key: arguments[key] for key in GoalBlock.model_fields if key in arguments
+                    })
+                    summary = " ".join((blocker.reason, blocker.remaining_work, blocker.resume_conditions))
+                state = state.model_copy(update={
+                    "blocker": blocker,
+                    "blocked_summary": summary,
+                    "blocked_tool_call_id": call.tool_call_id,
+                })
+            elif status == "completed":
                 state = state.model_copy(
                     update={
                         "completed": True,

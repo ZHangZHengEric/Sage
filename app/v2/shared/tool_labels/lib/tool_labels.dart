@@ -29,6 +29,8 @@ const sageToolNames = <String, Map<String, String>>{
   'todo_read': {'zh': '查看任务', 'en': 'Read tasks', 'pt': 'Ler tarefas'},
   'goal_submit': {'zh': '提交目标', 'en': 'Submit goal', 'pt': 'Enviar objetivo'},
   'plan_submit': {'zh': '提交计划', 'en': 'Submit plan', 'pt': 'Enviar plano'},
+  'goal_update': {'zh': '更新目标', 'en': 'Update goal', 'pt': 'Atualizar objetivo'},
+  'goal_blocked': {'zh': '目标受阻', 'en': 'Goal blocked', 'pt': 'Objetivo bloqueado'},
   'goal_complete': {
     'zh': '完成目标',
     'en': 'Complete goal',

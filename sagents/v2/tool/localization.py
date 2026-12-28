@@ -141,10 +141,10 @@ _TOOL_DESCRIPTIONS: dict[str, ToolText] = {
         "Load an enabled Skill's instructions and workspace resources into the current Run.",
         "Carregar as instruções e os recursos de um Skill habilitado no Run atual.",
     ),
-    "goal_complete": _text(
-        "在独立验证全部验收标准后完成当前目标。成功后，向用户简洁总结交付物、实际验证结果和剩余限制。",
-        "Complete the active goal after independently verifying every acceptance criterion. After success, give the user a concise summary of deliverables, actual verification, and remaining limitations.",
-        "Concluir o objetivo ativo após verificar de forma independente todos os critérios de aceitação. Após o sucesso, resumir para o usuário as entregas, a verificação realizada e as limitações restantes.",
+    "goal_update": _text(
+        "独立验证全部验收标准后，用 completed 提交总结。连续三次检查确认同一障碍无法解决、无实质进展且已无可行工作时，用 blocked 记录受阻摘要并保留成果。",
+        "Use completed after independently verifying every criterion. Use blocked only after three consecutive checks confirm the same unavoidable blocker, no progress and no viable work left. Preserve results.",
+        "Use completed após verificar cada critério de forma independente. Use blocked apenas após três verificações seguidas do mesmo impedimento inevitável, sem progresso nem trabalho viável. Preserve os resultados.",
     ),
     "sys_spawn_agent": _text(
         "创建一个可在当前会话中复用的通用专家子智能体；system_prompt 用于定义角色与能力，而不是一次性任务。",
@@ -474,6 +474,11 @@ _FIELD_DESCRIPTIONS: dict[str, ToolText] = {
 
 
 _TOOL_FIELD_OVERRIDES: dict[tuple[str, str], ToolText] = {
+    ("goal_update", "summary"): _text(
+        "完成时简述交付与验收结果，受阻时简述阻塞原因及恢复条件。",
+        "Summarize delivery and verification for completed, or the blocker and conditions to resume for blocked.",
+        "Resuma a entrega e a verificação para completed, ou o impedimento e as condições de retomada para blocked.",
+    ),
     ("goal_submit", "content"): _text(
         "完整目标正文；计划模式中填写待审批计划，可使用任意文本或 Markdown 格式",
         "Complete goal body; in Plan mode, provide the Plan awaiting approval as plain text or Markdown",

@@ -4065,6 +4065,8 @@ void main() {
 
   for (final scenario in [
     'completed',
+    'legacy_completed',
+    'blocked',
     'running',
     'failed',
     'questionnaire',
@@ -4083,20 +4085,26 @@ void main() {
       panel['activities'] = [
         {
           'id': 'finish',
-          'label': scenario == 'questionnaire'
-              ? 'questionnaire_async'
-              : 'goal_complete',
+          'label': switch (scenario) {
+            'questionnaire' => 'questionnaire_async',
+            'legacy_completed' => 'goal_complete',
+            _ => 'goal_update',
+          },
           'active': false,
           'failed': scenario == 'tool_failed',
-          'result': scenario == 'missing_result'
-              ? ''
-              : '{"status":"completed"}',
+          'result': switch (scenario) {
+            'missing_result' => '',
+            'blocked' => '{"status":"blocked"}',
+            _ => '{"status":"completed"}',
+          },
         },
       ];
       final restored = Conversation.fromJson(cached);
       expect(
         restored.invocationMode,
-        scenario == 'completed' ? InvocationMode.normal : InvocationMode.goal,
+        const {'completed', 'legacy_completed'}.contains(scenario)
+            ? InvocationMode.normal
+            : InvocationMode.goal,
       );
       if (scenario == 'completed') {
         // A deliberate new goal selection must survive replay and restart.
@@ -4144,7 +4152,7 @@ void main() {
 
       emit('tool.call.succeeded', 3, {
         'tool_call_id': 'complete-goal',
-        'tool_name': 'goal_complete',
+        'tool_name': 'goal_update',
       });
       emit('item.completed', 4, {
         'item': {

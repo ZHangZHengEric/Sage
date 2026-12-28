@@ -170,55 +170,61 @@ class PlanningTools:
 
     @tool(
         description=(
-            "Complete the active goal after independently verifying every acceptance "
-            "criterion. A goal-mode Run cannot finish successfully until this Tool "
-            "succeeds. After success, send a concise user-facing summary of the "
-            "deliverables, actual verification, and remaining limitations."
+            "Update the active goal. Use completed after verifying every criterion. "
+            "Use blocked only after three consecutive checks find the same unavoidable "
+            "blocker, no progress and no viable work left. Summarize the result or "
+            "the blocker and what is needed to resume."
         ),
         input_schema={
             "type": "object",
             "properties": {
+                "status": {"type": "string", "enum": ["completed", "blocked"]},
                 "summary": {"type": "string", "minLength": 1},
                 "session_id": {"type": ["string", "null"]},
             },
-            "required": ["summary", "session_id"],
+            "required": ["status", "summary", "session_id"],
             "additionalProperties": False,
         },
         strict=True,
     )
-    async def goal_complete(
+    async def goal_update(
         self,
-        summary: str,
+        status: Literal["completed", "blocked"],
         invocation: ToolInvocation,
+        summary: str,
         session_id: str | None = None,
     ) -> dict[str, Any]:
         del session_id
         goals = self.runtime.goal_state_service
         if goals is None:
             raise RuntimeError("goal state service is unavailable")
-        if not await goals.is_goal_mode(invocation.call.owner_run_id):
-            raise ValueError("goal_complete is available only in goal mode")
-        state = await goals.get(invocation.call.owner_run_id)
+        run_id = invocation.call.owner_run_id
+        if not await goals.is_goal_mode(run_id):
+            raise ValueError("goal_update is available only in goal mode")
+        state = await goals.get(run_id)
         if state is None:
-            raise ValueError("call goal_submit before goal_complete")
-        if state.completed:
-            return {
-                "status": "completed",
-                "content": state.content,
-                "summary": state.completion_summary,
-                "already_completed": True,
-                "next_step": tr(
-                    "goal.explanation_required", invocation.request_context.language
-                ),
-            }
+            raise ValueError("call goal_submit before goal_update")
+        if state.blocked:
+            raise ValueError("a blocked goal cannot be updated")
+
+        if status not in {"completed", "blocked"}:
+            raise ValueError("goal_update status must be completed or blocked")
+        if not isinstance(summary, str) or not summary.strip():
+            raise ValueError("goal summary must not be empty")
         normalized = summary.strip()
-        if not normalized:
-            raise ValueError("completion summary must not be empty")
+        if status == "blocked":
+            if state.completed:
+                raise ValueError("a completed goal cannot be blocked")
+            return {
+                "status": status,
+                "summary": normalized,
+                "next_step": tr("goal.blocked_explanation", invocation.request_context.language),
+            }
         return {
-            "status": "completed",
+            "status": status,
             "content": state.content,
-            "summary": normalized,
-            "already_completed": False,
+            "summary": state.completion_summary if state.completed else normalized,
+            "already_completed": state.completed,
             "next_step": tr(
                 "goal.explanation_required", invocation.request_context.language
             ),
