@@ -65,6 +65,8 @@ class AgentRosterContextProvider:
         behavior = prompt_text(
             "fibre_background" if self.background_delegation else "fibre" if self.mode == AgentMode.FIBRE else "team", language
         )
+        if self.mode == AgentMode.FIBRE:
+            behavior = prompt_text("fibre_first_reply", language) + "\n" + behavior
         segments = (
             *worker_instructions,
             ContextSegment(

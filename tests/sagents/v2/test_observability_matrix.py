@@ -1297,3 +1297,76 @@ def test_diagnostics_redact_ownership_and_embedded_credentials_without_hiding_us
     assert result['input_tokens']==111631 and result['source_digest']==value['source_digest']
     assert json.loads(result['arguments'])['item_id']=='candidate'
     assert value[name]=='dummy-private-value'
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("preserved", [True, False])
+async def test_fibre_reply_policy_uses_last_wire_instructions_only(preserved):
+    from sagents.v2.model import ModelToolDefinition
+    from sagents.v2.model.wire_diagnostics import record_wire_request
+    from sagents.v2.prompt_i18n import prompt_text
+
+    rule = prompt_text("fibre_first_reply", "zh")
+    traces = _CapturingTraceSink()
+
+    class Provider:
+        async def stream(self, request):
+            # A compatibility retry can replace the first payload.
+            await record_wire_request({"system": rule}, model="m", provider="test")
+            await record_wire_request(
+                {
+                    "messages": [
+                        {
+                            "role": "system",
+                            "content": [
+                                {"type": "text", "text": rule if preserved else "short"}
+                            ],
+                        },
+                        {"role": "user", "content": rule},
+                    ]
+                },
+                model="m",
+                provider="test",
+            )
+            yield ModelStreamEvent(
+                kind=ModelEventKind.REASONING_DELTA, delta="thinking"
+            )
+            yield ModelStreamEvent(kind=ModelEventKind.TEXT_DELTA, delta="answer")
+            yield ModelStreamEvent(
+                kind=ModelEventKind.COMPLETED,
+                response=ModelResponse(
+                    response_id="r", text="answer", finish_reason="stop"
+                ),
+            )
+
+    async def session(_):
+        return "s"
+
+    recording = RecordingModelProvider(
+        cast(ModelProvider, Provider()),
+        sink=NoopDiagnosticSink(),
+        trace_sink=traces,
+        session_id_resolver=session,
+    )
+    request = ModelRequest(
+        request_id="req",
+        run_id="run",
+        model_binding="primary",
+        messages=(
+            ModelMessage(role="system", content=(TextBlock(text=rule),)),
+            ModelMessage(
+                role="developer", content=(TextBlock(text="other instructions"),)
+            ),
+        ),
+        tools=(
+            ModelToolDefinition(
+                name="sys_spawn_agent", description="spawn", input_schema={}
+            ),
+        ),
+    )
+    _ = [event async for event in recording.stream(request)]
+    attrs = traces.ended[0].attributes
+    assert attrs["sage.fibre.first_reply.assembled"] is True
+    assert attrs["sage.fibre.first_reply.wire"] is preserved
+    assert attrs["sage.fibre.missing_instruction_blocks"] == (1 if preserved else 2)
+    assert attrs["first_text_ms"] >= attrs["ttfb_ms"]

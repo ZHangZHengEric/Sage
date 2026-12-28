@@ -55,3 +55,19 @@ def test_metadata_only_span_keeps_request_identity_and_reports_missing_content()
     assert row["request_id"] == "m"
     assert not row["request_content_available"] and not row["response_content_available"]
     assert row.get("response") is None
+
+
+def test_incomplete_trace_keeps_first_reply_diagnostics_without_inventing_input():
+    diagnostics = {
+        "ttfb_ms": 300,
+        "first_text_ms": 38000,
+        "sage.content.incomplete_reason": "completion_byte_limit",
+        "sage.fibre.first_reply.assembled": True,
+        "sage.fibre.first_reply.wire": False,
+        "sage.fibre.missing_instruction_blocks": 1,
+    }
+    row, = model_evidence([span(**{
+        **diagnostics, "sage.content.incomplete": True, "input.value": None,
+    })])
+    assert row["truncated"] and not row["request_content_available"]
+    assert all(row[key] == value for key, value in diagnostics.items())

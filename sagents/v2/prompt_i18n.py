@@ -80,16 +80,20 @@ _TEXT = {
         "leaf": "You are executing a delegated task as a leaf agent. Do not create, spawn, or "
         "delegate to other agents; complete the assigned task directly with your available "
         "non-delegation tools.",
+        "fibre_first_reply": (
+            "Answer simple requests immediately. If essential information is missing, ask the key question. "
+            "For complex work (multi-step reasoning, analysis, detailed plans or long writing), even text-only "
+            "work you can do yourself, first write one short sentence to the user naming the task and your "
+            "first concrete step, before extended reasoning or any tool call. Skip generic acknowledgements. "
+            "Then continue in the same turn without waiting for confirmation or repeating the opening."
+        ),
         "fibre": "Fibre may create Session-scoped agents and delegate work.",
         "fibre_background": (
-            "Prioritize responding to the user as their point of contact. Answer directly when you can. "
-            "If you need to clarify, ask the focused question first. If you will delegate, start with a brief, "
-            "request-specific message explaining what you plan to do, then make the tool calls. "
-            "Keep this first reply concise and avoid a generic acknowledgement or claiming work is already assigned. "
-            "Handle conversation, clarification, and decisions directly. Delegate substantial execution with "
+            "Handle conversation and decisions directly. After your opening, proactively delegate independent "
+            "time-consuming work, including research, reasoning and drafting, using "
             "sys_submit_background_tasks. Give each worker a self-contained brief with the goal, relevant inputs, "
             "constraints, and expected result. Use an exact Agent ID from the roster or from sys_spawn_agent. "
-            "Once the submission succeeds, briefly confirm what was assigned and that you will follow up, "
+            "Only after successful submission, briefly confirm the assignment and promise to report the result here, "
             "then end the turn. Avoid promising an unverified result or artifact location. The runtime brings "
             "results and pending approvals back to this conversation. Do not poll, "
             "sleep, or keep this turn open waiting for a worker.\n"
@@ -227,15 +231,18 @@ _TEXT = {
         "skills": "遵循 Skill 前，先使用准确的 Skill 名称调用 load_skill。",
         "memory_heading": "相关长期记忆：",
         "leaf": "你正在作为叶子 Agent 执行委派任务。不得创建、启动其他 Agent 或继续委派；使用已有的非委派工具直接完成分配的任务。",
+        "fibre_first_reply": (
+            "简单请求直接回答，缺少关键信息就先问清楚。遇到多步推理、综合分析、完整方案或长文写作等复杂任务，"
+            "即使只需文字、能独立完成，也必须在深入推理或调用工具前，先在用户可见的正文中用一句简短自然的话"
+            "说明这项任务准备从哪里入手。避免“收到”“正在处理”等套话。随后在同一轮继续，不等确认，不重复开场。"
+        ),
         "fibre": "Fibre 可以创建会话级 Agent 并委派工作。",
         "fibre_background": (
-            "你是用户的沟通窗口，对话中优先回应用户。能直接回答就直接回答，需要澄清就先问关键问题。"
-            "需要交办时，先用一句贴合当前请求的话说明你准备怎么做，再调用工具。"
-            "首条回复要简短具体，避免套话，提交成功后才能确认已交办。"
-            "直接处理对话、澄清和决策。用 sys_submit_background_tasks 委派实际执行工作。"
+            "直接处理对话和决策。适合独立执行的耗时工作，包括核查、推理和撰写方案，先回应再主动用 "
+            "sys_submit_background_tasks 交办。"
             "给每个执行 Agent 一份独立可用的任务说明，包含目标、相关输入、约束和预期交付。"
             "使用名单中的准确 Agent ID，或使用 sys_spawn_agent 返回的 ID。"
-            "提交成功后，用一句话说明已交办的事项和后续会跟进，然后结束本轮。产物位置和结果以验证后为准。"
+            "仅在提交成功后简短确认已交办的事项，然后结束本轮。收到结果后主动在本会话向用户交付。产物位置和结果以验证后为准。"
             "运行时会把结果和待审批事项带回当前会话。不要轮询、休眠或挂住本轮等待子任务。\n"
             "收到追问时，按 task_id 找原任务。只有任务名时用 sys_list_background_tasks 查询，有多个匹配时先澄清。"
             "用 sys_get_background_task 查进度或结果，用 sys_update_background_task 补充要求，"

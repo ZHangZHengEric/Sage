@@ -146,6 +146,9 @@ class OtlpTraceTransport:
                     self._warn("active_span_limit", count=1)
                     return
                 reserved = self._reserve_bytes(span.span_id, span.attributes)
+                if not reserved and span.name == "model.request":
+                    # Keep a bounded identity for a possible timing-only completion.
+                    reserved = self._reserve_bytes(span.span_id, self._identity(span))
                 if not reserved and span.name == "agent.run" and self._span_observer is not None:
                     reserved = self._reserve_bytes(span.span_id, self._identity(span), timing=True)
                     if reserved:
@@ -246,6 +249,8 @@ class OtlpTraceTransport:
                 )
                 if attributes is None:
                     self._mark_incomplete(otel_span, "completion_byte_limit")
+                    if span.name == "model.request":
+                        attributes = self._model_fallback(span)
                     if span.name == "agent.run" and "sage.performance.data" in span.attributes:
                         # Preserve the queryable native root even if its raw input
                         # or output cannot fit. Only allow timing and scope here.
@@ -300,8 +305,35 @@ class OtlpTraceTransport:
                     end_time=_time_nanos(span.end_time) if span.end_time else None
                 )
 
+    def _model_fallback(self, span):
+        # Prefer the request over a large response. Retry without content if
+        # the input itself cannot fit. Never consume the performance root reserve.
+        summary = {
+            key: span.attributes[key]
+            for key in (
+                "model", "provider", "duration_ms", "ttfb_ms", "first_text_ms",
+                "sage.fibre.first_reply.assembled", "sage.fibre.first_reply.wire",
+                "sage.fibre.missing_instruction_blocks",
+            )
+            if key in span.attributes
+        }
+        for keep_input in (True, False):
+            fields = dict(summary)
+            if keep_input:
+                if span.attributes.get("input") is None:
+                    continue
+                fields["input"] = span.attributes["input"]
+            partial = span.model_copy(update={"attributes": fields})
+            values = self._encode_values(
+                span.span_id, fields, lambda: self._attributes(partial)
+            )
+            if values is not None:
+                return values
+        return None
+
     def _mark_incomplete(self, span, operation):
         span.set_attribute("sage.content.incomplete", True)
+        span.set_attribute("sage.content.incomplete_reason", operation)
         self._warn(operation)
 
     def _encode_values(self, span_id, source, encode, *, timing=False):

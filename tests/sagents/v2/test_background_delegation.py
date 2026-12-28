@@ -715,3 +715,94 @@ async def test_background_approval_is_projected_from_and_resumes_the_worker():
     ).decision == CommandDecision.ACCEPTED
     assert (await runtime.get_run(worker.run_id)).state == RunState.RESUMING
     assert (await runtime.get_run(source_run_id)).state == RunState.RUNNING
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("complex_task", [True, False])
+async def test_text_only_fibre_streams_first_reply_before_completion(
+    tmp_path, complex_task
+):
+    from sagents.v2.contracts.commands import RunConfig
+    from sagents.v2.prompt_i18n import prompt_text
+    from sagents.v2.model import OpenAICompatibleModelProvider
+    from tests.sagents.v2.test_openai_compatible_model_matrix import (
+        FakeClient,
+        FakeCompletions,
+        FakeStream,
+        chunk,
+        config,
+    )
+
+    prompt = "设计完整的亲子阅读方案" if complex_task else "六乘七是多少？"
+    opening = "我先按年龄和每天能投入的时间安排共读计划。" if complex_task else "42"
+    release = asyncio.Event()
+
+    class PausedStream(FakeStream):
+        async def _iterate(self):
+            yield chunk(content=opening)
+            await release.wait()
+            yield chunk(
+                content="第一周每天共读十分钟。" if complex_task else "", finish="stop"
+            )
+
+    calls = FakeCompletions(stream=PausedStream([]))
+    model = OpenAICompatibleModelProvider(config(), client=FakeClient(calls))
+    package = BuiltinPackageFactory.create("assistant", package_id="test.text-fibre")
+    root = package.entrypoint.agent
+    definition = package.agents[root].model_copy(
+        update={
+            "mode": "fibre",
+            "background_delegation": True,
+            "instructions": package.agents[root].instructions.model_copy(
+                update={"inline": "按用户的需求回答。"}
+            ),
+            "tools": (),
+        }
+    )
+    package = package.model_copy(update={"agents": {root: definition}})
+    app = await build_registered_app(
+        tmp_path,
+        models=TEST_MODELS,
+        runtime=background_runtime(tmp_path),
+        model_factory=lambda *_: model,
+    )
+    try:
+        loaded = await app.load_agent(package)
+        run = await app.entrypoint().run_stream(
+            StartRun(
+                agent_id=loaded.id,
+                resolved_spec_hash=loaded.composition_hash,
+                idempotency_key="text-only",
+                input=(message(prompt),),
+                config=RunConfig(metadata={"response_language": "zh"}),
+            ),
+            RequestContext(
+                actor=ActorRef(
+                    principal_id="owner",
+                    tenant_id="tenant",
+                    principal_type=PrincipalType.USER,
+                )
+            ),
+            agent=loaded,
+        )
+
+        visible = []
+        async with asyncio.timeout(5):
+            async for event in run.events:
+                if event.type == "message.delta" and event.data.display_in_conversation:
+                    visible.append(event.data.delta)
+                    release.set()
+        assert visible[0] == opening
+        assert (
+            await asyncio.wait_for(run.wait(), timeout=5)
+        ).state == RunState.COMPLETED
+        (sent,) = calls.calls
+        system = "\n".join(
+            str(m["content"]) for m in sent["messages"] if m["role"] == "system"
+        )
+        assert system.count(prompt_text("fibre_first_reply", "zh")) == 1
+        assert "按用户的需求回答。" in system
+        assert "能直接回答就直接回答" not in system
+    finally:
+        release.set()
+        await app.close()
