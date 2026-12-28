@@ -14,7 +14,6 @@ import anyio
 import httpx
 from mcp import ErrorData, StdioServerParameters
 from mcp.shared.exceptions import McpError
-from mcp.types import CallToolRequest, CallToolRequestParams, ClientRequest
 
 from sagents.v1.tool.mcp_connection_pool import (
     McpConnectionPool,
@@ -37,19 +36,6 @@ class _FakeListToolsResponse:
         self.tools = [] if tools is None else tools
 
 
-class _FakeToolSession:
-    error = None
-
-    async def send_request(self, request):
-        if self.error is not None:
-            raise self.error
-
-
-_TOOL_REQUEST = ClientRequest(
-    CallToolRequest(params=CallToolRequestParams(name="echo", arguments={}))
-)
-
-
 class _BaseFakeFastMCPClient:
     instances = []
 
@@ -58,7 +44,6 @@ class _BaseFakeFastMCPClient:
         self.kwargs = kwargs
         self.closed = False
         self.entered = False
-        self.session = _FakeToolSession()
         type(self).instances.append(self)
 
     async def __aenter__(self):
@@ -450,58 +435,9 @@ class TestMcpHttpClientPool(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(FakeClient.calls, 2)
         await pool.close_all(drain=False)
 
-    async def test_server_restart_session_terminated_reconnects_and_retries_safely(
-        self,
-    ):
-        pool = McpConnectionPool()
-
-        class FakeClient(_BaseFakeFastMCPClient):
-            instances = []
-            calls = 0
-
-            async def call_tool_mcp(self, name, arguments, timeout=None):
-                type(self).calls += 1
-                if len(type(self).instances) == 1:
-                    self.session.error = McpError(ErrorData(code=32600, message="Session terminated"))
-                await self.session.send_request(_TOOL_REQUEST)
-                return _FakeResult()
-
-        params = StreamableHttpServerParameters(url="http://mcp.example")
-        with patch("sagents.v1.tool.mcp_connection_pool.FastMCPClient", FakeClient):
-            result = await pool.call_tool("server", params, "echo", {})
-
-        self.assertIsInstance(result, _FakeResult)
-        self.assertEqual(len(FakeClient.instances), 2)
-        self.assertEqual(FakeClient.calls, 2)
-        await pool.close_all(drain=False)
-
-    async def test_closed_local_sse_stream_reconnects_before_sending(self):
-        pool = McpConnectionPool()
-
-        class FakeClient(_BaseFakeFastMCPClient):
-            instances = []
-            calls = 0
-
-            async def call_tool_mcp(self, name, arguments, timeout=None):
-                type(self).calls += 1
-                if len(type(self).instances) == 1:
-                    self.session.error = anyio.ClosedResourceError()
-                await self.session.send_request(_TOOL_REQUEST)
-                return _FakeResult()
-
-        params = SseServerParameters(url="http://mcp.example")
-        with patch("sagents.v1.tool.mcp_connection_pool.FastMCPClient", FakeClient):
-            result = await pool.call_tool("server", params, "echo", {})
-
-        self.assertIsInstance(result, _FakeResult)
-        self.assertEqual(len(FakeClient.instances), 2)
-        self.assertEqual(FakeClient.calls, 2)
-        await pool.close_all(drain=False)
-
-    async def test_errors_that_do_not_prove_the_call_never_ran_are_not_retried(self):
+    async def test_error_from_the_tool_call_is_not_retried(self):
         terminated = McpError(ErrorData(code=32600, message="Session terminated"))
         errors = [
-            # Not raised by the tool request itself, so it may have run.
             terminated,
             anyio.ClosedResourceError(),
             httpx.ConnectError("refused"),
@@ -810,6 +746,11 @@ class _ForgetfulMcpHandler(BaseHTTPRequestHandler):
             if self._forget("before_call"):
                 return self._reply(404)
             server.paid += 1
+            if self._forget("error_reply"):
+                error = {"code": 32600, "message": "Session terminated"}
+                return self._reply(
+                    200, {"jsonrpc": "2.0", "id": message["id"], "error": error}
+                )
             self._forget("after_call")
             result = {"content": [{"type": "text", "text": "ok"}]}
         self._reply(
@@ -847,8 +788,14 @@ class TestMcpHttpSessionLoss(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(paid, 1)
         self.assertIsInstance(error, McpError)
 
-    async def test_session_lost_before_the_call(self):
-        self.assertEqual(await self._pay("before_call"), (1, "ok"))
+    async def test_same_error_whether_or_not_the_tool_ran(self):
+        for forget, runs in (("before_call", 0), ("error_reply", 1)):
+            with self.subTest(forget):
+                paid, error = await self._pay(forget)
+                self.assertEqual(paid, runs)
+                self.assertIsInstance(error, McpError)
+                self.assertEqual(error.error.code, 32600)
+                self.assertEqual(error.error.message, "Session terminated")
 
     async def test_session_lost_before_the_tools_are_listed(self):
         self.assertEqual(await self._pay("listing"), (1, "ok"))

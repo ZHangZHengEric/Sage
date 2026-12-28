@@ -20,7 +20,6 @@ from mcp.client.sse import sse_client
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamablehttp_client
 from mcp.shared.exceptions import McpError
-from mcp.types import CallToolRequest
 
 from sagents.v1.utils.logger import logger
 
@@ -258,32 +257,6 @@ def _is_safe_to_retry_session_error(exc: BaseException) -> bool:
         if context is not None:
             pending.append(context)
     return False
-
-
-def _mark_unexecuted_tool_calls(session: ClientSession) -> None:
-    """Make a tool request that never ran raise McpConnectionStaleError.
-
-    Only the request itself can prove that: the SDK sends others after the reply,
-    and they can fail with the same errors.
-    """
-    send_request = session.send_request
-
-    async def send(request: Any, *args: Any, **kwargs: Any) -> Any:
-        try:
-            return await send_request(request, *args, **kwargs)
-        except (anyio.ClosedResourceError, McpError) as exc:
-            # Either the connection was closed before the request was sent, or the
-            # server refused it with 404 because it does not know the session.
-            unexecuted = isinstance(exc, anyio.ClosedResourceError) or (
-                exc.error.code == 32600 and exc.error.message == "Session terminated"
-            )
-            if unexecuted and isinstance(request.root, CallToolRequest):
-                raise McpConnectionStaleError(
-                    f"MCP tool call was not executed: {exc or type(exc).__name__}"
-                ) from exc
-            raise
-
-    setattr(session, "send_request", send)
 
 
 def _same_server_params(left: ServerParams, right: ServerParams) -> bool:
@@ -800,7 +773,6 @@ class McpHttpClientPoolEntry:
                 )
             if isinstance(self.server_params, StreamableHttpServerParameters):
                 await self._list_tools_before_call(client)
-            _mark_unexecuted_tool_calls(client.session)
             result = await client.call_tool_mcp(
                 tool_name,
                 arguments,
@@ -1079,7 +1051,9 @@ class McpConnectionPool:
                     if entry.closed or _is_safe_to_retry_session_error(exc):
                         await self._discard_http_client_entry(key, entry)
                     # The request may already have reached the MCP server. Do not
-                    # retry automatically because tools may have side effects.
+                    # retry automatically because tools may have side effects. The
+                    # error can't rule that out: the SDK reports a 404 exactly like
+                    # an error reply from a tool that ran.
                     raise
         entry = await self._get_or_create_entry(server_name, server_params, config)
         return await entry.call_tool(tool_name, arguments, tool_call_id=tool_call_id)
