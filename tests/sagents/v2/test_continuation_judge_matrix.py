@@ -103,7 +103,7 @@ def test_v2_vendors_the_v1_judge_prompts_without_modification():
 
 
 @pytest.mark.asyncio
-async def test_llm_judge_uses_v1_prompt_contract_and_reports_usage():
+async def test_llm_judge_uses_shared_prompt_contract_and_reports_usage():
     def assert_request(request):
         assert request.model_binding == "fast"
         assert request.max_output_tokens is None
@@ -436,7 +436,8 @@ async def test_llm_judge_accepts_structured_verdict_from_reasoning_fallback():
 
 
 @pytest.mark.asyncio
-async def test_llm_judge_applies_v1_authoritative_todo_invariant():
+@pytest.mark.parametrize("phase", [None, "handoff", "worker", "delivery"])
+async def test_llm_judge_scopes_authoritative_todos(phase):
     todo_call = ModelToolCall(
         tool_call_id="todo_1",
         name="todo_write",
@@ -463,13 +464,17 @@ async def test_llm_judge_applies_v1_authoritative_todo_invariant():
     def assert_request(request):
         assert "<current_todo_plan>" in request.messages[-1].content[0].text
 
-    model = ScriptedModelProvider((_judge_step("completed", assertion=assert_request),))
+    verdict = "delegated" if phase == "handoff" else "completed"
+    model = ScriptedModelProvider((_judge_step(verdict, assertion=assert_request),))
     policy = LLMJudgeContinuationPolicy(LLMContinuationJudge(cast(ModelProvider, model)))
 
-    decision = await policy.decide(_context(ledger=ledger))
-
-    assert decision.action == ContinuationAction.CONTINUE_STEP
-    assert decision.reason == "authoritative Todo still has pending/in_progress items"
+    decision = await policy.decide(_context(ledger=ledger, background_phase=phase))
+    if phase == "handoff":
+        assert decision.action == ContinuationAction.COMPLETE_RUN
+        assert decision.reason_code == "judge.delegated"
+    else:
+        assert decision.action == ContinuationAction.CONTINUE_STEP
+        assert decision.reason == "authoritative Todo still has pending/in_progress items"
 
 
 @pytest.mark.asyncio
@@ -598,3 +603,54 @@ async def test_inline_questionnaire_completes_without_interaction(policy_type, t
     assert decision.interaction is None
     assert decision.metadata["awaiting_user_input"] is True
     assert model.requests == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("language", ["zh", "en"])
+async def test_same_system_message_for_all_judge_phases(language):
+    phases = [None, "handoff", "worker", "delivery"]
+    model = ScriptedModelProvider(tuple(
+        _judge_step("delegated" if phase == "handoff" else "completed") for phase in phases
+    ))
+    judge = LLMContinuationJudge(cast(ModelProvider, model))
+    for phase in phases:
+        await judge.decide(_context(language=language, background_phase=phase))
+    assert len(model.requests) == len(phases)
+    assert len({req.messages[0].content[0].text for req in model.requests}) == 1
+    for phase, req in zip(phases, model.requests, strict=True):
+        assert req.messages[1].content[0].text.startswith(
+            f"<runtime_phase>{phase or 'normal'}</runtime_phase>"
+        )
+        assert "delegated" in req.messages[0].content[0].text
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", [None, "worker", "delivery", "handoff"])
+async def test_wrong_phase_verdict_requires_judge_repair(phase):
+    wrong = "completed" if phase == "handoff" else "delegated"
+    model = ScriptedModelProvider((_judge_step(wrong), _judge_step("continue", reason="Missing evidence")))
+    judge = LLMContinuationJudge(cast(ModelProvider, model))
+    decision = await judge.decide(_context(background_phase=phase))
+    assert len(model.requests) == 2
+    assert decision.reason_code == "judge.continue"
+
+
+@pytest.mark.asyncio
+async def test_delegated_requires_user_facing_acknowledgement():
+    model = ScriptedModelProvider((_judge_step("delegated"),))
+    judge = LLMContinuationJudge(cast(ModelProvider, model))
+    decision = await judge.decide(_context(background_phase="handoff", response=_response("")))
+    assert decision.action == ContinuationAction.CONTINUE_STEP
+    assert decision.reason_code == "judge.explanation_required"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("phase", [None, "handoff", "worker", "delivery"])
+async def test_optional_action_only_closes_ordinary_replies_without_judge(phase):
+    model = ScriptedModelProvider((_judge_step("continue", reason="Missing requested file"),))
+    policy = LLMJudgeContinuationPolicy(LLMContinuationJudge(cast(ModelProvider, model)))
+    decision = await policy.decide(_context(
+        background_phase=phase, response=_response('Summary. <ling-action name="more" />')
+    ))
+    assert decision.reason_code == ("judge.continue" if phase else "judge.ling_action")
+    assert len(model.requests) == int(phase is not None)

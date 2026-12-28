@@ -1,4 +1,4 @@
-"""Fibre routing, delivery trust boundaries and bounded result access."""
+"""Fibre delivery trust boundaries and bounded result access."""
 
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -7,13 +7,12 @@ import pytest
 
 from sagents.v2.agent.multi_agent.background import RESULT_PAGE_SIZE, _delivery_notice
 from sagents.v2.agent.multi_agent.fibre import (
+    accepted_background_tasks,
     delivery_write_barrier,
-    opening_for,
-    progress_only,
 )
 from sagents.v2.contracts.commands import InputItem, RunConfig, StartRun
 from sagents.v2.contracts.events import ToolEventData
-from sagents.v2.contracts.items import TextBlock
+from sagents.v2.contracts.items import JsonBlock, TextBlock
 from sagents.v2.contracts.run_state import RunState
 from sagents.v2.tool.plugins.delegation import _BackgroundToolMethods
 
@@ -26,61 +25,6 @@ def command(text):
         input=(InputItem(role="user", content=(TextBlock(text=text),)),),
         config=RunConfig(metadata={"response_language": "zh"}),
     )
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        "我再核实一下。",
-        "稍后把结果发给你。",
-        "我正在整理结果。",
-        "后台任务已完成，我先检查一下。",
-        "我接下来会继续处理。",
-        "I will check these results.",
-        "后台结果已经返回。我会先核对最大的三个数及其二进制表示，确认无误后再发给你。",
-    ],
-)
-def test_promises_are_not_deliveries(text):
-    assert progress_only(text)
-    assert not progress_only("共 18 个，合计 286602。")
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        "帮我设计一份七天亲子阅读方案",
-        "请推导并证明这个不等式对所有自然数成立",
-        "请用 Python 运行两种算法并验证结果",
-        "请多来源调研并写出研究报告",
-    ],
-)
-def test_routing_is_foreground_only(text):
-    request = command(text)
-    assert opening_for(request)
-    for update in (
-        {"background_delivery_of": "task"},
-        {"background_of_run_id": "source"},
-        {"invocation_mode": "plan"},
-        {"parent_run_id": "parent"},
-    ):
-        assert opening_for(request.model_copy(update=update)) is None
-
-
-@pytest.mark.parametrize(
-    "text",
-    [
-        "你好",
-        "1+1等于几",
-        "什么是研究报告",
-        "请不要后台执行，自己写方案",
-        "只返回最终证明，不要解释。",
-        "查看后台任务进度",
-        "取消研究报告",
-        "Do not delegate, write a plan yourself.",
-    ],
-)
-def test_simple_and_constrained_requests_do_not_trigger_routing(text):
-    assert opening_for(command(text)) is None
 
 
 @pytest.mark.asyncio
@@ -176,3 +120,27 @@ async def test_delivery_write_barrier_uses_source_and_worker_receipts(outcome):
     )
     store.get_run.return_value.state = RunState.SUSPENDED
     assert "approval" in await delivery_write_barrier(store, run, "worker", call)
+
+
+@pytest.mark.asyncio
+async def test_only_verified_submission_receipts_change_the_judges_scope():
+    call = SimpleNamespace(
+        name="sys_submit_background_tasks", tool_call_id="submit", arguments={"tasks": [{}, {}]}
+    )
+    child = SimpleNamespace(
+        background_of_run_id="origin", config=SimpleNamespace(metadata={"parent_tool_call_id": "submit"})
+    )
+    store = SimpleNamespace(get_start_command=AsyncMock(return_value=child))
+
+    async def check(*ids):
+        result = SimpleNamespace(
+            tool_call_id="submit", content=(JsonBlock(value={"tasks": [{"task_id": i} for i in ids]}),)
+        )
+        return await accepted_background_tasks(store, "origin", [call], [result])
+
+    assert not await check()
+    assert not await check("one")
+    assert not await check("one", "one")
+    assert await check("one", "two") == ("one", "two")
+    child.background_of_run_id = "unrelated"
+    assert not await check("one", "two")

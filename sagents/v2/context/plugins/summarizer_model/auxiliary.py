@@ -15,7 +15,9 @@ from sagents.v2.contracts.errors import SageV2Error
 from sagents.v2.contracts.items import TextBlock
 
 
-async def stream_auxiliary_model(model, request, *, timeout_seconds=None, timeout_error=None):
+async def stream_auxiliary_model(
+    model, request, *, timeout_seconds=None, timeout_error=None, transient_retries=None,
+):
     """Shared recovery used by selection, completion judging and memory queries."""
     from sagents.v2.context.contracts import ContextReductionScope
     from sagents.v2.context.plugins.summarizer_model import ModelConversationSummarizer
@@ -30,7 +32,10 @@ async def stream_auxiliary_model(model, request, *, timeout_seconds=None, timeou
                     if attempt:
                         from sagents.v2.model.recovery_scope import reserve_additional_request
                         await reserve_additional_request("context", purpose="auxiliary_context_retry")
-                    response = await collect_response(model, request, request_timeout_seconds=timeout_seconds, timeout_error=timeout_error)
+                    response = await collect_response(
+                        model, request, request_timeout_seconds=timeout_seconds,
+                        timeout_error=timeout_error, transient_retries=transient_retries,
+                    )
                     capabilities_method = getattr(model, "capabilities", None)
                     if capabilities_method is not None:
                         ceiling_error = reported_context_limit_error(

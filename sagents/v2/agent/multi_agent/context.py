@@ -68,13 +68,7 @@ class AgentRosterContextProvider:
         if command.background_delivery_of is not None:
             behavior = prompt_text("fibre_resume", language)
         elif self.mode == AgentMode.FIBRE:
-            from sagents.v2.agent.multi_agent.fibre import opening_for
-
-            opening = opening_for(command) if self.background_delegation else None
-            if opening:
-                behavior = prompt_text("fibre_routing", language, opening=opening) + "\n" + behavior
-            else:
-                behavior = prompt_text("fibre_first_reply", language) + "\n" + behavior
+            behavior = prompt_text("fibre_first_reply", language) + "\n" + behavior
         segments = (
             *worker_instructions,
             ContextSegment(

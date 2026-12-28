@@ -164,7 +164,7 @@ from sagents.v2.contracts.run_state import (
 from sagents.v2.contracts.commands import CancelRun, InputItem, StartRun
 from sagents.v2.runtime.contracts import RuntimePort
 from sagents.v2.runtime.session.contracts import EventDraft
-from sagents.v2.prompt_i18n import prompt_text, run_prompt_language
+from sagents.v2.prompt_i18n import run_prompt_language
 from sagents.v2.i18n import (
     error_recovery_payload,
     localize_error,
@@ -202,6 +202,16 @@ class _DriveReads:
 
 
 _ACTIVE_DRIVE_READS: ContextVar[_DriveReads | None] = ContextVar("agent_drive_reads", default=None)
+
+
+def _request_tool_names(request) -> tuple[str, ...]:
+    if request.tool_choice == "none":
+        return ()
+    names = tuple(tool.name for tool in request.tools)
+    if request.tool_choice == "auto" and "tool_expand_tools" in names:
+        selection = request.metadata.get("tool_selection", {})
+        return (*names, *selection.get("indexed_deferred", ()))
+    return names
 
 
 async def _driving_command(store, run_id: str) -> StartRun:
@@ -407,22 +417,6 @@ class AgentLoopEngine:
             pending_flow_boundary=command.config.flow_boundary,
             self_configuration_revision=configuration_revision,
         )
-        opening_drafts = ()
-        if self.stream_conversation_replies:
-            from sagents.v2.agent.multi_agent.fibre import opening_for
-
-            opening = opening_for(command)
-            if opening:
-                item = self._item(
-                    new_id("item"), run.run_id, turn_id, None,
-                    MessageItemData(role="assistant", content=(TextBlock(text=opening),),
-                                    metadata={"fibre_opening": True}),
-                )
-                # Commit with the first checkpoint, before retrieval and model latency.
-                opening_drafts = (EventDraft(
-                    type="message.completed", turn_id=turn_id, item_id=item.item_id,
-                    data=ItemEventData(operation="completed", item=item, display_in_conversation=True),
-                ),)
         run, turn_checkpoint = await self.persistence.commit_step_checkpoint(
             run,
             state,
@@ -433,7 +427,6 @@ class AgentLoopEngine:
                     turn_id=turn_id,
                     data=TurnEventData(state="started"),
                 ),
-                *opening_drafts,
             ),
         )
         try:
@@ -633,7 +626,9 @@ class AgentLoopEngine:
                 run.run_id, "memory_recall_query", "记忆搜索词生成结束",
                 aggregate_phase="memory_recall_query_wall", session_id=run.session_id,
             ):
-                query = await generate(user_input, **query_options)
+                from sagents.v2.memory.query import generate_recall_query
+
+                query = await generate_recall_query(generate, user_input, **query_options)
         # Both preparations may write model recovery events. Finish them before
         # taking the revision used to commit the memory tool call.
         await tool_selection_task
@@ -1266,6 +1261,9 @@ class AgentLoopEngine:
             state = state.model_copy(
                 update={
                     "pending_response_step_id": state.pending_tool_step_id,
+                    "pending_response_tool_names": tuple(
+                        tool.name for tool in await self.tool_catalog.list_tools(run_id=run_id)
+                    ),
                     "pending_response_system_requirements": self._system_requirements(
                         state.messages
                     ),
@@ -1783,10 +1781,8 @@ class AgentLoopEngine:
             step_id = state.pending_response_step_id
             response = self._pending_response(state)
             system_requirements = state.pending_response_system_requirements
-            available_tools = state.pending_response_tool_names or tuple(
-                tool.name
-                for tool in await self.tool_catalog.list_tools(run_id=run.run_id)
-            )
+            # An empty request allowlist is authoritative, including after restart.
+            available_tools = state.pending_response_tool_names
         else:
             if claimed is None:
                 claimed = await store.claim_steers(
@@ -1857,11 +1853,6 @@ class AgentLoopEngine:
             except Exception as exc:
                 return _DriveIteration(await self._fail(run, state, step_id, RuntimeErrorInfo(code='loop.request_preparation_failed', category=ErrorCategory.PROVIDER_PERMANENT, message=exception_diagnostic_message(exc), safe_to_resume=True), context), state, empty_response_retries, context_overflow_retries, stop=True)
             request = project_retry_request(prepared_step.request, state.model_recovery)
-            if self.stream_conversation_replies and state.stage_number == state.step_number == 1:
-                from sagents.v2.agent.multi_agent.fibre import opening_for, routing_request
-
-                if opening_for(command):
-                    request = routing_request(request)
             with measure_framework_phase("model_budget_check"):
                 budget = await evaluate_run_budget(
                     self.runtime.session_store, run, self.clock(),
@@ -1876,12 +1867,8 @@ class AgentLoopEngine:
                 )})
             with measure_framework_phase("model_dispatch_control_read"):
                 run = await self.runtime.get_run(run.run_id)
-            tools = prepared_step.tools
-            if len(request.tools) != len(tools):
-                visible = {tool.name for tool in request.tools}
-                tools = tuple(tool for tool in tools if tool.name in visible)
             system_requirements = self._system_requirements(request.messages)
-            available_tools = tuple(tool.name for tool in tools)
+            available_tools = _request_tool_names(request)
             request_size = None
             reads = _ACTIVE_DRIVE_READS.get()
             response_checkpoint = None
@@ -1986,6 +1973,13 @@ class AgentLoopEngine:
                     prepared_calls.append(crossed[model_call.tool_call_id])
                     continue
                 try:
+                    # Catalog membership alone cannot authorize a model call. Previously
+                    # dispatched operations above must still reconcile on recovery.
+                    if model_call.name not in available_tools:
+                        raise SageV2Error(RuntimeErrorInfo(
+                            code="tool.not_found", category=ErrorCategory.VALIDATION,
+                            message="Tool was not offered in this model request.",
+                        ))
                     definition = await self.tool_catalog.get_tool(
                         model_call.name, run_id=run.run_id
                     )
@@ -2223,8 +2217,30 @@ class AgentLoopEngine:
                     ledger = ledger[index:]
                     break
         ledger = await self._windowed_ledger(command, run.run_id, ledger)
+        # The Judge still decides completion. Scope its question to the work
+        # owned by this Run, using durable receipts rather than the model's prose.
+        if command.background_delivery_of:
+            phase = "delivery"
+        elif command.background_of_run_id:
+            phase = "worker"
+        elif self.stream_conversation_replies and not command.parent_run_id:
+            if response.tool_calls and not any(r.error for r in completed_tool_results):
+                from sagents.v2.agent.multi_agent.fibre import accepted_background_tasks
+
+                accepted = await accepted_background_tasks(
+                    store, run.run_id, response.tool_calls, self._pending_response_results(state)
+                )
+                if accepted:
+                    state = state.model_copy(update={
+                        "background_task_ids": (*state.background_task_ids, *accepted),
+                    })
+            phase = "handoff" if state.background_task_ids else None
+        else:
+            phase = None
         continuation_context = ContinuationContext(
             run_id=run.run_id,
+            background_phase=phase,
+            background_task_ids=state.background_task_ids,
             step_number=state.step_number,
             max_steps=max_steps,
             response=response,
@@ -2296,29 +2312,8 @@ class AgentLoopEngine:
                 return _DriveIteration(await self._fail(run, state, step_id, error, context),
                     state, empty_response_retries, context_overflow_retries, stop=True)
             run = await self.runtime.get_run(run.run_id)
-        if command.background_delivery_of and decision.action in {
-            ContinuationAction.COMPLETE_RUN, ContinuationAction.COMPLETE_TURN,
-        } and not response.tool_calls:
-            from sagents.v2.agent.multi_agent.fibre import progress_only
-
-            if progress_only(response.text):
-                plain_steps = 0
-                for message in reversed(ledger):
-                    if message.metadata.get("runtime_continuation_guidance"):
-                        continue
-                    if message.role in {"user", "tool"} or message.tool_calls:
-                        break
-                    if message.role == "assistant":
-                        plain_steps += 1
-                exhausted = state.step_number >= max_steps or plain_steps >= 3
-                decision = decision.model_copy(update={
-                    "action": ContinuationAction.FAIL if exhausted else ContinuationAction.CONTINUE_STEP,
-                    "reason_code": "delivery.no_progress" if exhausted else "judge.continue",
-                    "reason": prompt_text("fibre_resume", continuation_context.language),
-                })
         if command.config.autonomous_error_recovery and decision.reason_code not in {
             "budget.max_steps",
-            "delivery.no_progress",
             "status.missing_at_limit",
         }:
             from sagents.v2.agent.autonomous_recovery import autonomous_continuation
@@ -3244,7 +3239,7 @@ class AgentLoopEngine:
         )
         recovery_state = self._state_after_model_response(
             state, response, step_id, self._system_requirements(request.messages),
-            tuple(tool.name for tool in request.tools),
+            _request_tool_names(request),
         )
         run = await self.persistence.commit_model_response(
             run, context, tuple(drafts), recovery_state

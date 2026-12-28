@@ -13,6 +13,7 @@ from app.v2.desktop.backend.catalog import (
 from sagents.v2.contracts.common import new_id
 from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
 from sagents.v2.memory.plugins.recall_llm import memory_recall_query_request
+from sagents.v2.memory.query import MEMORY_QUERY_TIMEOUT_SECONDS
 from sagents.v2.model.capability_probe import report_model_probe_progress
 from sagents.v2.model import (
     ModelProvider,
@@ -200,8 +201,8 @@ async def probe_model_provider_capabilities(
                 try:
                     with model_call_budget():
                         response = await collect_response(
-                            replay_provider, replay, purpose="capability_probe",
-                            request_timeout_seconds=probe_request.timeout_seconds,
+                            replay_provider, replay, purpose="capability_probe", transient_retries=0,
+                            request_timeout_seconds=min(probe_request.timeout_seconds, MEMORY_QUERY_TIMEOUT_SECONDS),
                         )
                     checked_response(response, replay)
                     replay_outcome = {"status": "supported"}

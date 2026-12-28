@@ -32,7 +32,6 @@ from sagents.v2.agent.policy.continuation import (
     ContinuationDecision,
     InteractionDraft,
 )
-from sagents.v2.agent.policy.plugins.judge.prompts import LEGACY_V1_TASK_COMPLETE_TEMPLATE
 from sagents.v2.contracts.common import StrictModel, new_id
 from sagents.v2.contracts.items import (
     AudioBlock,
@@ -55,7 +54,7 @@ from sagents.v2.prompt_i18n import prompt_language, prompt_text
 
 _TOOL_RESULT_PREVIEW_CHARS = 500
 _TODO_FIELD_MAX_CHARS = 300
-_OPEN_TODO_ALLOWED_DECISIONS = frozenset({"continue", "need_user_input", "blocked"})
+_OPEN_TODO_ALLOWED_DECISIONS = frozenset({"continue", "delegated", "need_user_input", "blocked"})
 
 
 class JudgeVerdict(StrictModel):
@@ -90,15 +89,7 @@ class LLMContinuationJudge:
     async def decide(self, context: ContinuationContext) -> ContinuationDecision:
         judge_input, has_open_todo = self._judge_input(context)
         language = prompt_language(context.language)
-        instructions = LEGACY_V1_TASK_COMPLETE_TEMPLATE[language].format(
-            messages="<judge_input>The following user message contains the conversation and execution evidence to assess.</judge_input>"
-        )
-        instructions += (
-            "\nOrdinary tool errors should be handled by the Agent through input correction, "
-            "status checks or safe alternatives. A tool error alone does not justify "
-            "need_user_input. Approval and genuinely unavailable task information, "
-            "credentials or resources may require the user. Never blindly repeat an unverified write."
-        )
+        instructions = prompt_text("judge_system", language)
         request = ModelRequest(
             request_id=new_id("continuation_judge"),
             run_id=context.run_id,
@@ -110,6 +101,7 @@ class LLMContinuationJudge:
             response_format="json_object",
             metadata={
                 "purpose": "continuation_judge",
+                **({"background_phase": context.background_phase} if context.background_phase else {}),
                 "implementation": "v1",
                 "response_language": prompt_language(context.language),
             },
@@ -160,23 +152,39 @@ class LLMContinuationJudge:
             await reserve_additional_request("arguments", purpose="judge_schema", error=error)
             request = original.model_copy(update={"request_id": new_id("judge_repair"),
                 "messages": (*original.messages, ModelMessage(role="user", content=(TextBlock(text=
-                    'Return one JSON object with decision (continue, completed, need_user_input, or blocked) and reason. '
+                    f'{reason} Return one JSON object with a decision valid for the runtime phase and a reason. '
                     'Judge only the supplied evidence; do not execute the task or invent missing results.'),),
                     metadata={"inference_view_only": True, "runtime_continuation_guidance": True})),
             })
         raise AssertionError("unreachable Judge recovery state")
 
-    def _prompt(self, context: ContinuationContext) -> tuple[str, bool]:
-        judge_input, has_open_todo = self._judge_input(context)
-        language = prompt_language(context.language)
-        return LEGACY_V1_TASK_COMPLETE_TEMPLATE[language].format(
-            messages=judge_input
-        ), has_open_todo
-
     def _judge_input(self, context: ContinuationContext) -> tuple[str, bool]:
         language = prompt_language(context.language)
         messages = self._recent_request_trace(context.ledger)
         trace = self._format_messages(messages, language=language)
+        if context.background_phase == "handoff":
+            # Normal trace formatting lists tool names only. Give the Judge the
+            # actual briefs so it can assess coverage, including partial delegation.
+            accepted_ids = set(context.background_task_ids)
+            submissions = {
+                call.tool_call_id: call.arguments.get("tasks")
+                for message in messages if message.role == "assistant"
+                for call in message.tool_calls if call.name == "sys_submit_background_tasks"
+            }
+            briefs = []
+            for message in messages:
+                requested = submissions.get(message.tool_call_id)
+                if message.role != "tool" or not isinstance(requested, list):
+                    continue
+                for block in message.content:
+                    if not isinstance(block, JsonBlock) or not isinstance(block.value, dict):
+                        continue
+                    tasks = block.value.get("tasks")
+                    if not isinstance(tasks, list) or len(tasks) != len(requested):
+                        continue
+                    if all(isinstance(t, dict) and t.get("task_id") in accepted_ids for t in tasks):
+                        briefs.extend(requested)
+            trace += "\n<verified_briefs>\n" + json.dumps(briefs, ensure_ascii=False)[:6000] + "\n</verified_briefs>"
         # Client video reads take place inside a model turn, outside the tool ledger.
         evidence = media_evidence(context.response.provider_metadata)
         if evidence:
@@ -193,6 +201,7 @@ class LLMContinuationJudge:
         if todo_plan:
             trace = f"{todo_plan}\n\n{trace}"
         judge_messages = (
+            f"<runtime_phase>{context.background_phase or 'normal'}</runtime_phase>\n"
             "<agent_system_requirements>\n"
             f"{prompt_text('judge_reference', language)}\n"
             f"{context.agent_system_requirements.strip()}\n"
@@ -417,7 +426,11 @@ class LLMContinuationJudge:
             interrupted = cls._parse_legacy_boolean(result.get("task_interrupted"))
             interrupted = cls._normalize_legacy_interruption(reason, interrupted)
             decision = "completed" if interrupted else "continue"
-        if decision not in {"continue", "completed", "need_user_input", "blocked"}:
+        if decision == "delegated" and context.background_phase != "handoff":
+            return cls._invalid("delegated requires a verified foreground handoff", usage)
+        if decision == "completed" and context.background_phase == "handoff":
+            return cls._invalid("Use delegated for a sufficient handoff or identify what is missing", usage)
+        if decision not in {"continue", "completed", "delegated", "need_user_input", "blocked"}:
             return cls._invalid("Judge returned an invalid decision", usage)
         if has_open_todo and decision not in _OPEN_TODO_ALLOWED_DECISIONS:
             decision = "continue"
@@ -459,6 +472,7 @@ class LLMContinuationJudge:
                 reason_code="judge.explanation_required",
                 reason={
                     "completed": "Judge completion requires user-facing final text",
+                    "delegated": "A handoff requires a user-facing acknowledgement",
                     "need_user_input": "Judge need_user_input requires a user-facing question",
                     "blocked": "Judge blocked requires a user-facing explanation",
                 }[decision],
@@ -688,7 +702,7 @@ def _v1_protocol_decision(
     context: ContinuationContext,
 ) -> ContinuationDecision | None:
     text = context.response.text.strip()
-    if _has_ling_action(text):
+    if context.background_phase is None and _has_ling_action(text):
         return ContinuationDecision(
             action=ContinuationAction.COMPLETE_RUN,
             reason_code="judge.ling_action",
