@@ -108,7 +108,11 @@ async def _commit(store, run_id, state, *drafts):
     current = await store.get_run(run_id)
     if state != current.state:
         event = "started" if state == RunState.RUNNING else state.value
-        drafts = (*drafts, EventDraft(type=f"run.{event}", data=RunEventData(state=state.value)))
+        error = None
+        if state == RunState.FAILED:
+            from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo
+            error = RuntimeErrorInfo(code="worker.failed", category=ErrorCategory.VALIDATION, message="failed")
+        drafts = (*drafts, EventDraft(type=f"run.{event}", data=RunEventData(state=state.value, error=error)))
     await store.commit_run(
         run_id=run_id, expected_revision=current.revision, expected_states={current.state},
         new_state=state, drafts=drafts, context=await store.get_run_context(run_id),
@@ -175,6 +179,10 @@ async def test_live_fibre_delivery_follows_original_session_and_replays_once(mon
         tasks = BackgroundTasks(SimpleNamespace(session_store=store))
         await tasks.settle_deliveries(submit)
         report, = reports
+        await _commit(store, report, RunState.RUNNING, _reply(report, "provisional"))
+        assert (await store.get_run(child)).session_id in await store.list_background_delivery_sessions()
+        await tasks.settle_deliveries(submit)
+        assert reports == [report]
         await _commit(store, report, RunState.RUNNING, _reply(report, "inventory"))
         feed = await session_messages.MessageFeed.open(service, "tenant", "agent", "work", int(cursor))
         assert not await feed.page() and feed.waiting_for == report
@@ -312,3 +320,105 @@ async def test_idle_without_cache_backs_off_and_does_not_move_cursor(monkeypatch
         now += 1
     assert checks == [0, 1, 3, 7, 15, 25, 35, 45, 55]
     assert feed.position == cursor
+
+
+@pytest.mark.parametrize("retry_until", [1, 3])
+async def test_delivery_recovery_is_bounded_and_settles_only_after_terminal_run(retry_until):
+    from sagents.v2.agent.multi_agent.background import BackgroundTasks
+    from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo
+
+    service, store, source, parent = await _parent()
+    context = service.context_for("owner")
+    await _commit(store, parent, RunState.COMPLETED)
+    command = source.model_copy(update={
+        "session_id": None, "background_of_run_id": parent, "idempotency_key": "retry-child",
+        "config": source.config.model_copy(update={"metadata": {"task_name": "compute"}}),
+    })
+    child = (await store.create_run(command, context)).handle.run_id
+    await _commit(store, child, RunState.RUNNING)
+    await _commit(store, child, RunState.COMPLETED, _reply(child, "worker"))
+    runtime = SimpleNamespace(session_store=store)
+    attempts = []
+
+    async def submit(origin, delivery, actor):
+        assert origin == parent and actor.actor == context.actor
+        assert delivery.config == source.config
+        attempts.append((await store.create_run(delivery, actor)).handle.run_id)
+
+    for attempt in range(1, 4):
+        tasks = BackgroundTasks(runtime)
+        await tasks.settle_deliveries(submit)
+        assert len(attempts) == attempt
+        run_id = attempts[-1]
+        await _commit(store, run_id, RunState.RUNNING)
+        running = await tasks.detail(child, context)
+        assert running["delivery_attempt"] == attempt and not running["delivery_finished"]
+        if attempt > retry_until:
+            await _commit(store, run_id, RunState.COMPLETED, _reply(run_id, "final"))
+            break
+        run = await store.get_run(run_id)
+        error = RuntimeErrorInfo(
+            code="model.timeout", category=ErrorCategory.PROVIDER_TRANSIENT,
+            message="timeout", retryable=True, safe_to_resume=True,
+        )
+        await store.commit_run(
+            run_id=run_id, expected_revision=run.revision, expected_states={run.state},
+            new_state=RunState.FAILED, drafts=(EventDraft(
+                type="run.failed", data=RunEventData(state="failed", error=error),
+            ),), context=context, idempotency_key=f"fail-{attempt}",
+        )
+    await tasks.settle_deliveries(submit)
+    assert not await store.list_background_delivery_sessions()
+    detail = await tasks.detail(child, context)
+    assert detail["delivery_finished"]
+    assert detail["delivery_succeeded"] == (retry_until == 1)
+    assert len(attempts) == min(3, retry_until + 1)
+
+
+async def test_sibling_deliveries_wait_for_chat_and_skip_cancelled_work():
+    from sagents.v2.agent.multi_agent.background import BackgroundTasks, BACKGROUND_INVOCATION
+
+    service, store, source, parent = await _parent()
+    context = service.context_for("owner")
+    tasks = BackgroundTasks(SimpleNamespace(session_store=store))
+    expected = {}
+    for label, state in (("alpha", RunState.COMPLETED), ("partial", RunState.COMPLETED),
+                         ("failed", RunState.FAILED), ("cancelled", RunState.CANCELLED)):
+        command = source.model_copy(update={
+            "session_id": None, "background_of_run_id": parent, "invocation_mode": BACKGROUND_INVOCATION,
+            "idempotency_key": label,
+            "config": source.config.model_copy(update={"metadata": {"task_name": label}}),
+        })
+        worker = (await store.create_run(command, context)).handle.run_id
+        await _commit(store, worker, RunState.RUNNING)
+        await _commit(store, worker, state, _reply(worker, f"evidence-{label}"))
+        if state != RunState.CANCELLED:
+            expected[worker] = label
+    admissions = {}
+
+    async def submit(origin, delivery, actor):
+        worker = delivery.background_delivery_of
+        notice = delivery.input[0].content[0].text
+        assert origin == parent and worker not in admissions
+        assert f"evidence-{expected[worker]}" in notice
+        assert notice.count("evidence-") == 1
+        assert all(other in notice for other in expected)
+        admissions[worker] = (await store.create_run(delivery, actor)).handle.run_id
+
+    await tasks.settle_deliveries(submit)
+    assert not admissions
+    await _commit(store, parent, RunState.COMPLETED)
+    chat = (await store.create_run(source.model_copy(update={"idempotency_key": "other-chat"}), context)).handle.run_id
+    await _commit(store, chat, RunState.RUNNING)
+    await tasks.settle_deliveries(submit)
+    assert not admissions
+    await _commit(store, chat, RunState.COMPLETED, _reply(chat, "unrelated"))
+    for count in range(1, 4):
+        await tasks.settle_deliveries(submit)
+        assert len(admissions) == count
+        run_id = list(admissions.values())[-1]
+        await _commit(store, run_id, RunState.RUNNING)
+        await _commit(store, run_id, RunState.COMPLETED, _reply(run_id, f"final-{count}"))
+    await tasks.settle_deliveries(submit)
+    assert admissions.keys() == expected.keys()
+    assert not await store.list_background_delivery_sessions()

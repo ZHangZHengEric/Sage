@@ -9,6 +9,7 @@ from sagents.v2.agent.policy import LLMContinuationJudge
 from sagents.v2.contracts.errors import SageV2Error
 from sagents.v2.contracts.model_recovery import ModelRecoveryConfig
 from sagents.v2.memory.plugins.recall_llm import LLMMemoryRecallQueryGenerator
+from sagents.v2.memory.query import generate_recall_query
 from sagents.v2.model.contracts import ModelEventKind, ModelResponse, ModelStreamEvent
 from sagents.v2.model.recovery import collect_response
 from sagents.v2.model.recovery_scope import (
@@ -80,20 +81,17 @@ async def test_auxiliary_request_timeout_recovers_locally(purpose, monkeypatch):
             )
             assert result.reason_code != "judge.invalid_output"
         elif purpose == "memory":
-            assert (
-                await LLMMemoryRecallQueryGenerator(
-                    provider, timeout_seconds=0.01
-                ).generate("task", run_id="r")
-                == "known"
-            )
+            generator = LLMMemoryRecallQueryGenerator(provider, timeout_seconds=0.01)
+            assert await generate_recall_query(generator.generate, "task", run_id="r") == "task"
         else:
             await LLMToolSelectionPolicy(
                 {"max_visible_tools": 2, "model_timeout_seconds": 0.01}
             ).prepare(
                 ToolSelectionPrepareContext(run_id="r", tools=TOOLS, model=provider)
             )
-    assert provider.calls == provider.closed == 2
-    assert scope.run_requests == 1
+    expected_retries = 0 if purpose == "memory" else 1
+    assert provider.calls == provider.closed == 1 + expected_retries
+    assert scope.run_requests == expected_retries
     assert not scope.episode_deadlines
 
 

@@ -13,13 +13,13 @@ from time import monotonic
 from typing import TYPE_CHECKING
 
 from sagents.v2.contracts.errors import ErrorCategory, SageV2Error
-from sagents.v2.contracts.events import EventDurability, EventSourceType, ItemEventData, RunEventData, RuntimeEvent
+from sagents.v2.contracts.events import EventDurability, EventSourceType, ItemEventData, RuntimeEvent
 from sagents.v2.contracts.items import (
     AudioBlock, FileBlock, ImageBlock, ItemStatus, MessageItemData, ResourceRefBlock,
     TextBlock, Visibility,
 )
 from sagents.v2.contracts.principals import RequestContext
-from sagents.v2.contracts.run_state import RunState, SessionConcurrencyMode, TERMINAL_RUN_STATES
+from sagents.v2.contracts.run_state import SessionConcurrencyMode, TERMINAL_RUN_STATES
 from sagents.v2.model.delivery_text import clean_delivery_text
 
 from .agui.sse import events_with_heartbeats, format_sse
@@ -86,6 +86,7 @@ class MessageFeed:
     identity: dict | None = None
     waiting_for: str | None = None
     delivery_checked: bool = False
+    final_delivery_item: str | None = None
 
     @classmethod
     async def open(cls, service, tenant_id, agent_id, session_id, after):
@@ -148,15 +149,9 @@ class MessageFeed:
             return False
         self.waiting_for = None
         self.delivery_checked = True
-        if run.state == RunState.FAILED:
-            # Read only the terminal error, never reconstruct a long RunResult.
-            tail = await access.read_events(
-                run_id, self.context, after_sequence=run.last_run_sequence - 1, limit=1,
-            )
-            if (tail and tail[0].type == "run.failed" and isinstance(tail[0].data, RunEventData)
-                    and tail[0].data.error and tail[0].data.error.code == "judge.plain_text_no_progress"):
-                return True
-        if run.state != RunState.COMPLETED:
+        from sagents.v2.agent.multi_agent.background import delivery_message_id
+        self.final_delivery_item = delivery_message_id(await access.get_run_result(run_id, self.context))
+        if not self.final_delivery_item:
             self.identity = None
         return True
 
@@ -191,7 +186,7 @@ class MessageFeed:
                 if not await self._delivery_ready(event.run_id):
                     cursor -= 1
                     break
-                if not self.identity:
+                if not self.identity or item.item_id != self.final_delivery_item:
                     continue
             content = []
             for block in item.data.content:

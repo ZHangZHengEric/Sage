@@ -252,7 +252,7 @@ def test_background_fibre_submits_and_delivers_through_server_task_api(tmp_path)
             if command.background_of_run_id is not None:
                 return _step(2, "Worker result")
             if command.background_delivery_of is not None:
-                assert not request.tools
+                assert "sys_get_background_task" in {tool.name for tool in request.tools}
                 return _step(4, "Delivered from background")
             if any(message.role == "tool" for message in request.messages):
                 return _step(3, "Task submitted")

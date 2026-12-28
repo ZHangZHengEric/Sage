@@ -1331,3 +1331,28 @@ async def test_tool_call_only_assistant_turn_encodes_content_as_empty_string():
     assert assistant_turn["role"] == "assistant"
     assert assistant_turn["content"] == ""
     assert assistant_turn["tool_calls"][0]["id"] == "call_old"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("strategy,expected", [
+    ({"reasoning_disable_strategy": "thinking_type_disabled"}, {"thinking": {"type": "disabled"}}),
+    ({"reasoning_disable_strategy": "enable_thinking_false"}, {"enable_thinking": False}),
+    ({"reasoning_disable_strategy": "reasoning_effort_none"}, {"reasoning_effort": "none"}),
+    ({"reasoning_behavior": "always", "supported_reasoning_efforts": ["high", "low"]},
+     {"reasoning_effort": "low"}),
+])
+async def test_memory_query_uses_verified_control_at_chat_dispatch(strategy, expected):
+    from sagents.v2.memory.plugins.recall_llm import LLMMemoryRecallQueryGenerator
+
+    calls = FakeCompletions(stream=FakeStream([chunk(content='{"query":"Paris"}', finish="stop")]))
+    provider = OpenAICompatibleModelProvider(
+        config(default_max_output_tokens=25600, reasoning_effort="high",
+               extra_body={"enable_thinking": True}, invocation_strategy=strategy),
+        client=FakeClient(calls),
+    )
+    generator = LLMMemoryRecallQueryGenerator(provider)
+    assert await generator.generate("Paris trip", run_id="run_1") == "Paris"
+    sent, = calls.calls
+    assert sent["extra_body"] == expected
+    assert sent.get("max_completion_tokens", sent.get("max_tokens")) == 512
+    assert provider.config.reasoning_effort == "high"

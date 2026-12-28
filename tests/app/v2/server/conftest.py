@@ -109,12 +109,13 @@ class CompletingJudgeModel:
     async def stream(self, request):
         if request.metadata.get("purpose") == "continuation_judge":
             self.judge_requests.append(request)
+            verdict = "delegated" if request.metadata.get("background_phase") == "handoff" else "completed"
             yield ModelStreamEvent(
                 kind=ModelEventKind.COMPLETED,
                 response=ModelResponse(
                     response_id="fixture_judge_completed",
                     text=json.dumps(
-                        {"decision": "completed", "reason": "fixture response is final"}
+                        {"decision": verdict, "reason": "fixture response is final"}
                     ),
                     finish_reason="stop",
                 ),

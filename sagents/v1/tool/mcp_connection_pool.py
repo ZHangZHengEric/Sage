@@ -20,6 +20,7 @@ from mcp.client.sse import sse_client
 from mcp.client.stdio import stdio_client
 from mcp.client.streamable_http import streamablehttp_client
 from mcp.shared.exceptions import McpError
+from mcp.types import CallToolRequest
 
 from sagents.v1.utils.logger import logger
 
@@ -282,6 +283,22 @@ def _create_mcp_http_client(
     )
 
 
+class _PooledClientSession(ClientSession):
+    """Tells a tool call that was never sent from one with an unknown outcome."""
+
+    async def send_request(self, request: Any, *args: Any, **kwargs: Any) -> Any:
+        # call_tool() also lists the tools after the reply, to validate it, and
+        # can fail there with the same error. Only this request counts.
+        try:
+            return await super().send_request(request, *args, **kwargs)
+        except anyio.ClosedResourceError as exc:
+            if isinstance(request.root, CallToolRequest):
+                raise McpConnectionStaleError(
+                    "MCP connection closed before the tool call was sent"
+                ) from exc
+            raise
+
+
 class McpPooledConnection:
     def __init__(self, server_name: str, server_params: ServerParams):
         self.server_name = server_name
@@ -314,7 +331,9 @@ class McpPooledConnection:
                 f"Unknown MCP server params type: {type(self.server_params)}"
             )
 
-        self.session = await self._stack.enter_async_context(ClientSession(read, write))
+        self.session = await self._stack.enter_async_context(
+            _PooledClientSession(read, write)
+        )
         initialize_result = await self.session.initialize()
         self.server_generation = _extract_server_generation(initialize_result)
         self.last_used_at = time.monotonic()
@@ -462,27 +481,26 @@ class McpServerPoolEntry:
                     f"MCP tool call timed out after {self.call_timeout_seconds:g}s: "
                     f"server={self.server_name}, tool={tool_name}"
                 ) from exc
-            except Exception as exc:
-                last_error = exc
-                if connection is not None and _is_connection_error(exc):
-                    await self.discard_connection(connection)
-                    if attempt + 1 < attempts:
-                        call_logger.warning(
-                            f"MCP connection failed, retrying once: "
-                            f"server={self.server_name}, tool={tool_name}, error={exc}"
-                        )
-                        continue
-                raise
-            except BaseExceptionGroup as exc:
+            except McpConnectionStaleError as exc:
                 last_error = exc
                 if connection is not None:
                     await self.discard_connection(connection)
                     if attempt + 1 < attempts:
-                        logger.warning(
-                            f"MCP connection exception group, retrying once: "
+                        call_logger.warning(
+                            f"MCP connection closed before tool call, retrying once: "
                             f"server={self.server_name}, tool={tool_name}, error={exc}"
                         )
                         continue
+                raise
+            # After any other error the server may have run the tool. Do not
+            # retry automatically because tools may have side effects.
+            except Exception as exc:
+                if connection is not None and _is_connection_error(exc):
+                    await self.discard_connection(connection)
+                raise
+            except BaseExceptionGroup:
+                if connection is not None:
+                    await self.discard_connection(connection)
                 raise
         if last_error is not None:
             raise last_error

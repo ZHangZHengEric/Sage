@@ -103,6 +103,35 @@ class InterruptedRunLog:
     delta_only: bool
 
 
+def _can_use_inline_prefix(state: AgentLoopCheckpointState) -> bool:
+    # Reproject old inline results before appending new ones. Otherwise the
+    # next large checkpoint would contain a mixture of two ledger formats.
+    if state.storage_history_base is None or state.recovery_run_prefix is None:
+        return False
+    if all(m.role != "tool" or "runtime_tool_status" in m.metadata for m in state.recovery_run_prefix):
+        return True
+    cached = (*state.storage_history_base, *state.recovery_run_prefix)
+    if LedgerDigest().calculate(cached) != state.ledger_digest:
+        raise SageV2Error(RuntimeErrorInfo(
+            code="loop.checkpoint_ledger_mismatch", category=ErrorCategory.CORRUPT_STATE,
+            message="cached messages do not match the checkpoint ledger", safe_to_resume=False,
+        ))
+    return False
+
+
+async def _matches_pre_judge_checkpoint(state, checkpoint, command, ledger_rebuilder, events=None):
+    # Both releases wrote agent-loop/4. Never waive verification or strip
+    # arbitrary metadata: replay the exact earlier projection from Items.
+    rebuild = getattr(ledger_rebuilder, "rebuild_before_judge_metadata", None)
+    if checkpoint.checkpoint_codec_version != "agent-loop/4" or not callable(rebuild):
+        return False
+    legacy = await rebuild(
+        command, run_id=checkpoint.run_id, base=state.storage_history_base,
+        through_run_sequence=checkpoint.run_sequence, events=events,
+    )
+    return LedgerDigest().calculate(legacy) == state.ledger_digest
+
+
 class AgentRunPersistence:
     def __init__(self, runtime, *, skill_loader, preload_skills, clock):
         self.store = runtime.session_store
@@ -352,8 +381,7 @@ class AgentRunPersistence:
                 saved_state = await self.history.decode(checkpoint, context)
                 events = await read_current_events(checkpoint.run_sequence)
                 delta_only = (
-                    saved_state.storage_history_base is not None
-                    and saved_state.recovery_run_prefix is not None
+                    _can_use_inline_prefix(saved_state)
                     and len(events) == run.last_run_sequence - checkpoint.run_sequence
                     and all(
                         (event.run_id, event.session_id, event.run_sequence) == (run_id, run.session_id, sequence)
@@ -393,7 +421,10 @@ class AgentRunPersistence:
                 command, run_id=run_id, through_run_sequence=checkpoint.run_sequence,
             )
         verified_ledger = LedgerDigest()
-        if state.ledger_digest != verified_ledger.calculate(prefix):
+        rebuilt_digest = verified_ledger.calculate(prefix)
+        if state.ledger_digest != rebuilt_digest and (
+            delta_only or not await _matches_pre_judge_checkpoint(state, checkpoint, command, ledger_rebuilder, events)
+        ):
             raise SageV2Error(
                 RuntimeErrorInfo(
                     code="loop.checkpoint_ledger_mismatch",
@@ -402,12 +433,14 @@ class AgentRunPersistence:
                     safe_to_resume=False,
                 )
             )
+        state = state.model_copy(update={"ledger_digest": rebuilt_digest})
         messages = prefix if delta_only else await rebuild(command, run_id=run_id)
         del prefix
         return state, messages, verified_ledger
 
     async def restore_suspended_ledger(self, state, checkpoint, command, run_id, ledger_rebuilder):
-        if state.storage_history_base is not None and state.recovery_run_prefix is not None:
+        inline = _can_use_inline_prefix(state)
+        if inline:
             ledger_rebuilder.restore_storage_base(run_id, state.storage_history_base)
             rebuilt_messages = (*state.storage_history_base, *state.recovery_run_prefix)
         elif state.storage_history_base is None:
@@ -420,7 +453,9 @@ class AgentRunPersistence:
                 through_run_sequence=checkpoint.run_sequence,
             )
         rebuilt_digest = digest_ledger(rebuilt_messages)
-        if state.ledger_digest is not None and state.ledger_digest != rebuilt_digest:
+        if state.ledger_digest is not None and state.ledger_digest != rebuilt_digest and (
+            inline or not await _matches_pre_judge_checkpoint(state, checkpoint, command, ledger_rebuilder)
+        ):
             raise SageV2Error(
                 RuntimeErrorInfo(
                     code="loop.checkpoint_ledger_mismatch",

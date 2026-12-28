@@ -14,7 +14,7 @@ from sagents.v2.memory.plugins.semantic.profile_context import (
 from sagents.v2.memory.plugins.semantic.tools import SemanticMemoryToolPlugin
 from sagents.v2.memory.plugins.session_sources import SessionMemorySourceFeed
 from sagents.v2.memory.plugins.workspace_memory import WorkspaceMemoryToolPlugin
-from sagents.v2.model.provider import DEFAULT_AUXILIARY_MODEL_TIMEOUT_SECONDS
+from sagents.v2.memory.query import MEMORY_QUERY_TIMEOUT_SECONDS
 from sagents.v2.runtime.extensions.contracts import (
     CapabilityOffer,
     ExtensionDependency,
@@ -115,7 +115,7 @@ def register_memory_plugins(registry: ExtensionRegistry) -> None:
                         "timeout_seconds": {
                             "type": "number",
                             "exclusiveMinimum": 0,
-                            "default": DEFAULT_AUXILIARY_MODEL_TIMEOUT_SECONDS,
+                            "default": MEMORY_QUERY_TIMEOUT_SECONDS,
                         },
                     },
                     "additionalProperties": False,
@@ -128,7 +128,7 @@ def register_memory_plugins(registry: ExtensionRegistry) -> None:
                 language=str(context.config.get("language") or "en"),
                 timeout_seconds=float(
                     context.config.get(
-                        "timeout_seconds", DEFAULT_AUXILIARY_MODEL_TIMEOUT_SECONDS
+                        "timeout_seconds", MEMORY_QUERY_TIMEOUT_SECONDS
                     )
                 ),
             ),

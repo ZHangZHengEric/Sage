@@ -147,7 +147,12 @@ class ModeAwareAgentLoopFactory:
                     workspace_policy=self.workspace_policy,
                 )
                 self._coordinators[key] = coordinator
-            suite = MultiAgentToolPlugin(coordinator=coordinator, runtime=self.runtime, background_tasks=self.background_tasks)
+            suite = MultiAgentToolPlugin(
+                coordinator=coordinator,
+                runtime=self.runtime,
+                background_tasks=self.background_tasks,
+                parent=descriptor,
+            )
             catalogs.append(suite.catalog)
             executors.append(suite.executor)
         catalog = CompositeToolCatalog(tuple(catalogs), runtime_grants=getattr(self.base_catalog, "runtime_grants", ()))
@@ -223,7 +228,12 @@ class ModeAwareAgentLoopFactory:
                     workspace_policy=self.workspace_policy,
                 )
                 self._coordinators[key] = coordinator
-            suite = MultiAgentToolPlugin(coordinator=coordinator, runtime=self.runtime, background_tasks=self.background_tasks)
+            suite = MultiAgentToolPlugin(
+                coordinator=coordinator,
+                runtime=self.runtime,
+                background_tasks=self.background_tasks,
+                parent=descriptor,
+            )
             catalogs.append(suite.catalog)
             executors.append(suite.executor)
         catalog = CompositeToolCatalog(tuple(catalogs), runtime_grants=getattr(self.base_catalog, "runtime_grants", ()))

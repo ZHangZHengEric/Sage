@@ -131,6 +131,12 @@ def model_evidence(spans, captured=()):
             "turn_id",
             "step_id",
             "model_binding",
+            "ttfb_ms",
+            "first_text_ms",
+            "sage.content.incomplete_reason",
+            "sage.fibre.first_reply.assembled",
+            "sage.fibre.first_reply.wire",
+            "sage.fibre.missing_instruction_blocks",
         ):
             if attrs.get(field) is not None:
                 row.setdefault(field, attrs[field])

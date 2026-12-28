@@ -1409,7 +1409,56 @@ async def test_recovery_questionnaire_uses_run_response_language():
 
 
 @pytest.mark.asyncio
+async def test_judge_receives_the_same_reduced_trace_as_the_answering_model():
+    from sagents.v2.context import ContextProjection, DefaultContextAssembler
+
+    class Reducer:
+        calls = 0
+
+        async def reduce(self, messages, budget=None, *, scope=None):
+            self.calls += 1
+            if not any(item.role == "tool" for item in messages):
+                return ContextProjection(messages=messages, source_message_count=len(messages))
+            summary = ModelMessage(
+                role="system", metadata={"context_summary": True},
+                content=(TextBlock(text="<conversation_summary>Read confirmed</conversation_summary>"),),
+            )
+            return ContextProjection(
+                messages=(summary, messages[0]), source_message_count=len(messages),
+                historical_messages=messages[1:],
+            )
+
+    reducer = Reducer()
+    model = ScriptedModelProvider((
+        ScriptedModelStep(events=(completed(calls=(tool_call(),)),)),
+        ScriptedModelStep(events=(completed("Delivered."),)),
+    ))
+    judge = ScriptedModelProvider((ScriptedModelStep(events=(
+        completed('{"decision":"completed","reason":"Verified"}'),
+    )),))
+    runtime, handle, loop, _ = await setup_loop(
+        model, context_assembler=DefaultContextAssembler(reducer=reducer),
+        continuation_policy=LLMJudgeContinuationPolicy(LLMContinuationJudge(cast(ModelProvider, judge))),
+    )
+    result = await loop.execute(handle.run_id, CONTEXT)
+    assert result.state == RunState.COMPLETED
+    assert reducer.calls == len(model.requests) == 2
+    assert len(judge.requests) == 1
+    system, user = judge.requests[0].messages
+    assert (system.role, user.role) == ("system", "user")
+    body = user.content[0].text
+    assert "<history_summary>\nRead confirmed\n</history_summary>" in body
+    assert body.count("do task") == body.count("Delivered.") == 1
+    assert "tool:" not in body
+
+
+@pytest.mark.asyncio
 async def test_judge_usage_and_metadata_are_committed_to_run_events():
+    judge_usage = UsageSummary(
+        reported=True, input_tokens=13, output_tokens=4, cached_input_tokens=3,
+        reasoning_tokens=2, cost=0.125, models=("judge-model",),
+        provider_usage={"input_tokens_details": {"cache_write_tokens": 8}, "cost": 0.125},
+    )
     model = ScriptedModelProvider(
         (ScriptedModelStep(events=(completed("The report is ready."),)),)
     )
@@ -1423,7 +1472,7 @@ async def test_judge_usage_and_metadata_are_committed_to_run_events():
                             response_id="judge_response",
                             text='{"decision":"completed","reason":"Verified"}',
                             finish_reason="stop",
-                            usage=UsageSummary(input_tokens=13, output_tokens=4),
+                            usage=judge_usage,
                         ),
                     ),
                 )
@@ -1446,11 +1495,41 @@ async def test_judge_usage_and_metadata_are_committed_to_run_events():
     assert cast(ContinuationEventData, decision.data).details == {
         "policy": "llm_judge",
         "implementation": "v1",
+        "judge_usage_coverage": {
+            "attempted": 1, "reported": 1, "unreported": 0,
+            "unknown_cost_attempts": 0, "known_cost_subtotal": 0.125,
+        },
     }
     assert [(value.input_tokens, value.output_tokens) for value in usage] == [
         (5, 2),
         (13, 4),
     ]
+    assert usage[-1] == judge_usage
+
+
+@pytest.mark.asyncio
+async def test_judge_repair_records_final_missing_usage_once():
+    known = UsageSummary(reported=True, input_tokens=13, cost=0.125)
+    model = ScriptedModelProvider((ScriptedModelStep(events=(completed("Delivered."),)),))
+    judge = ScriptedModelProvider(tuple(
+        ScriptedModelStep(events=(ModelStreamEvent(
+            kind=ModelEventKind.COMPLETED,
+            response=ModelResponse(response_id=key, text=text, finish_reason="stop", usage=usage),
+        ),))
+        for key, text, usage in (
+            ("first", "not json", known),
+            ("last", '{"decision":"completed","reason":"Verified"}', UsageSummary()),
+        )
+    ))
+    policy = LLMJudgeContinuationPolicy(LLMContinuationJudge(cast(ModelProvider, judge)))
+    runtime, handle, loop, _ = await setup_loop(model, continuation_policy=policy)
+    result = await loop.execute(handle.run_id, CONTEXT)
+    assert result.state == RunState.COMPLETED
+    events = await runtime.session_store.read_events(handle.run_id)
+    usage = [e.data.usage for e in events if e.type == "usage.recorded"]
+    assert usage[1:] == [known, UsageSummary()]
+    details = next(e.data.details for e in events if e.type == "continuation.decided")
+    assert details["judge_usage_coverage"]["unreported"] == 1
 
 
 @pytest.mark.parametrize("verdict", ["need_user_input", "blocked", "questionnaire"])
@@ -4526,7 +4605,7 @@ async def test_output_self_check_numeric_repair_reaches_author_and_completes():
     "phase", ["tool_selection", "memory_recall", "request_preparation"]
 )
 @pytest.mark.parametrize("typed", [True, False])
-async def test_pre_model_failure_fails_without_blocking_session(phase, typed, monkeypatch):
+async def test_pre_model_failure_releases_session_and_only_recall_degrades(phase, typed, monkeypatch):
     # Retry scheduling/cancellation has its own timing tests. Keep every retry
     # here, but avoid real provider backoff in a recovery-questionnaire test.
     monkeypatch.setattr(AgentLoopEngine, "_PROVIDER_RETRY_BASE_SECONDS", 0)
@@ -4570,6 +4649,14 @@ async def test_pre_model_failure_fails_without_blocking_session(phase, typed, mo
     if phase == "request_preparation":
         loop.step_request_builder.prepare = prepare
     result = await loop.execute(handle.run_id, CONTEXT)
+    if phase == "memory_recall":
+        # The query provider is optional. This catalog has no search_memory,
+        # so the fallback must leave the primary request unblocked.
+        assert result.state == RunState.COMPLETED
+        assert len(model.requests) == 1
+        assert not executor.calls
+        assert (await runtime.session_store.get_session(handle.session_id)).active_serial_run_id is None
+        return
     assert result.state == RunState.FAILED
     events = await runtime.session_store.read_events(handle.run_id)
     assert events[-1].type == "run.failed"
@@ -5807,3 +5894,108 @@ async def test_partial_sandbox_failure_reports_details_and_agent_continues(settl
     assert not any(e.type in {"tool.call.unknown", "interaction.requested"} for e in events)
     tool_message = next(m for m in model.requests[1].messages if m.role == "tool")
     assert "134217728" in str(tool_message.content)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("choice", ["auto", "required", "none"])
+async def test_model_cannot_execute_catalog_tool_outside_request(choice):
+    model = ScriptedModelProvider((
+        ScriptedModelStep(events=(completed("", calls=(tool_call("write_value"),)),)),
+        ScriptedModelStep(events=(completed("handled"),)),
+    ))
+    runtime, handle, loop, executor = await setup_loop(model, tools=(READ_TOOL, WRITE_TOOL))
+    original = loop.step_request_builder.prepare
+
+    async def restricted(**kwargs):
+        from dataclasses import replace
+
+        step = await original(**kwargs)
+        tools = tuple(tool for tool in step.request.tools if tool.name == READ_TOOL.name)
+        if choice == "none":
+            tools = step.request.tools
+        return replace(step, request=step.request.model_copy(update={"tools": tools, "tool_choice": choice}))
+
+    loop.step_request_builder.prepare = restricted
+    result = await loop.execute(handle.run_id, CONTEXT)
+    assert result.state == RunState.COMPLETED
+    assert not executor.calls
+    events = await runtime.session_store.read_events(handle.run_id)
+    assert not any(event.type == "tool.call.dispatching" for event in events)
+    failure, = [event for event in events if event.type == "tool.call.failed"]
+    assert failure.data.error.code == "tool.not_found"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("history", ["events", "large", "inline", "tampered"])
+async def test_pre_judge_checkpoint_repairs_invalid_json_after_worker_upgrade(monkeypatch, history):
+    from sagents.v2.agent import engine
+
+    class PartialModel(ScriptedModelProvider):
+        async def stream(self, request):
+            if len(self.requests) == 1:
+                self.requests.append(request)
+                yield ModelStreamEvent(kind=ModelEventKind.TEXT_DELTA, delta="discard this draft")
+                raise SageV2Error(argument_error(truncated=False))
+            async for event in super().stream(request):
+                yield event
+
+    writes = []
+
+    async def write(call, context):
+        writes.append(call.arguments["value"])
+        result = await tool_handler(call, context)
+        if history == "large":
+            result.metadata["padding"] = "x" * (257 * 1024)
+        return result
+
+    policy = DefaultToolPolicy(approval_strategy=ApprovalStrategy.AUTO_APPROVE)
+    first = tool_call("write_value")
+    repaired = ModelToolCall(tool_call_id="fixed", name="write_value", arguments={"key": "b", "value": "2"})
+    model = PartialModel((
+        ScriptedModelStep(events=(completed("", calls=(first,)),)),
+        ScriptedModelStep(events=(completed("", calls=(repaired,)),)),
+        ScriptedModelStep(events=(completed("done"),)),
+    ))
+    runtime, handle, loop, executor = await setup_loop(model, handlers={"write_value": write}, tool_policy=policy)
+    original = AgentLoopEngine._tool_result_message
+
+    def old_result(result):
+        message = original(result)
+        message.metadata.pop("runtime_tool_status")
+        if history == "tampered":
+            return message.model_copy(update={"content": (TextBlock(text="different result"),)})
+        return message
+
+    with monkeypatch.context() as patch:
+        patch.setattr(AgentLoopEngine, "_tool_result_message", staticmethod(old_result))
+        patch.setattr(engine, "can_defer_run", lambda *a, **kw: len(model.requests) == 2)
+        if history in {"large", "inline"}:
+            encode = loop.persistence.history.encode
+
+            async def encode_with_base(sid, state, context, **kwargs):
+                return await encode(sid, state.model_copy(update={"storage_history_base": ()}), context, **kwargs)
+
+            patch.setattr(loop.persistence.history, "encode", encode_with_base)
+        run = await loop.execute(handle.run_id, CONTEXT)
+    assert run.state == RunState.RUNNING
+    checkpoint = await runtime.session_store.get_checkpoint(run.checkpoint_id)
+    assert ("recovery_run_prefix" in checkpoint.state) == (history == "inline")
+    events = await runtime.session_store.read_events(handle.run_id)
+    assert any(e.type == "item.completed" and e.data.item.status == "cancelled" for e in events)
+    assert events[-2].type == "step.retry_scheduled"
+    fresh = AgentLoopEngine(runtime=runtime, model=model, tool_catalog=loop.tool_catalog,
+                            tool_executor=executor, tool_policy=policy)
+    if history == "tampered":
+        with pytest.raises(SageV2Error) as mismatch:
+            await fresh.recover_interrupted(handle.run_id, CONTEXT)
+        assert mismatch.value.info.code == "loop.checkpoint_ledger_mismatch"
+        assert writes == ["1"]
+        assert len(model.requests) == 2
+        return
+    recovered = await fresh.recover_interrupted(handle.run_id, CONTEXT)
+    assert recovered.state == RunState.COMPLETED
+    assert writes == ["1", "2"]
+    messages = model.requests[2].messages
+    assert [m.metadata.get("runtime_tool_status") for m in messages if m.role == "tool"] == ["completed"]
+    assert "discard this draft" not in str(messages)
+    assert "Do not continue its partial JSON" in str(messages)

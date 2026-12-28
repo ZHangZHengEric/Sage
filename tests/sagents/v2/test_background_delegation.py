@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import shlex
 
 import pytest
 
@@ -8,7 +9,7 @@ from sagents.v2.agent.multi_agent.background import BackgroundTasks
 from sagents.v2.context.session_history import SessionHistoryLedgerBuilder
 from sagents.v2.contracts.commands import InputItem, StartRun
 from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
-from sagents.v2.contracts.items import MessageItemData, TextBlock, Visibility
+from sagents.v2.contracts.items import JsonBlock, MessageItemData, TextBlock, Visibility
 from sagents.v2.contracts.principals import ActorRef, PrincipalType, RequestContext
 from sagents.v2.contracts.run_state import RunState
 from sagents.v2.model import (
@@ -65,6 +66,209 @@ async def until(check):
             await asyncio.sleep(0.025)
 
 
+def background_runtime(
+    tmp_path, *, continuation="sage.agent.continuation.deterministic"
+):
+    return RuntimeConfig.model_validate(
+        {
+            "capabilities": {
+                "execution.binding": {
+                    "plugin": "sage.execution.binding.local-workspace",
+                    "config": {"workspace": str(tmp_path / "workspace")},
+                },
+                "tool.provider": {"plugin": "sage.tool.official"},
+                "agent.tool-policy": {
+                    "plugin": "sage.agent.tool-policy.default",
+                    "config": {"approval_strategy": "auto_approve"},
+                },
+                "tool.selection-policy": {"plugin": "sage.tool-selection.direct"},
+                "agent.continuation-policy": {"plugin": continuation},
+            }
+        }
+    )
+
+
+@pytest.mark.asyncio
+async def test_spawned_background_worker_runs_python_with_default_grants(
+    tmp_path, monkeypatch
+):
+    from sagents.v2.agent.policy.plugins.judge import LLMContinuationJudge
+    from tests.sagents.v2.test_continuation_judge_matrix import _judge_step
+
+    verdicts = ScriptedModelProvider((
+        _judge_step("continue", reason="Check the computed file and give the answer."),
+        _judge_step("completed"),
+    ))
+    phases = {}
+    original_decide = LLMContinuationJudge.decide
+
+    async def judge(self, context):
+        if any(m.metadata.get("background_delivery_of") for m in context.ledger):
+            self.model = verdicts
+            return await original_decide(self, context)
+        verdict = "delegated" if context.background_phase == "handoff" else "completed"
+        model = ScriptedModelProvider((_judge_step(verdict),))
+        result = await original_decide(LLMContinuationJudge(model), context)
+        phases[context.background_phase] = model.requests[0]
+        return result
+
+    monkeypatch.setattr(LLMContinuationJudge, "decide", judge)
+    package = BuiltinPackageFactory.create("assistant", package_id="test.spawn-python")
+    root = package.entrypoint.agent
+    definition = package.agents[root].model_copy(
+        update={
+            "mode": "fibre",
+            "background_delegation": True,
+            "tools": ("execute_shell_command",),
+        }
+    )
+    package = package.model_copy(update={"agents": {root: definition}})
+    # Keep the target ID predictable for the scripted second model turn.
+    monkeypatch.setattr(
+        "sagents.v2.tool.plugins.delegation.new_id", lambda prefix: "agent_coder"
+    )
+    router = ScriptedModelProvider(
+        (
+            response(
+                "I’ll have a helper compute the product and then check the file.",
+                ModelToolCall(
+                    tool_call_id="spawn",
+                    name="sys_spawn_agent",
+                    arguments={
+                        "name": "Coder",
+                        "description": "Python",
+                        "system_prompt": "Run Python.",
+                    },
+                ),
+            ),
+            response(
+                "",
+                ModelToolCall(
+                    tool_call_id="submit",
+                    name="sys_submit_background_tasks",
+                    arguments={
+                        "tasks": [
+                            {
+                                "agent_id": "agent_coder",
+                                "task_name": "Compute",
+                                "content": "Compute 6 * 7",
+                            }
+                        ]
+                    },
+                ),
+            ),
+            response("Submitted"),
+            response("我再核实一下。"),
+            response("", ModelToolCall(
+                tool_call_id="verify", name="execute_shell_command",
+                arguments={"command": shlex.join(["python3", "-I", "-S", "-c",
+                    "from pathlib import Path; n=int(Path('answer.txt').read_text()); "
+                    "assert n == 6*7; Path('verified.txt').write_text(str(n))"])},
+            )),
+            response("Verified: 42"),
+        )
+    )
+    script = "from pathlib import Path; Path('answer.txt').write_text(str(6 * 7))"
+    worker = ScriptedModelProvider(
+        (
+            response(
+                "",
+                ModelToolCall(
+                    tool_call_id="python",
+                    name="execute_shell_command",
+                    arguments={
+                        "command": shlex.join(["python3", "-I", "-S", "-c", script])
+                    },
+                ),
+            ),
+            response("Done"),
+        )
+    )
+    app = await build_registered_app(
+        tmp_path,
+        models=TEST_MODELS,
+        runtime=background_runtime(tmp_path, continuation="sage.agent.continuation.llm-judge"),
+        model_factory=lambda context, _: (
+            router if context.agent_id == package.metadata.id else worker
+        ),
+    )
+    context = RequestContext(
+        actor=ActorRef(
+            principal_id="owner", tenant_id="tenant", principal_type=PrincipalType.USER
+        )
+    )
+    try:
+        loaded = await app.load_agent(package)
+        parent = await app.entrypoint().run_stream(
+            StartRun(
+                agent_id=loaded.id,
+                resolved_spec_hash=loaded.composition_hash,
+                idempotency_key="spawn-python",
+                input=(message("Run Python to verify 6 * 7"),),
+            ),
+            context,
+            agent=loaded,
+        )
+        parent_result = await asyncio.wait_for(parent.wait(), timeout=5)
+        assert parent_result.state == RunState.COMPLETED
+        first = router.requests[0]
+        assert first.reasoning_mode is None and first.tool_choice == "auto"
+        assert {"execute_shell_command", "sys_spawn_agent", "sys_submit_background_tasks"} <= {
+            tool.name for tool in first.tools
+        }
+        events = await app.runtime.session_store.read_events(parent.handle.run_id)
+        replies = [e.data.item.data.content[0].text for e in events
+                   if e.type == "message.completed" and e.data.display_in_conversation]
+        assert replies == ["I’ll have a helper compute the product and then check the file.", "Submitted"]
+        assert len(router.requests) == 3
+        assert phases["handoff"].metadata["background_phase"] == "handoff"
+        assert "foreground handoff" in str(phases["handoff"].messages[0])
+        decision = [e.data for e in events if e.type == "continuation.decided"][-1]
+        assert decision.reason_code == "judge.delegated"
+        assert decision.details["completion_status"] == "delegated"
+        assert "Compute 6 * 7" in phases["handoff"].messages[1].content[0].text.split("<verified_briefs>")[1]
+        spawned = router.requests[1].messages[-1].content[0]
+        assert isinstance(spawned, JsonBlock), spawned
+        assert spawned.value["tools"] == ["execute_shell_command"]
+        tasks = BackgroundTasks(app.runtime)
+        (task,) = (await tasks.page((parent.handle.session_id,), context))["items"]
+
+        async def finished():
+            detail = await tasks.detail(task["task_id"], context)
+            return detail if detail["state"] in {"completed", "failed"} else None
+
+        assert (await until(finished))["state"] == "completed"
+        assert {tool.name for tool in worker.requests[0].tools} == {
+            "execute_shell_command",
+            "sys_report_background_progress",
+        }
+        shell_result = worker.requests[-1].messages[-1].content[0]
+        assert isinstance(shell_result, JsonBlock), shell_result
+        assert shell_result.value["exit_code"] == 0, shell_result.value
+        assert (tmp_path / "workspace" / "answer.txt").read_text() == "42"
+
+        async def delivered():
+            await tasks.settle_deliveries(
+                app.service("execution.dispatcher")._recovery_agent.submit_background_delivery
+            )
+            detail = await tasks.detail(task["task_id"], context)
+            return detail if detail["delivery_finished"] else None
+
+        completed = await until(delivered)
+        assert completed["delivery_succeeded"], completed
+        assert (tmp_path / "workspace" / "verified.txt").read_text() == "42"
+        assert [m["text"] for m in completed["delivery_messages"]] == ["Verified: 42"]
+        assert phases["worker"].metadata["background_phase"] == "worker"
+        assert len(verdicts.requests) == 2
+        assert all(r.reasoning_mode is None for r in verdicts.requests)
+        assert all(r.metadata["background_phase"] == "delivery" for r in verdicts.requests)
+        assert "我再核实一下" in str(verdicts.requests[0].messages)
+        assert "execute_shell_command" in str(verdicts.requests[1].messages)
+        assert completed["delivery_attempt"] == 1
+    finally:
+        await app.close()
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "restart_at, protocol_only",
@@ -80,10 +284,18 @@ async def test_fibre_background_runs_leave_chat_free_and_deliver_once(
     tmp_path, restart_at, protocol_only, monkeypatch
 ):
     from sagents.v2.agent.policy.plugins.continuation import CompositeContinuationPolicy
-    from sagents.v2.agent.policy.plugins.judge import LLMJudgeContinuationPolicy
+    from sagents.v2.agent.policy.plugins.judge import LLMContinuationJudge, LLMJudgeContinuationPolicy
+    from tests.sagents.v2.test_continuation_judge_matrix import _judge_step
 
     async def judge(self, context):
-        assert "background_delivery_of" not in str(context.ledger)
+        if context.background_phase == "handoff" and not context.response.tool_calls:
+            return await LLMContinuationJudge(
+                ScriptedModelProvider((_judge_step("delegated"),))
+            ).decide(context)
+        if any(m.metadata.get("background_delivery_of") for m in context.ledger):
+            assert context.ledger[0].metadata.get("background_delivery_of")
+            assert "17 加 26" not in str(context.ledger)
+            assert "Delegate two tasks" in str(context.ledger)
         return await CompositeContinuationPolicy().decide(context)
 
     monkeypatch.setattr(LLMJudgeContinuationPolicy, "decide", judge)
@@ -192,25 +404,7 @@ async def test_fibre_background_runs_leave_chat_free_and_deliver_once(
             response("Follow-up"),
         )
     )
-    runtime = RuntimeConfig.model_validate(
-        {
-            "capabilities": {
-                "execution.binding": {
-                    "plugin": "sage.execution.binding.local-workspace",
-                    "config": {"workspace": str(tmp_path / "workspace")},
-                },
-                "tool.provider": {"plugin": "sage.tool.official"},
-                "agent.tool-policy": {
-                    "plugin": "sage.agent.tool-policy.default",
-                    "config": {"approval_strategy": "auto_approve"},
-                },
-                "tool.selection-policy": {"plugin": "sage.tool-selection.direct"},
-                "agent.continuation-policy": {
-                    "plugin": "sage.agent.continuation.llm-judge"
-                },
-            }
-        }
-    )
+    runtime = background_runtime(tmp_path, continuation="sage.agent.continuation.llm-judge")
 
     def model_factory(context, _):
         return router if context.agent_id == package.metadata.id else worker
@@ -259,6 +453,8 @@ async def test_fibre_background_runs_leave_chat_free_and_deliver_once(
         )
         parent_result = await asyncio.wait_for(parent.wait(), timeout=5)
         assert parent_result.state == RunState.COMPLETED
+        events = await app.runtime.session_store.read_events(parent.handle.run_id)
+        assert [e.data for e in events if e.type == "continuation.decided"][-1].reason_code == "judge.delegated"
         page = await tasks.page((parent.handle.session_id,), context)
         assert {item["title"] for item in page["items"]} == {"First", "Second"}
         if restart_at == "before_enqueue":
@@ -398,10 +594,9 @@ async def test_fibre_background_runs_leave_chat_free_and_deliver_once(
             assert "Delegated instructions" not in text
         assert "账面库存 47 件，实盘 44 件，盘亏 3 件" in str(notice[-1].content)
         assert "as a leaf agent" not in str(router.requests[-1].messages)
-        assert all(
-            "worker-only-tail" not in str(request.messages)
-            for request in router.requests
-        )
+        assert "worker-only-tail" in text
+        assert "sys_get_background_task" in {tool.name for tool in router.requests[-1].tools}
+        assert task["delivery_succeeded"] is not protocol_only
         assert (
             len(
                 await app.runtime.session_store.list_session_runs(
@@ -459,7 +654,10 @@ async def test_fibre_background_runs_leave_chat_free_and_deliver_once(
             get_run_result = tasks.store.get_run_result
 
             async def failed_delivery(*args, **kwargs):
-                run, command = await find_start_run(*args, **kwargs)
+                found = await find_start_run(*args, **kwargs)
+                if found is None:
+                    return None
+                run, command = found
                 return run.model_copy(update={"state": RunState.FAILED}), command
 
             async def failed_result(run_id):
@@ -467,6 +665,7 @@ async def test_fibre_background_runs_leave_chat_free_and_deliver_once(
                 if run_id != delivery_id:
                     return result
                 return result.model_copy(update={
+                    "outcome": RunState.FAILED,
                     "error": RuntimeErrorInfo(
                         code="judge.plain_text_no_progress",
                         category=ErrorCategory.VALIDATION,
@@ -477,7 +676,8 @@ async def test_fibre_background_runs_leave_chat_free_and_deliver_once(
             monkeypatch.setattr(tasks.access, "find_start_run", failed_delivery)
             monkeypatch.setattr(tasks.store, "get_run_result", failed_result)
             recovered = await tasks.detail(first["task_id"], context)
-            assert recovered["delivery_messages"] == task["delivery_messages"]
+            assert recovered["delivery_messages"] == []
+            assert recovered["delivery_state"] == "failed"
 
             async def malformed_result(run_id):
                 result = await failed_result(run_id)
@@ -592,3 +792,135 @@ async def test_background_approval_is_projected_from_and_resumes_the_worker():
     ).decision == CommandDecision.ACCEPTED
     assert (await runtime.get_run(worker.run_id)).state == RunState.RESUMING
     assert (await runtime.get_run(source_run_id)).state == RunState.RUNNING
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("prompt, opening, ending", [
+    ("比较两种共读方式的利弊", "我会从互动和理解两个方面比较。", "第一种方式更重视互动。"),
+    ("六乘七是多少？", "42", ""),
+    ("设计完整的七天亲子阅读方案", "我先按你说的睡前十分钟来安排。", "第一天先一起看封面。"),
+    ("请推导并证明这个不等式对所有自然数成立", "这个不等式的具体表达式是什么？", ""),
+    ("Run Python to verify the result", "Which result do you want me to check?", ""),
+])
+async def test_text_only_fibre_streams_first_reply_before_completion(
+    tmp_path, prompt, opening, ending
+):
+    from sagents.v2.contracts.commands import RunConfig
+    from sagents.v2.prompt_i18n import prompt_text
+    from sagents.v2.model import OpenAICompatibleModelProvider
+    from tests.sagents.v2.test_openai_compatible_model_matrix import (
+        FakeClient,
+        FakeCompletions,
+        FakeStream,
+        chunk,
+        config,
+    )
+
+    release = asyncio.Event()
+
+    class PausedStream(FakeStream):
+        async def _iterate(self):
+            yield chunk(content=opening)
+            await release.wait()
+            yield chunk(content=ending, finish="stop")
+
+    calls = FakeCompletions(stream=PausedStream([]))
+    model = OpenAICompatibleModelProvider(config(), client=FakeClient(calls))
+    package = BuiltinPackageFactory.create("assistant", package_id="test.text-fibre")
+    root = package.entrypoint.agent
+    definition = package.agents[root].model_copy(
+        update={
+            "mode": "fibre",
+            "background_delegation": True,
+            "instructions": package.agents[root].instructions.model_copy(
+                update={"inline": "按用户的需求回答。"}
+            ),
+            "tools": (),
+        }
+    )
+    package = package.model_copy(update={"agents": {root: definition}})
+    app = await build_registered_app(
+        tmp_path,
+        models=TEST_MODELS,
+        runtime=background_runtime(tmp_path),
+        model_factory=lambda *_: model,
+    )
+    try:
+        loaded = await app.load_agent(package)
+        run = await app.entrypoint().run_stream(
+            StartRun(
+                agent_id=loaded.id,
+                resolved_spec_hash=loaded.composition_hash,
+                idempotency_key="text-only",
+                input=(message(prompt),),
+                config=RunConfig(metadata={"response_language": "zh"}),
+            ),
+            RequestContext(
+                actor=ActorRef(
+                    principal_id="owner",
+                    tenant_id="tenant",
+                    principal_type=PrincipalType.USER,
+                )
+            ),
+            agent=loaded,
+        )
+
+        visible, replies = [], []
+        async with asyncio.timeout(5):
+            async for event in run.events:
+                if event.type == "message.completed" and event.data.display_in_conversation:
+                    replies.append(event.data.item.data.content[0].text)
+                if event.type == "message.delta" and event.data.display_in_conversation:
+                    visible.append(event.data.delta)
+                    release.set()
+        assert visible[0] == opening
+        assert replies == [opening + ending]
+        assert (await asyncio.wait_for(run.wait(), timeout=5)).state == RunState.COMPLETED
+        (sent,) = calls.calls
+        system = "\n".join(str(m["content"]) for m in sent["messages"] if m["role"] == "system")
+        assert sent["tool_choice"] == "auto"
+        assert "sys_get_background_task" in {tool["function"]["name"] for tool in sent["tools"]}
+        assert system.count(prompt_text("fibre_first_reply", "zh")) == 1
+        assert "按用户的需求回答。" in system
+        assert "能直接回答就直接回答" not in system
+    finally:
+        release.set()
+        await app.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["simple", "team", "fibre"])
+async def test_chat_without_background_receipts_has_only_four_judge_verdicts(tmp_path, mode):
+    package = BuiltinPackageFactory.create("assistant", package_id="test.judge-mode")
+    root = package.entrypoint.agent
+    agent = package.agents[root].model_copy(update={
+        "mode": mode, "background_delegation": mode == "fibre", "tools": (),
+    })
+    package = package.model_copy(update={"agents": {root: agent}})
+    model = ScriptedModelProvider((
+        response("Hello!"),
+        response('{"decision":"completed","reason":"Answered the greeting."}'),
+    ))
+    app = await build_registered_app(
+        tmp_path, models=TEST_MODELS,
+        runtime=background_runtime(tmp_path, continuation="sage.agent.continuation.llm-judge"),
+        model_factory=lambda *_: model,
+    )
+    try:
+        loaded = await app.load_agent(package)
+        run = await app.entrypoint().run_stream(
+            StartRun(agent_id=loaded.id, resolved_spec_hash=loaded.composition_hash,
+                     idempotency_key="chat", input=(message("Hi"),)),
+            RequestContext(actor=ActorRef(
+                principal_id="owner", tenant_id="tenant", principal_type=PrincipalType.USER,
+            )),
+            agent=loaded,
+        )
+        assert (await asyncio.wait_for(run.wait(), timeout=5)).state == RunState.COMPLETED
+        _, judge = model.requests
+        assert judge.metadata["purpose"] == "continuation_judge"
+        system = judge.messages[0].content[0].text
+        assert "continue|completed|need_user_input|blocked" in system
+        assert "delegated" not in system
+    finally:
+        await app.close()
