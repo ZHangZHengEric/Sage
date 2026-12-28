@@ -7,6 +7,7 @@ import fnmatch
 import hashlib
 import posixpath
 import re
+from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any, Literal, cast
 
@@ -548,7 +549,9 @@ class FileSystemTools:
                         original = await self.runtime.read_text(
                             operation["path"], invocation
                         )
-                        updated = _apply_hunks(original, operation["hunks"])
+                        updated = _apply_hunks(
+                            original, operation["hunks"], operation["path"]
+                        )
                         destination = operation.get("move_to") or operation["path"]
                         await self.runtime.write_text(destination, updated, invocation)
                         if target != source:
@@ -562,13 +565,17 @@ class FileSystemTools:
                             "move_to": operation.get("move_to"),
                         }
                     )
-            except BaseException:
+            except BaseException as exc:
                 for path, content in snapshots.items():
                     if content is None:
                         if await self.runtime.exists(path, invocation):
                             await self.runtime.delete_file(path, invocation)
                     else:
                         await self.runtime.write_bytes(path, content, invocation)
+                if isinstance(exc, PatchHunkError):
+                    # Every touched path was restored above, so the model can
+                    # correct the patch instead of reconciling an unknown write.
+                    raise _known_not_applied(exc) from exc
                 raise
         return {
             "status": "success",
@@ -713,6 +720,21 @@ def _validate_patch_path(raw_path: str) -> str:
     return raw_path
 
 
+class PatchHunkError(ValueError):
+    """A hunk that cannot be placed; the message tells the model what to change."""
+
+
+@dataclass
+class _PatchHunk:
+    anchors: list[str] = field(default_factory=list)
+    lines: list[str] = field(default_factory=list)
+    end_of_file: bool = False
+
+
+# "@@ -10,4 +10,5 @@ heading" and "@@ ... @@" carry positions, not a file line.
+_UNIFIED_HUNK_HEADER = re.compile(r"@@ .*@@(?: |$)")
+
+
 def _parse_patch(patch: str) -> list[dict[str, Any]]:
     lines = patch.splitlines()
     if (
@@ -744,18 +766,24 @@ def _parse_patch(patch: str) -> list[dict[str, Any]]:
             if index < len(lines) - 1 and lines[index].startswith("*** Move to: "):
                 operation["move_to"] = lines[index][13:].strip()
                 index += 1
-            current: list[str] = []
+            current = _PatchHunk()
             while index < len(lines) - 1 and not lines[index].startswith(
                 ("*** Add File: ", "*** Delete File: ", "*** Update File: ")
             ):
-                if lines[index].startswith("@@"):
-                    if current:
+                line = lines[index]
+                if line.startswith("@@"):
+                    if current.lines:
                         operation["hunks"].append(current)
-                    current = []
-                elif lines[index] != "*** End of File":
-                    current.append(lines[index])
+                        current = _PatchHunk()
+                    anchor = line[2:].strip()
+                    if anchor and not _UNIFIED_HUNK_HEADER.match(line):
+                        current.anchors.append(anchor)
+                elif line == "*** End of File":
+                    current.end_of_file = True
+                else:
+                    current.lines.append(line)
                 index += 1
-            if current:
+            if current.lines:
                 operation["hunks"].append(current)
         else:
             raise ValueError(f"invalid patch header: {header}")
@@ -766,24 +794,84 @@ def _parse_patch(patch: str) -> list[dict[str, Any]]:
     return operations
 
 
-def _apply_hunks(original: str, hunks: list[list[str]]) -> str:
-    lines = original.splitlines()
-    for hunk in hunks:
-        old = [line[1:] for line in hunk if line.startswith((" ", "-"))]
-        new = [line[1:] for line in hunk if line.startswith((" ", "+"))]
-        if not old:
-            lines.extend(new)
-            continue
-        match = next(
-            (
-                index
-                for index in range(0, len(lines) - len(old) + 1)
-                if lines[index : index + len(old)] == old
-            ),
-            None,
+def _locate_hunk(
+    texts: list[str], hunk: _PatchHunk, old: list[str], cursor: int, label: str
+) -> int:
+    """Return the only line where the hunk fits, or explain what is unclear."""
+
+    start = 0
+    for anchor in hunk.anchors:
+        found = next(
+            (i for i in range(start, len(texts)) if texts[i].strip() == anchor), None
         )
-        if match is None:
-            raise ValueError("patch hunk context was not found")
-        lines[match : match + len(old)] = new
-    trailing = "\n" if original.endswith("\n") or lines else ""
-    return "\n".join(lines) + trailing
+        if found is None:
+            raise PatchHunkError(
+                f"{label}: the line '@@ {anchor}' was not found. After '@@', copy one "
+                "whole line of the file that comes before the change, or use a bare "
+                "'@@'."
+            )
+        start = found + 1
+    # The hunk may repeat its anchor as the first context line. Earlier hunks
+    # have already used the lines before the cursor.
+    start = max(start - 1, cursor)
+
+    last = len(texts) - len(old)
+    if hunk.end_of_file and last >= start and texts[last:] == old:
+        return last
+    matches = [
+        i
+        for i in range(start, last + 1)
+        if texts[i] == old[0] and texts[i : i + len(old)] == old
+    ]
+    if not matches:
+        raise PatchHunkError(
+            f"{label}: patch hunk context was not found"
+            + (f" from line {start + 1} on" if start else "")
+            + ". Read the file again and copy its lines exactly; hunks must follow "
+            "the order of the file."
+        )
+    if len(matches) > 1:
+        shown = ", ".join(str(i + 1) for i in matches[:5])
+        raise PatchHunkError(
+            f"{label}: patch hunk context matches {len(matches)} places (lines "
+            f"{shown}{', ...' if len(matches) > 5 else ''}). Add unchanged lines "
+            "around the change until it matches only one"
+            + ("." if hunk.anchors else ", or name an earlier line with '@@ <line>'.")
+        )
+    return matches[0]
+
+
+def _apply_hunks(original: str, hunks: list[_PatchHunk], path: str) -> str:
+    texts = original.splitlines()
+    lines = original.splitlines(keepends=True)
+    endings = [line[len(text) :] for line, text in zip(lines, texts)]
+    newline = max(("\n", "\r\n", "\r"), key=endings.count)
+    unterminated = bool(endings) and not endings[-1]
+    if unterminated:
+        lines[-1] += newline
+
+    updated: list[str] = []
+    appended: list[str] = []
+    cursor = 0
+    for number, hunk in enumerate(hunks, start=1):
+        old = [line[1:] for line in hunk.lines if line.startswith((" ", "-"))]
+        if not old:
+            appended.extend(
+                line[1:] + newline for line in hunk.lines if line.startswith("+")
+            )
+            continue
+        start = _locate_hunk(texts, hunk, old, cursor, f"{path}, hunk {number}")
+        updated.extend(lines[cursor:start])
+        cursor = start
+        for line in hunk.lines:
+            if line.startswith("+"):
+                updated.append(line[1:] + newline)
+            elif line.startswith((" ", "-")):
+                if line.startswith(" "):
+                    updated.append(lines[cursor])
+                cursor += 1
+    updated.extend(lines[cursor:])
+    updated.extend(appended)
+    if unterminated and updated:
+        updated[-1] = updated[-1].splitlines()[0]
+    return "".join(updated)
