@@ -507,6 +507,45 @@ class FileSystemTools:
             result=result,
         )
 
+    async def _validate_patch(
+        self, operations: list[dict[str, Any]], invocation: ToolInvocation
+    ) -> None:
+        """Dry-run the patch; stores each update's new text in its operation."""
+
+        view: dict[str, str | None] = {}
+
+        async def current(path: str) -> str | None:
+            if path not in view:
+                view[path] = (
+                    await self.runtime.read_text(path, invocation)
+                    if await self.runtime.exists(path, invocation)
+                    else None
+                )
+            return view[path]
+
+        for operation in operations:
+            source = self.runtime.virtual_path(operation["path"])
+            action = operation["action"]
+            if action == "add":
+                if await current(source) is not None:
+                    raise FileExistsError(operation["path"])
+                view[source] = operation["content"]
+            elif action == "delete":
+                view[source] = None
+            else:
+                original = await current(source)
+                if original is None:
+                    raise FileNotFoundError(operation["path"])
+                updated = _apply_hunks(original, operation["hunks"], operation["path"])
+                operation["updated"] = updated
+                if operation.get("move_to"):
+                    target = self.runtime.virtual_path(operation["move_to"])
+                    if target != source:
+                        view[source] = None
+                    view[target] = updated
+                else:
+                    view[source] = updated
+
     @tool(
         description="Apply a structured multi-file patch inside the workspace.",
         side_effect_level=SideEffectLevel.WRITE,
@@ -523,6 +562,13 @@ class FileSystemTools:
         snapshots: dict[str, bytes | None] = {}
         changes: list[dict[str, Any]] = []
         async with self._patch_lock:
+            try:
+                # Place every hunk against an in-memory view first: a refusal
+                # here happens before any write, so the workspace (modes,
+                # parent directories, concurrent edits) is untouched by us.
+                await self._validate_patch(operations, invocation)
+            except PatchHunkError as exc:
+                raise _known_not_applied(exc) from exc
             try:
                 for operation in operations:
                     source = self.runtime.virtual_path(operation["path"])
@@ -546,12 +592,7 @@ class FileSystemTools:
                     elif action == "delete":
                         await self.runtime.delete_file(operation["path"], invocation)
                     else:
-                        original = await self.runtime.read_text(
-                            operation["path"], invocation
-                        )
-                        updated = _apply_hunks(
-                            original, operation["hunks"], operation["path"]
-                        )
+                        updated = operation["updated"]
                         destination = operation.get("move_to") or operation["path"]
                         await self.runtime.write_text(destination, updated, invocation)
                         if target != source:
@@ -572,10 +613,8 @@ class FileSystemTools:
                             await self.runtime.delete_file(path, invocation)
                     else:
                         await self.runtime.write_bytes(path, content, invocation)
-                if isinstance(exc, PatchHunkError):
-                    # Every touched path was restored above, so the model can
-                    # correct the patch instead of reconciling an unknown write.
-                    raise _known_not_applied(exc) from exc
+                # Bytes are restored, but modes and created parent directories
+                # are not verified, so no not_applied receipt on this path.
                 raise
         return {
             "status": "success",
@@ -794,11 +833,7 @@ def _parse_patch(patch: str) -> list[dict[str, Any]]:
     return operations
 
 
-def _locate_hunk(
-    texts: list[str], hunk: _PatchHunk, old: list[str], cursor: int, label: str
-) -> int:
-    """Return the only line where the hunk fits, or explain what is unclear."""
-
+def _anchor_start(texts: list[str], hunk: _PatchHunk, label: str) -> int:
     start = 0
     for anchor in hunk.anchors:
         found = next(
@@ -811,6 +846,15 @@ def _locate_hunk(
                 "'@@'."
             )
         start = found + 1
+    return start
+
+
+def _locate_hunk(
+    texts: list[str], hunk: _PatchHunk, old: list[str], cursor: int, label: str
+) -> int:
+    """Return the only line where the hunk fits, or explain what is unclear."""
+
+    start = _anchor_start(texts, hunk, label)
     # The hunk may repeat its anchor as the first context line. Earlier hunks
     # have already used the lines before the cursor.
     start = max(start - 1, cursor)
@@ -856,6 +900,17 @@ def _apply_hunks(original: str, hunks: list[_PatchHunk], path: str) -> str:
     for number, hunk in enumerate(hunks, start=1):
         old = [line[1:] for line in hunk.lines if line.startswith((" ", "-"))]
         if not old:
+            if hunk.anchors:
+                # Without context lines the anchor cannot say where the text
+                # goes (it used to be ignored, so additions landed in the
+                # wrong class); a bare '@@' keeps the append behaviour.
+                _anchor_start(texts, hunk, f"{path}, hunk {number}")
+                raise PatchHunkError(
+                    f"{path}, hunk {number}: additions under '@@ {hunk.anchors[-1]}' "
+                    "need an unchanged context line to say where they go. Include "
+                    "the neighbouring line(s) with a leading space, or use a bare "
+                    "'@@' to append at the end of the file."
+                )
             appended.extend(
                 line[1:] + newline for line in hunk.lines if line.startswith("+")
             )

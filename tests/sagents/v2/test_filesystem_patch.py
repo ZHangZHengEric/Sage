@@ -345,3 +345,76 @@ async def test_apply_patch_refusal_rolls_back_and_reports_not_applied() -> None:
             assert await plugin.runtime.read_text(path, invocation) == content
     finally:
         await plugin.runtime.release_run("run_1")
+
+
+TWO_CLASSES = "class A:\n    pass\nclass B:\n    pass\n"
+
+
+@pytest.mark.parametrize(
+    ("anchor", "message"),
+    [
+        pytest.param("class A:", r"hunk 1: .*need an unchanged context line", id="existing-anchor"),
+        pytest.param("class C:", r"'@@ class C:' was not found", id="missing-anchor"),
+    ],
+)
+def test_apply_hunks_refuses_additions_under_a_named_anchor(
+    anchor: str, message: str
+) -> None:
+    # An addition-only hunk has no context to place it; the old code ignored
+    # the anchor and appended, which put "@@ class A:" additions inside B.
+    with pytest.raises(PatchHunkError, match=message):
+        apply_update(TWO_CLASSES, f"@@ {anchor}\n+    method = 1")
+
+
+def test_apply_hunks_still_appends_additions_under_a_bare_hunk_marker() -> None:
+    assert apply_update(TWO_CLASSES, "@@\n+x = 1") == TWO_CLASSES + "x = 1\n"
+
+
+@pytest.mark.asyncio
+async def test_apply_patch_validates_every_hunk_before_touching_the_workspace() -> None:
+    plugin = await ephemeral_plugin_for(
+        FileSystemPolicy(allowed_operations=frozenset(FileOperation))
+    )
+    try:
+        for index, (path, content) in enumerate(
+            {"tool.sh": "#!/bin/sh\n", "second.txt": "same\nsame\n"}.items(), start=1
+        ):
+            await plugin.executor.execute(
+                call("file_write", {"file_path": path, "content": content}, index=index),
+                CONTEXT,
+            )
+        mutations: list[str] = []
+        for name in ("write_bytes", "write_text", "delete_file"):
+            real = getattr(plugin.runtime, name)
+
+            async def spy(*args, _real=real, _name=name, **kwargs):
+                mutations.append(_name)
+                return await _real(*args, **kwargs)
+
+            setattr(plugin.runtime, name, spy)
+        patch_call = call(
+            "apply_patch",
+            {
+                "patch": (
+                    "*** Begin Patch\n"
+                    "*** Delete File: tool.sh\n"
+                    "*** Add File: nested/dir/new.txt\n"
+                    "+new\n"
+                    "*** Update File: second.txt\n"
+                    "@@\n"
+                    "-same\n"
+                    "+changed\n"
+                    "*** End Patch"
+                )
+            },
+            index=3,
+        )
+        with pytest.raises(SageV2Error, match=r"second\.txt, hunk 1") as caught:
+            await plugin.executor.execute(patch_call, CONTEXT)
+        assert caught.value.info.metadata["side_effect_state"] == "not_applied"
+        assert mutations == []
+        invocation = ToolInvocation(patch_call, CONTEXT)
+        assert await plugin.runtime.exists("tool.sh", invocation)
+        assert not await plugin.runtime.exists("nested", invocation)
+    finally:
+        await plugin.runtime.release_run("run_1")
