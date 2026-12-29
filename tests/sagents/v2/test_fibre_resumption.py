@@ -80,7 +80,8 @@ async def test_paged_result_artifacts_and_untrusted_notice():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("outcome", ["succeeded", "unknown", "failed"])
-async def test_delivery_write_barrier_uses_source_and_worker_receipts(outcome):
+@pytest.mark.parametrize("prior", ["worker", "interrupted-report"])
+async def test_delivery_write_barrier_uses_source_and_worker_receipts(outcome, prior):
     def event(state):
         return SimpleNamespace(
             type="tool.call." + state,
@@ -93,8 +94,20 @@ async def test_delivery_write_barrier_uses_source_and_worker_receipts(outcome):
             ),
         )
 
-    async def events(run_id):
-        return (event("proposed"), event(outcome)) if run_id == "worker" else ()
+    async def events(run_id, **kwargs):
+        if "after_sequence" in kwargs:
+            if run_id == "worker":
+                return (SimpleNamespace(type="run.completed"), SimpleNamespace(type="sandbox.released"))
+            return (SimpleNamespace(type="run.cancelled",
+                                    data=SimpleNamespace(reason="interrupted_by_user_message")),
+                    SimpleNamespace(type="sandbox.released"))
+        return (event("proposed"), event(outcome)) if run_id == prior else ()
+
+    async def find_report(session_id, key, context):
+        if prior == "worker" or key != "background-delivery:worker:1":
+            return None
+        return (SimpleNamespace(run_id=prior, state=RunState.CANCELLED, revision=2, last_run_sequence=3),
+                SimpleNamespace(background_delivery_of="worker"))
 
     store = SimpleNamespace(
         get_start_command=AsyncMock(
@@ -104,8 +117,11 @@ async def test_delivery_write_barrier_uses_source_and_worker_receipts(outcome):
             )
         ),
         get_run=AsyncMock(
-            return_value=SimpleNamespace(session_id="session", state=RunState.COMPLETED)
+            return_value=SimpleNamespace(session_id="session", state=RunState.COMPLETED, run_id="worker", revision=2, last_run_sequence=3)
         ),
+        get_run_context=AsyncMock(),
+        find_start_run=find_report,
+        authorize_session_actor=AsyncMock(),
         managed_session_heads=AsyncMock(return_value=()),
         read_events=events,
     )

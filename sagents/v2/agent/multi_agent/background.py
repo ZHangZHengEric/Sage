@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from dataclasses import dataclass
 from hashlib import sha256
 from html import escape
 
@@ -12,6 +13,7 @@ from sagents.v2.model.delivery_text import clean_delivery_text
 
 from sagents.v2.contracts.commands import (
     BACKGROUND_NEXT_TURN,
+    INTERRUPTED_BY_USER_MESSAGE,
     CancelRun,
     InputItem,
     StartRun,
@@ -30,7 +32,7 @@ from sagents.v2.contracts.items import (
     AudioBlock, FileBlock, ImageBlock, ItemStatus, MessageItemData, ResourceRefBlock,
     TextBlock, ToolResultItemData, Visibility,
 )
-from sagents.v2.contracts.run_state import RunState, TERMINAL_RUN_STATES
+from sagents.v2.contracts.run_state import RunSnapshot, RunState, TERMINAL_RUN_STATES
 from sagents.v2.runtime.observability.logs import get_logger
 from sagents.v2.runtime.session.access import AuthorizedSessionAccess
 
@@ -161,6 +163,72 @@ class BackgroundTaskReply(StrictModel):
     payload: dict = Field(default_factory=dict)
 
 
+async def _outcome_boundary(access, run, context):
+    """Resource cleanup can advance the Run revision after its outcome.
+
+    Each resource commit appends one sandbox event. Walk only this suffix so
+    a release cannot hide a cancellation or change a worker result's identity.
+    """
+    end = run.last_run_sequence
+    revision = run.revision
+    while end:
+        start = max(0, end - 16)
+        events = await access.read_events(run.run_id, context, after_sequence=start, limit=end - start)
+        for event in reversed(events):
+            if not event.type.startswith("sandbox."):
+                interrupted = event.type == "run.cancelled" and event.data.reason == INTERRUPTED_BY_USER_MESSAGE
+                return revision, interrupted
+            revision -= 1
+        end = start
+    return run.revision, False
+
+
+@dataclass(frozen=True)
+class DeliveryHistory:
+    key: str
+    runs: tuple[RunSnapshot, ...]
+    failures: int
+    interrupted: bool
+
+    @property
+    def next_key(self):
+        return self.key if not self.runs else f"{self.key}:retry:{len(self.runs) + 1}"
+
+
+async def delivery_history(access, run, session_id, context):
+    """Resolve prior reports from durable receipts. User interrupts cost no provider retries."""
+    revision, _ = await _outcome_boundary(access, run, context)
+    # Older versions could admit the first report during or after cleanup.
+    # Reuse that receipt if present. New reports use the outcome revision.
+    for candidate in range(revision, run.revision + 1):
+        prefix = f"background-delivery:{run.run_id}:{candidate}"
+        found = await access.find_start_run(session_id, prefix, context)
+        if found is not None:
+            break
+    else:
+        return DeliveryHistory(f"background-delivery:{run.run_id}:{revision}", (), 0, False)
+
+    history = []
+    failures = 0
+    interrupted = False
+    while found is not None:
+        delivery, command = found
+        if command.background_delivery_of != run.run_id:
+            raise ValueError("Invalid background delivery receipt")
+        history.append(delivery)
+        interrupted = False
+        if delivery.state == RunState.CANCELLED:
+            _, interrupted = await _outcome_boundary(access, delivery, context)
+        if delivery.state == RunState.FAILED:
+            failures += 1
+            if failures >= MAX_DELIVERY_ATTEMPTS:
+                break
+        elif not interrupted:
+            break
+        found = await access.find_start_run(session_id, f"{prefix}:retry:{len(history) + 1}", context)
+    return DeliveryHistory(prefix, tuple(history), failures, interrupted)
+
+
 class BackgroundTasks:
     def __init__(self, runtime, *, enqueue=None):
         self.runtime = runtime
@@ -231,7 +299,7 @@ class BackgroundTasks:
         )
 
     async def _detail(
-        self, run, command, origin_session_id, context, *, include_result=False
+        self, run, command, origin_session_id, context, *, include_result=False, history=None
     ):
         summary = ""
         result_text = ""
@@ -331,22 +399,26 @@ class BackgroundTasks:
             run.state in {RunState.COMPLETED, RunState.FAILED}
             or interaction is not None
         ):
-            delivery, delivery_attempt = await self._latest_delivery(run, origin_session_id, context)
-            if delivery is not None:
-                delivered = delivery[0]
+            if history is None:
+                history = await delivery_history(self.access, run, origin_session_id, context)
+            delivery_attempt = len(history.runs)
+            if history.runs:
+                delivered = history.runs[-1]
                 delivery_run_id = delivered.run_id
                 delivery_state = delivered.state.value
                 if delivered.state in TERMINAL_RUN_STATES:
                     delivery_finished = True
                     # Older clients cached a synthetic chat message at this key.
-                    hidden_delivery_message_ids.append(self._delivery_key(run))
+                    hidden_delivery_message_ids.append(history.key)
                     result = await self.store.get_run_result(delivered.run_id)
                     final_id = delivery_message_id(result)
                     if final_id:
                         delivery_state = "delivered"
                     elif delivered.state == RunState.COMPLETED:
                         delivery_state = "no_answer"
-                    elif delivery_attempt < MAX_DELIVERY_ATTEMPTS and _delivery_retryable(result):
+                    elif (history.interrupted
+                          or (history.failures < MAX_DELIVERY_ATTEMPTS and _delivery_retryable(result))):
+                        delivery_finished = False
                         delivery_state = "retry_pending"
                     if result is not None:
                         for item in result.final_items:
@@ -568,26 +640,29 @@ class BackgroundTasks:
                 return
             terminal = run.state in TERMINAL_RUN_STATES
             if origin.state == RunState.CANCELLED:
-                await self.store.mark_background_delivery_settled(session_id)
-                return
-            delivery, attempt = await self._latest_delivery(run, origin.session_id, context)
-            if delivery is not None:
-                delivered = delivery[0]
+                _, interrupted = await _outcome_boundary(self.access, origin, context)
+                if not interrupted:
+                    await self.store.mark_background_delivery_settled(session_id)
+                    return
+            history = await delivery_history(self.access, run, origin.session_id, context)
+            if history.runs:
+                delivered = history.runs[-1]
                 if delivered.state not in TERMINAL_RUN_STATES:
                     return
-                result = await self.store.get_run_result(delivered.run_id)
-                if result is None:
-                    return
-                if attempt >= MAX_DELIVERY_ATTEMPTS or not _delivery_retryable(result):
-                    if terminal:
-                        await self.store.mark_background_delivery_settled(session_id)
-                    return
-            key = self._delivery_key(run, attempt + 1)
+                if not history.interrupted:
+                    result = await self.store.get_run_result(delivered.run_id)
+                    if result is None:
+                        return
+                    if history.failures >= MAX_DELIVERY_ATTEMPTS or not _delivery_retryable(result):
+                        if terminal:
+                            await self.store.mark_background_delivery_settled(session_id)
+                        return
+            key = history.next_key
             if (
                 await self.access.get_session(origin.session_id, context)
             ).active_serial_run_id:
                 return
-            task = await self._detail(run, command, origin.session_id, context, include_result=True)
+            task = await self._detail(run, command, origin.session_id, context, include_result=True, history=history)
             if not terminal and task["interaction"] is None:
                 return
             root = source
@@ -638,21 +713,3 @@ class BackgroundTasks:
             )
             # Admission only. The scanner observes terminal delivery on a later pass.
             return
-
-    async def _latest_delivery(self, run, origin_session_id, context):
-        last = None
-        for attempt in range(1, MAX_DELIVERY_ATTEMPTS + 1):
-            found = await self.access.find_start_run(
-                origin_session_id, self._delivery_key(run, attempt), context
-            )
-            if found is None:
-                return last, attempt - 1
-            last = found
-            if found[0].state != RunState.FAILED:
-                return last, attempt
-        return last, MAX_DELIVERY_ATTEMPTS
-
-    @staticmethod
-    def _delivery_key(run, attempt=1):
-        key = f"background-delivery:{run.run_id}:{run.revision}"
-        return key if attempt == 1 else f"{key}:retry:{attempt}"

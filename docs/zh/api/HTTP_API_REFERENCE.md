@@ -115,6 +115,18 @@ curl "$SAGE_URL/api/agents/$AGENT_ID/runs/existing-thread/new-run" \
 | 422 | agent_profile_incompatible | 检查入口、模式及后台开关 |
 | 422 | agent_profile_invalid | 移除执行覆盖和嵌套选择字段，只在顶层传名称 |
 
+## 让新消息打断当前 Run
+
+向 `POST /api/agents/{agent_id}/runs` 发送新消息时，可在顶层传布尔值 `interruptExisting`（也接受 `interrupt_existing`，二选一）。默认关闭。Python SDK 可调用 `await agent.start_run(command, context, interrupt_existing=True)`。无需先查询当前 Run ID。
+
+```json
+{"threadId":"existing-thread","runId":"question-2","interruptExisting":true,"messages":[{"id":"msg-2","role":"user","content":"17 加 26，只回复数字。"}]}
+```
+
+同一串行会话内，Sage 校验请求和幂等键后，一次提交旧 Run 的取消和新 Run 的接纳。没有活跃 Run 时正常创建。每条新消息使用新 `runId`，重连使用原请求和原 `runId`，不会打断后续对话。已发出的外部操作可能仍然生效，打断不能撤销它们。
+
+如果打断了 Fibre 汇报，已完成的子任务结果仍待交付。会话空闲后主 Agent 按原授权重新汇报，不重新执行子任务。继续订阅同一个 `messages/stream`，通过 `origin_run_id` 关联原请求，通过 `event_id` 去重。显式取消汇报或停止子任务不会触发这种补发。
+
 ## 跨 Run 订阅会话消息
 
 使用具有 `a2a:read` 权限的 Agent API Key、唯一的 `SAGE-TENANT-ID` 和现有会话的 `threadId`。原 Run 的 SSE 仍按原协议结束。下面的订阅在 Run 暂停和结束后保持连接，接收同一会话的后续主 Agent 回复。Fibre 会等串行会话可写后创建汇报 Run。等待审批期间订阅不会自动批准或恢复任务。

@@ -38,9 +38,9 @@ class ApplicationAgentRuntime:
             return getattr(self._catalog.process_runtime, name)
         raise AttributeError(name)
 
-    async def start_run(self, command, context):
+    async def start_run(self, command, context, *, interrupt_existing: bool = False):
         async with self._catalog.pin(self._revision) as agent:
-            return await self._catalog.implementation(agent).runtime.start_run(command, context)
+            return await self._catalog.implementation(agent).runtime.start_run(command, context, interrupt_existing=interrupt_existing)
 
     async def stream(self, command, context):
         async with self._catalog.pin(self._revision) as agent:
@@ -74,8 +74,8 @@ class ApplicationAgent(SAgent):
         async with self._catalog.pin(self._revision) as agent:
             return await getattr(self._catalog.implementation(agent), method)(*args, **kwargs)
 
-    async def start_run(self, command, context):
-        return await self._invoke("start_run", command, context)
+    async def start_run(self, command, context, *, interrupt_existing: bool = False):
+        return await self._invoke("start_run", command, context, interrupt_existing=interrupt_existing)
 
     async def run_stream(self, command, context):
         return await self._invoke("run_stream", command, context)

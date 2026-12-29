@@ -97,7 +97,7 @@ class HarnessRuntime:
                 run.session_id, "execution.binding", run.run_id, binding.diagnostics,
             )
 
-    async def start_run(self, command: StartRun, context: RequestContext) -> RunHandle:
+    async def start_run(self, command: StartRun, context: RequestContext, *, interrupt_existing: bool = False) -> RunHandle:
         """Accept a Run request; execution is started separately by a driver."""
 
         from sagents.v2.memory.identity import MEMORY_ENGINE_KEY, bind_memory_identity
@@ -131,6 +131,7 @@ class HarnessRuntime:
             ))
         if self.run_admission is not None:
             command = await self.run_admission(command, context, parent_command=parent_command)
+        command = command.with_interrupt(interrupt_existing)
         result = await self.session_store.create_run(command, context)
         return result.handle
 

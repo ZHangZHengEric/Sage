@@ -33,6 +33,7 @@ from sagents.v2.contracts.checkpoint import (
 )
 from sagents.v2.contracts.commands import (
     BACKGROUND_NEXT_TURN,
+    INTERRUPTED_BY_USER_MESSAGE,
     ReplyInteraction,
     ResumeRun,
     StartRun,
@@ -329,7 +330,10 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
         )
 
     @asynccontextmanager
-    async def _session_operation(self, *session_ids: str, run_id: str | None = None, scoped_run: bool = False):
+    async def _session_operation(
+        self, *session_ids: str, run_id: str | None = None, scoped_run: bool = False,
+        interrupt_existing: bool = False,
+    ):
         """Serialize one or more aggregates without blocking unrelated I/O."""
 
         ordered = tuple(sorted(set(session_ids)))
@@ -347,6 +351,11 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                 acquired.append(lock)
             for session_id in ordered:
                 await self._prepare_session_access(session_id)
+            if interrupt_existing and ordered[0] in self._sessions:
+                run_id = self._sessions[ordered[0]].active_serial_run_id
+                if run_id is not None:
+                    # Both Runs must share one rollback boundary and storage delta.
+                    scoped_run = False
             if run_id is not None and getattr(self, "_deferred_run_events", None):
                 await self._prepare_run_event_access_locked(ordered[0], run_id)
             undos = (
@@ -1387,6 +1396,14 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
         Items, and `run.accepted`/`run.queued` must become visible together.
         """
 
+        interrupt = command.interrupt_existing
+        if interrupt:
+            if (command.session_concurrency_mode != SessionConcurrencyMode.SERIAL
+                    or command.parent_run_id or command.background_of_run_id
+                    or command.background_delivery_of or command.continuation_of_run_id
+                    or not any(item.role == "user" and item.content for item in command.input)):
+                raise self._conflict("run.invalid_interrupt", "Only a new serial user message can interrupt a Run")
+            command = command.model_copy(update={"interrupt_existing": False})
         idempotency_scope = (
             context.actor.tenant_id,
             context.actor.principal_type,
@@ -1427,12 +1444,15 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                 and command.session_concurrency_mode == SessionConcurrencyMode.SERIAL
                 and origin is None
             )
-            async with self._session_operation(*lock_session_ids, scoped_run=scoped):
+            async with self._session_operation(
+                *lock_session_ids, scoped_run=scoped, interrupt_existing=interrupt,
+            ):
                 return await self._create_run_locked(
                     command,
                     context,
                     idempotency_scope=idempotency_scope,
                     planned_session_id=planned_session_id,
+                    interrupt_existing=interrupt,
                 )
 
     async def _create_run_locked(
@@ -1442,6 +1462,7 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
         *,
         idempotency_scope: tuple[str | None, PrincipalType, str, str],
         planned_session_id: str,
+        interrupt_existing: bool,
     ) -> RunCreationResult:
         # Keep the existing atomic state-machine body grouped while the outer
         # per-Session guard owns durability and rollback.
@@ -1573,6 +1594,7 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                     "session.revision_conflict",
                     f"expected session revision {base_revision}, current {session.revision}",
                 )
+            interrupted = None
             if command.session_concurrency_mode == SessionConcurrencyMode.SERIAL:
                 # Serial mode is both revision-strict and single-writer. A
                 # suspended Run still owns the Session because it may resume.
@@ -1581,10 +1603,12 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                     active is not None
                     and self._runs[active].state not in TERMINAL_RUN_STATES
                 ):
-                    raise self._conflict(
-                        "session.serial_run_active",
-                        f"session {session_id} already has active serial run {active}",
-                    )
+                    if not interrupt_existing:
+                        raise self._conflict(
+                            "session.serial_run_active",
+                            f"session {session_id} already has active serial run {active}",
+                        )
+                    interrupted = self._runs[active]
 
             base_sequence = (
                 fork_base_sequence
@@ -1603,8 +1627,19 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                 undo = self._remember_run_mutation_locked(session, run_id, None)
                 undo.record("start_idempotency", self._start_idempotency, idempotency_scope)
                 undo.record("start_idempotency_digests", self._start_idempotency_digests, idempotency_scope)
-            session.revision += 1
-            session.updated_at = now
+            cancelled = None
+            if interrupted is not None:
+                # One Session revision covers both event groups. The old driver's
+                # Run revision is fenced before the new owner becomes visible.
+                cancelled = self._stage_transition_locked(
+                    interrupted, RunState.CANCELLED, context,
+                    (EventDraft(type="run.cancelled", data=RunEventData(
+                        state="cancelled", reason=INTERRUPTED_BY_USER_MESSAGE,
+                    )),),
+                )
+            else:
+                session.revision += 1
+                session.updated_at = now
             row = _RunRow(
                 session_id=session_id,
                 run_id=run_id,
@@ -1685,6 +1720,8 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                 command.model_dump(mode="json")
             )
             await self._settle_storage(self._commit_storage_locked(session_id))
+            if cancelled is not None:
+                self._fanout_locked(cancelled.run.run_id, cancelled.events)
             self._fanout_locked(run_id, events)
             return RunCreationResult(handle=self._handle(row), events=events)
 
@@ -2073,7 +2110,6 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                 )):
                 raise self._conflict("background.instructions_pending", "Apply queued task instructions before completing")
 
-            session = self._sessions[row.session_id]
             if suspension is not None and suspension.run_id != run_id:
                 raise ValueError("suspension.run_id must match run_id")
             if checkpoint is not None and (
@@ -2093,135 +2129,149 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                         "suspension must reference the committed interaction"
                     )
 
-            if new_state in {RunState.CANCELLED, RunState.FAILED}:
-                # A terminal Run cannot keep an answerable pause/approval.
-                # Persist closure with the terminal transition, not in a
-                # separate command that could race a late interaction reply.
-                pending_suspension = self._suspensions.get(row.suspension_id)
-                if pending_suspension is not None and suspension is None:
-                    suspension = pending_suspension.model_copy(update={
-                        "status": SuspensionStatus.CANCELLED,
-                        "expected_revision": pending_suspension.expected_revision + 1,
-                    })
-                    pending_interaction = self._interactions.get(pending_suspension.interaction_id)
-                    if pending_interaction is not None and pending_interaction.status == InteractionStatus.PENDING and interaction is None:
-                        interaction = pending_interaction.model_copy(update={
-                            "status": InteractionStatus.CANCELLED,
-                            "expected_revision": pending_interaction.expected_revision + 1,
-                        })
-                        drafts = (EventDraft(
-                            type="interaction.cancelled",
-                            data=InteractionEventData(
-                                interaction_id=interaction.interaction_id,
-                                interaction_type=interaction.interaction_type.value,
-                                state="cancelled",
-                                revision=interaction.expected_revision,
-                            ),
-                        ), *drafts)
-                drafts = self._interrupted_item_drafts_locked(row, new_state) + drafts
-            rejected_steers, rejection_drafts = self._prepare_steer_rejections_locked(
-                row, new_state, drafts
-            )
-            drafts = rejection_drafts + drafts
-            # Inbox appends advance event sequences without fencing the driver.
-            # Bind checkpoints to their actual position in this atomic commit.
-            if checkpoint is not None and checkpoint.state.get("execution_checkpoint") is True:
-                for offset, draft in enumerate(drafts, 1):
-                    if (draft.type == "checkpoint.committed"
-                            and isinstance(draft.data, CheckpointEventData)
-                            and draft.data.checkpoint_id == checkpoint.checkpoint_id):
-                        sequence = row.last_run_sequence + offset
-                        if (suspension is not None
-                                and suspension.checkpoint_id == checkpoint.checkpoint_id):
-                            suspension = suspension.model_copy(update={"checkpoint_sequence": sequence})
-                        checkpoint = checkpoint.model_copy(update={"run_sequence": sequence})
-                        checkpoint_draft = replace(
-                            draft, data=draft.data.model_copy(update={"run_sequence": sequence})
-                        )
-                        drafts = tuple(
-                            checkpoint_draft
-                            if index == offset - 1 else value
-                            for index, value in enumerate(drafts)
-                        )
-                        break
-            events = self._prepare_events_locked(
-                row,
-                session,
-                drafts,
-                context.actor,
-                context.trace.correlation_id,
-            )
-            undo = None
-            if self._uses_scoped_run_deltas:
-                undo = self._remember_run_mutation_locked(session, run_id, row)
-                undo.record("command_results", self._command_results, command_key)
-                undo.record("command_digests", self._command_digests, command_key)
-                if suspension is not None:
-                    undo.record("suspensions", self._suspensions, suspension.suspension_id)
-                if checkpoint is not None:
-                    undo.record("checkpoints", self._checkpoints, checkpoint.checkpoint_id)
-                if interaction is not None:
-                    undo.record("interactions", self._interactions, interaction.interaction_id)
-                if rejected_steers:
-                    undo.record("steer_inbox", self._steer_inbox, run_id)
-            now = self._clock()
-            row.state = new_state
-            # A successful commit advances both Run and Session revisions even
-            # when the state enum is unchanged, because canonical facts changed.
-            row.revision += 1
-            row.updated_at = now
-            session.revision += 1
-            session.updated_at = now
-            if suspension is not None:
-                self._suspensions[suspension.suspension_id] = suspension
-                if suspension.status in {
-                    SuspensionStatus.RESOLVED,
-                    SuspensionStatus.CANCELLED,
-                } or new_state not in {
-                    RunState.SUSPENDED,
-                    RunState.SUSPEND_REQUESTED,
-                    RunState.RESUMING,
-                }:
-                    row.suspension_id = None
-                else:
-                    row.suspension_id = suspension.suspension_id
-            elif new_state not in {RunState.SUSPENDED, RunState.SUSPEND_REQUESTED}:
-                row.suspension_id = None
-            if checkpoint is not None:
-                self._checkpoints[checkpoint.checkpoint_id] = checkpoint
-                row.checkpoint_id = checkpoint.checkpoint_id
-            if new_state == RunState.COMPLETED:
-                row.checkpoint_id = None
-            if checkpoint is not None or new_state == RunState.COMPLETED:
-                # Checkpoints are recovery state; canonical events retain history.
-                # Prune in this CAS so rollback and delta replay include deletions.
-                self._prune_session_checkpoints_locked(
-                    row.session_id,
-                    completed_run_id=run_id if new_state == RunState.COMPLETED else None,
-                    undo=undo,
-                )
-            if interaction is not None:
-                self._interactions[interaction.interaction_id] = interaction
-            if rejected_steers:
-                self._steer_inbox[run_id] = [
-                    rejected_steers.get(entry.steer_id, entry)
-                    for entry in self._steer_inbox[run_id]
-                ]
-
-            self._persist_events_locked(row, session, events)
-            if new_state in TERMINAL_RUN_STATES:
-                if session.active_serial_run_id == run_id:
-                    session.active_serial_run_id = None
-            result = CommitResult(
-                run=self._run_snapshot(row),
-                session=self._session_snapshot(session),
-                events=events,
+            result = self._stage_transition_locked(
+                row, new_state, context, drafts, command_key=command_key,
+                suspension=suspension, checkpoint=checkpoint, interaction=interaction,
             )
             self._command_results[command_key] = result
             self._command_digests[command_key] = command_digest
             await self._settle_storage(self._commit_storage_locked(row.session_id))
-            self._fanout_locked(run_id, events)
+            self._fanout_locked(run_id, result.events)
             return result
+
+    def _stage_transition_locked(
+        self, row: _RunRow, new_state: RunState, context: RequestContext,
+        drafts: tuple[EventDraft, ...], *, command_key: tuple[str, str] | None = None,
+        suspension: Suspension | None = None, checkpoint: Checkpoint | None = None,
+        interaction: InteractionRequest | None = None,
+    ) -> CommitResult:
+        """Apply a validated transition. The caller owns durability and fanout."""
+        run_id = row.run_id
+        session = self._sessions[row.session_id]
+        if new_state in {RunState.CANCELLED, RunState.FAILED}:
+            # A terminal Run cannot keep an answerable pause/approval.
+            # Persist closure with the terminal transition, not in a
+            # separate command that could race a late interaction reply.
+            pending_suspension = self._suspensions.get(row.suspension_id)
+            if pending_suspension is not None and suspension is None:
+                suspension = pending_suspension.model_copy(update={
+                    "status": SuspensionStatus.CANCELLED,
+                    "expected_revision": pending_suspension.expected_revision + 1,
+                })
+                pending_interaction = self._interactions.get(pending_suspension.interaction_id)
+                if pending_interaction is not None and pending_interaction.status == InteractionStatus.PENDING and interaction is None:
+                    interaction = pending_interaction.model_copy(update={
+                        "status": InteractionStatus.CANCELLED,
+                        "expected_revision": pending_interaction.expected_revision + 1,
+                    })
+                    drafts = (EventDraft(
+                        type="interaction.cancelled",
+                        data=InteractionEventData(
+                            interaction_id=interaction.interaction_id,
+                            interaction_type=interaction.interaction_type.value,
+                            state="cancelled",
+                            revision=interaction.expected_revision,
+                        ),
+                    ), *drafts)
+            drafts = self._interrupted_item_drafts_locked(row, new_state) + drafts
+        rejected_steers, rejection_drafts = self._prepare_steer_rejections_locked(
+            row, new_state, drafts
+        )
+        drafts = rejection_drafts + drafts
+        # Inbox appends advance event sequences without fencing the driver.
+        # Bind checkpoints to their actual position in this atomic commit.
+        if checkpoint is not None and checkpoint.state.get("execution_checkpoint") is True:
+            for offset, draft in enumerate(drafts, 1):
+                if (draft.type == "checkpoint.committed"
+                        and isinstance(draft.data, CheckpointEventData)
+                        and draft.data.checkpoint_id == checkpoint.checkpoint_id):
+                    sequence = row.last_run_sequence + offset
+                    if (suspension is not None
+                            and suspension.checkpoint_id == checkpoint.checkpoint_id):
+                        suspension = suspension.model_copy(update={"checkpoint_sequence": sequence})
+                    checkpoint = checkpoint.model_copy(update={"run_sequence": sequence})
+                    checkpoint_draft = replace(
+                        draft, data=draft.data.model_copy(update={"run_sequence": sequence})
+                    )
+                    drafts = tuple(
+                        checkpoint_draft
+                        if index == offset - 1 else value
+                        for index, value in enumerate(drafts)
+                    )
+                    break
+        events = self._prepare_events_locked(
+            row,
+            session,
+            drafts,
+            context.actor,
+            context.trace.correlation_id,
+        )
+        undo = None
+        if self._uses_scoped_run_deltas and command_key is not None:
+            undo = self._remember_run_mutation_locked(session, run_id, row)
+            undo.record("command_results", self._command_results, command_key)
+            undo.record("command_digests", self._command_digests, command_key)
+            if suspension is not None:
+                undo.record("suspensions", self._suspensions, suspension.suspension_id)
+            if checkpoint is not None:
+                undo.record("checkpoints", self._checkpoints, checkpoint.checkpoint_id)
+            if interaction is not None:
+                undo.record("interactions", self._interactions, interaction.interaction_id)
+            if rejected_steers:
+                undo.record("steer_inbox", self._steer_inbox, run_id)
+        now = self._clock()
+        row.state = new_state
+        # A successful commit advances both Run and Session revisions even
+        # when the state enum is unchanged, because canonical facts changed.
+        row.revision += 1
+        row.updated_at = now
+        session.revision += 1
+        session.updated_at = now
+        if suspension is not None:
+            self._suspensions[suspension.suspension_id] = suspension
+            if suspension.status in {
+                SuspensionStatus.RESOLVED,
+                SuspensionStatus.CANCELLED,
+            } or new_state not in {
+                RunState.SUSPENDED,
+                RunState.SUSPEND_REQUESTED,
+                RunState.RESUMING,
+            }:
+                row.suspension_id = None
+            else:
+                row.suspension_id = suspension.suspension_id
+        elif new_state not in {RunState.SUSPENDED, RunState.SUSPEND_REQUESTED}:
+            row.suspension_id = None
+        if checkpoint is not None:
+            self._checkpoints[checkpoint.checkpoint_id] = checkpoint
+            row.checkpoint_id = checkpoint.checkpoint_id
+        if new_state == RunState.COMPLETED:
+            row.checkpoint_id = None
+        if checkpoint is not None or new_state == RunState.COMPLETED:
+            # Checkpoints are recovery state; canonical events retain history.
+            # Prune in this CAS so rollback and delta replay include deletions.
+            self._prune_session_checkpoints_locked(
+                row.session_id,
+                completed_run_id=run_id if new_state == RunState.COMPLETED else None,
+                undo=undo,
+            )
+        if interaction is not None:
+            self._interactions[interaction.interaction_id] = interaction
+        if rejected_steers:
+            self._steer_inbox[run_id] = [
+                rejected_steers.get(entry.steer_id, entry)
+                for entry in self._steer_inbox[run_id]
+            ]
+
+        self._persist_events_locked(row, session, events)
+        if new_state in TERMINAL_RUN_STATES:
+            if session.active_serial_run_id == run_id:
+                session.active_serial_run_id = None
+        return CommitResult(
+            run=self._run_snapshot(row),
+            session=self._session_snapshot(session),
+            events=events,
+        )
 
     async def commit_model_stream_batch(
         self,

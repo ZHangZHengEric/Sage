@@ -422,3 +422,65 @@ async def test_sibling_deliveries_wait_for_chat_and_skip_cancelled_work():
     await tasks.settle_deliveries(submit)
     assert admissions.keys() == expected.keys()
     assert not await store.list_background_delivery_sessions()
+
+
+@pytest.mark.parametrize("interrupt_source", [False, True])
+async def test_repeated_chat_interrupts_do_not_exhaust_delivery_retries(interrupt_source):
+    from sagents.v2.agent.multi_agent.background import BackgroundTasks
+    from sagents.v2.runtime.kernel import HarnessRuntime
+
+    service, store, source, parent = await _parent()
+    context = service.context_for("owner")
+    runtime = HarnessRuntime(store)
+    child = (await store.create_run(source.model_copy(update={
+        "session_id": None, "background_of_run_id": parent, "idempotency_key": "stock-worker",
+        "config": source.config.model_copy(update={"metadata": {"task_name": "stock"}}),
+    }), context)).handle.run_id
+    await _commit(store, child, RunState.RUNNING)
+    await _commit(store, child, RunState.COMPLETED, _reply(child, "inventory-47-44-3"))
+    if interrupt_source:
+        user = await runtime.start_run(source.model_copy(update={"idempotency_key": "new"}),
+                                       context, interrupt_existing=True)
+        await _commit(store, user.run_id, RunState.COMPLETED)
+    else:
+        await _commit(store, parent, RunState.COMPLETED)
+    reports = []
+
+    async def submit(origin, delivery, actor):
+        assert origin == parent and delivery.background_delivery_of == child
+        assert delivery.config == source.config
+        assert "inventory-47-44-3" in delivery.input[0].content[0].text
+        reports.append((await store.create_run(delivery, actor)).handle.run_id)
+
+    async def cleanup(run_id, state):
+        from sagents.v2.contracts.events import SandboxEventData
+
+        await _commit(store, run_id, state, EventDraft(
+            type="sandbox.released", data=SandboxEventData(sandbox_id="sandbox", state="released"),
+        ))
+
+    for index in range(4):
+        tasks = BackgroundTasks(runtime)
+        await tasks.settle_deliveries(submit)
+        assert len(reports) == index + 1
+        await _commit(store, reports[-1], RunState.RUNNING, _reply(reports[-1], f"draft-{index}"))
+        user = await runtime.start_run(source.model_copy(update={"idempotency_key": f"new-{index}"}),
+                                       context, interrupt_existing=True)
+        if index == 0:
+            # Both resource releases can arrive after the corresponding outcome.
+            await cleanup(child, RunState.COMPLETED)
+            await cleanup(reports[-1], RunState.CANCELLED)
+        detail = await tasks.detail(child, context)
+        assert detail["delivery_state"] == "retry_pending" and not detail["delivery_finished"]
+        await tasks.settle_deliveries(submit)
+        assert len(reports) == index + 1
+        await _commit(store, user.run_id, RunState.COMPLETED, _reply(user.run_id, f"user-{index}"))
+    tasks = BackgroundTasks(runtime)
+    await tasks.settle_deliveries(submit)
+    await _commit(store, reports[-1], RunState.COMPLETED, _reply(reports[-1], "inventory"))
+    await tasks.settle_deliveries(submit)
+    assert len(reports) == 5
+    assert not await store.list_background_delivery_sessions()
+    feed = await session_messages.MessageFeed.open(service, "tenant", "agent", "work", 0)
+    messages = await feed.page()
+    assert [m["message_id"] for m in messages] == ["user-0", "user-1", "user-2", "user-3", "inventory"]

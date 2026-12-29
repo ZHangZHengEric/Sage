@@ -73,7 +73,7 @@ class RuntimePort(Protocol):
     session_store: SessionStore
 
     async def start_run(
-        self, command: StartRun, context: RequestContext
+        self, command: StartRun, context: RequestContext, *, interrupt_existing: bool = False
     ) -> RunHandle: ...
 
     async def stream(

@@ -115,6 +115,18 @@ Read `data.effectiveProfile` for the admitted `name`, `version`, `mode` and `bac
 | 422 | agent_profile_incompatible | Unsupported entrypoint or mode combination |
 | 422 | agent_profile_invalid | Invalid override or nested profile selector |
 
+## Interrupt the current Run with a new message
+
+On `POST /api/agents/{agent_id}/runs`, set the optional top-level boolean `interruptExisting` (or `interrupt_existing`, never both). It defaults to false. In Python, call `await agent.start_run(command, context, interrupt_existing=True)`. The caller does not need to look up the active Run ID.
+
+```json
+{"threadId":"existing-thread","runId":"question-2","interruptExisting":true,"messages":[{"id":"msg-2","role":"user","content":"17 加 26，只回复数字。"}]}
+```
+
+After request and idempotency checks, Sage cancels the active serial Run and accepts the replacement in one Session commit. An idle Session starts normally. Use a fresh `runId` for each new message. Reconnecting with the original request and `runId` leaves newer Runs alone. Interruption cannot undo external operations already dispatched.
+
+If a Fibre report is interrupted, the completed worker result remains pending. When the Session becomes available, the main Agent reports it under the original grants without rerunning the worker. Keep the same `messages/stream` subscription, correlate using `origin_run_id` and deduplicate by `event_id`. Explicitly cancelling the report or stopping the worker does not trigger this redelivery.
+
 ## Subscribe to Session messages across Runs
 
 Use an Agent API key with `a2a:read`, one `SAGE-TENANT-ID` and the existing Session's `threadId`. The original Run SSE retains its end conditions. This separate connection stays open across suspension and completion for later main Agent replies. Fibre waits for the serial Session to be available before starting a report Run. Subscriptions never approve or resume a waiting Run.

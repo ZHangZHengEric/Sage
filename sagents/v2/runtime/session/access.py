@@ -98,7 +98,7 @@ class AuthorizedSessionAccess:
 
         # Explicit revision callers retain the store's strict snapshot/CAS
         # contract; ordinary chat messages target the latest Session revision.
-        if (not command.session_id or command.parent_run_id
+        if (command.interrupt_existing or not command.session_id or command.parent_run_id
                 or command.base_session_revision is not None
                 or command.session_concurrency_mode != SessionConcurrencyMode.SERIAL
                 or not any(item.role == "user" for item in command.input)):

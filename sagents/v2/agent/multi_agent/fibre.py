@@ -12,22 +12,28 @@ async def delivery_write_barrier(
     """A delivery is a new Run, but permission to write is not permission to replay."""
     from sagents.v2.agent.autonomous_recovery import unresolved_effects
     from sagents.v2.contracts.events import ToolEventData
+    from sagents.v2.runtime.session.access import AuthorizedSessionAccess
 
     from sagents.v2.agent.multi_agent.background import (
         BACKGROUND_INVOCATION,
-        MAX_DELIVERY_ATTEMPTS,
-        BackgroundTasks,
+        delivery_history,
         task_lineage,
     )
 
     session_id = source_session_id or run.session_id
+    access = AuthorizedSessionAccess(store)
     chain = await task_lineage(store, worker_id, session_id)
     ids = dict.fromkeys([run.run_id])
     for worker, origin, _ in chain:
-        state = (await store.get_run(worker)).state
-        if state not in {RunState.COMPLETED, RunState.FAILED}:
+        worker_run = await store.get_run(worker)
+        if worker_run.state not in {RunState.COMPLETED, RunState.FAILED}:
             return "This task is no longer ready for follow-up. Respect cancellation or pending approval."
         ids[worker] = ids[origin] = None
+        # An interrupted report can already have performed work. Include its
+        # operation receipts even when the worker has no siblings.
+        actor = await store.get_run_context(origin)
+        history = await delivery_history(access, worker_run, session_id, actor)
+        ids.update(dict.fromkeys(prior.run_id for prior in history.runs))
         origin_run = await store.get_run(origin)
         for child in await store.managed_session_heads(origin):
             sibling = child.first
@@ -44,19 +50,8 @@ async def delivery_write_barrier(
             ids[sibling.run_id] = None
             # A previous sibling's delivery may already have performed the shared action.
             snapshot = await store.get_run(sibling.run_id)
-            actor = await store.get_run_context(origin)
-            for attempt in range(1, MAX_DELIVERY_ATTEMPTS + 1):
-                prior_delivery = await store.find_start_run(
-                    session_id, BackgroundTasks._delivery_key(snapshot, attempt), actor
-                )
-                if (
-                    not prior_delivery
-                    or prior_delivery[1].background_delivery_of != sibling.run_id
-                ):
-                    break
-                ids[prior_delivery[0].run_id] = None
-                if prior_delivery[0].state != RunState.FAILED:
-                    break
+            history = await delivery_history(access, snapshot, session_id, actor)
+            ids.update(dict.fromkeys(prior.run_id for prior in history.runs))
     for prior in ids:
         events = await store.read_events(prior)
         if unresolved_effects(events):

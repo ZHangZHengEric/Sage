@@ -353,3 +353,34 @@ async def test_replacement_does_not_cancel_a_run_that_resumed_concurrently(monke
     assert rejected.value.info.code == "run.revision_conflict"
     assert (await store.get_run(old.run_id)).state == RunState.RESUMING
     assert len(await store.list_session_runs(handle.session_id)) == 1
+
+
+@pytest.mark.asyncio
+async def test_interrupt_admission_is_authorized_serial_and_idempotent():
+    import asyncio
+
+    store, access, old = await setup_access()
+    runtime = access.runtime
+    command = replacement_command(old.session_id)
+    with pytest.raises(SageV2Error, match="does not own"):
+        await runtime.start_run(command, OTHER, interrupt_existing=True)
+    with pytest.raises(SageV2Error) as conflict:
+        await runtime.start_run(command, OWNER)
+    assert conflict.value.info.code == "session.serial_run_active"
+    assert (await store.get_run(old.run_id)).state == RunState.QUEUED
+    suspended = await suspend_access_run(store, access, old.run_id)
+    with pytest.raises(SageV2Error) as stale:
+        await runtime.start_run(command.model_copy(update={"base_session_revision": 0}),
+                                OWNER, interrupt_existing=True)
+    assert stale.value.info.code == "session.revision_conflict"
+    assert (await store.get_run(old.run_id)).state == RunState.SUSPENDED
+    first, second = await asyncio.gather(*(
+        runtime.start_run(command, OWNER, interrupt_existing=True) for _ in range(2)
+    ))
+    assert first.run_id == second.run_id
+    assert (await store.get_suspension(suspended.suspension_id)).status.value == "cancelled"
+    assert (await store.read_events(old.run_id))[-1].data.reason == "interrupted_by_user_message"
+    current = await runtime.start_run(replacement_command(old.session_id, "next"), OWNER, interrupt_existing=True)
+    assert (await runtime.start_run(command, OWNER, interrupt_existing=True)).run_id == first.run_id
+    assert (await store.get_session(old.session_id)).active_serial_run_id == current.run_id
+    assert len(await store.list_session_runs(old.session_id)) == 3

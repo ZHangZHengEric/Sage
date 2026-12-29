@@ -94,27 +94,37 @@ def test_profile_permissions_replay_and_restart(tmp_path):
         assert [m["run_id"] for m in messages.json()["data"]["messages"]] == ["new", "legacy"]
 
 
-@pytest.mark.parametrize("names", [[], ["alpha", "beta", "gamma"]])
-def test_concurrent_profiles_and_background_switch(tmp_path, names):
+@pytest.mark.parametrize("names,interrupt", [([], False), (["alpha", "beta", "gamma"], False), (["alpha", "beta", "gamma"], True)])
+def test_concurrent_profiles_and_background_switch(tmp_path, names, interrupt):
     from tests.app.v2.server.conftest import make_test_service
     release = threading.Event()
     started = threading.Event()
     seen = {}
     notices = []
+    reporting = threading.Event()
+    finish_report = threading.Event()
+    workers = []
 
     class Model(ScriptedModelProvider):
         async def _claim_step(self, request):
             cmd = await host.application.runtime.session_store.get_start_command(request.run_id)
             assert cmd.config.execution_snapshot.policy["network"]["mode"] == "public_only"
             if cmd.background_of_run_id:
+                workers.append(request.run_id)
                 started.set()
                 async with asyncio.timeout(20):
                     while not release.is_set():
                         await asyncio.sleep(.025)
                 return _step(5, "账面47件，实盘44件，盘亏3件")
             if cmd.background_delivery_of:
-                assert cmd.config.enabled_skills == ()
+                assert set(cmd.config.enabled_skills) == set(names)
                 notices.append(request)
+                if interrupt and len(notices) == 1:
+                    reporting.set()
+                    async with asyncio.timeout(15):
+                        while not finish_report.is_set():
+                            await asyncio.sleep(.025)
+                    return _step(6, "discard this reply")
                 return _step(6, "库存盘亏3件")
             rid = cmd.config.metadata["server_v2.external.run_id"]
             if rid == "inventory":
@@ -169,7 +179,13 @@ def test_concurrent_profiles_and_background_switch(tmp_path, names):
             assert client.put(base, headers=owner, json=body).status_code == 200
             question = "17-plus-26"
             prompt = [{"id": question, "role": "user", "content": "17 加 26，只回复数字"}]
-            assert "43" in post(client, base, question, "standard", messages=prompt).text
+            if interrupt:
+                release.set()
+                assert reporting.wait(8)
+                assert post(client, base, question, "standard", messages=prompt).status_code == 409
+            reply = post(client, base, question, "standard", messages=prompt, interruptExisting=interrupt)
+            assert reply.status_code == 200 and "43" in reply.text, reply.text
+            assert "background_task_notification" not in str(seen[question].messages)
             assert "private-one" in str(seen[question].messages)
             assert "private-two" not in str(seen[question].messages)
             assert (root / "test.txt").read_text() == "preserved"
@@ -181,6 +197,7 @@ def test_concurrent_profiles_and_background_switch(tmp_path, names):
                     assert not any("background" in t or "delegate" in t or "spawn_agent" in t for t in tools)
         finally:
             release.set()
+            finish_report.set()
         url = base + "/sessions/one-thread/messages/stream?follow=false"
         headers = {"SAGE-TENANT-ID": "one"}
         deadline = time.monotonic() + 12
@@ -189,12 +206,15 @@ def test_concurrent_profiles_and_background_switch(tmp_path, names):
             if messages and messages[-1][1].get("origin_run_id") == "inventory":
                 break
             time.sleep(.1)
-        assert len(notices) == 1 and not notices[0].tools
-        assert "盘亏3件" in str(notices[0].messages[-1].content)
-        assert "17 加 26" in str(notices[0].messages[-3].content)
-        assert "17 加 26" not in str(notices[0].messages[-1].content)
+        assert len(workers) == 1
+        assert len(notices) == (2 if interrupt else 1)
+        assert all({t.name for t in n.tools} == {t.name for t in seen["inventory"].tools} for n in notices)
+        assert sum(bool(m.metadata.get("background_delivery_of")) for m in notices[-1].messages) == 1
+        assert "盘亏3件" in str(notices[-1].messages[-1].content)
+        assert "17 加 26" in str(notices[-1].messages[-3].content)
+        assert "17 加 26" not in str(notices[-1].messages[-1].content)
         assert not any(a.package_id == agent for a in host.application.loaded_agents)
-        assert "43" in str(notices[0].messages[-2].content)
+        assert "43" in str(notices[-1].messages[-2].content)
         assert [m["content"][0]["text"] for _, m in messages] == ["hello", "Submitted", "43", "库存盘亏3件"]
         assert _messages(client.get(url, headers={**headers, "Last-Event-ID": messages[-2][0]})) == messages[-1:]
         assert client.get(base, headers=owner).json()["data"]["agent_mode"] == "simple"
@@ -253,3 +273,41 @@ def test_profile_rejects_incompatible_entrypoints():
         with pytest.raises(SageV2Error) as error:
             validate_entrypoint(SimpleNamespace(entrypoint=entry))
         assert error.value.info.metadata["detail"] == "agent_profile_incompatible"
+
+
+def test_interrupt_running_chat_and_replay_without_cancelling_newer_run(tmp_path):
+    from tests.app.v2.server.conftest import make_test_service
+
+    entered = threading.Event()
+    finish = threading.Event()
+    calls = []
+
+    class Model(ScriptedModelProvider):
+        async def _claim_step(self, request):
+            calls.append(request.run_id)
+            if len(calls) == 2:
+                entered.set()
+                async with asyncio.timeout(15):
+                    while not finish.is_set():
+                        await asyncio.sleep(.025)
+                return _step(2, "obsolete")
+            return _step(1, "visible")
+
+    host = make_test_service(tmp_path, model_provider=Model(()))
+    with TestClient(create_app(host)) as client, ThreadPoolExecutor(max_workers=2) as pool:
+        base, owner, profiles = setup(client)
+        assert client.put(base + "/run-profiles", headers=owner, json={"run_profiles": profiles}).status_code == 200
+        assert "visible" in post(client, base, "initial", "standard").text
+        old = pool.submit(post, client, base, "slow", "standard")
+        try:
+            assert entered.wait(5)
+            assert "visible" in post(client, base, "initial", "standard", interruptExisting=True).text
+            assert post(client, base, "no", "missing", interruptExisting=True).status_code == 404
+            assert post(client, base, "no", "standard", interruptExisting="false").status_code == 422
+            assert post(client, base, "no", "standard", forwardedProps={"interruptExisting": True}).status_code == 409
+            reply = post(client, base, "next", "standard", interrupt_existing=True)
+            assert reply.status_code == 200 and "visible" in reply.text
+        finally:
+            finish.set()
+        assert "obsolete" not in old.result(timeout=5).text
+        assert len(calls) == 3
