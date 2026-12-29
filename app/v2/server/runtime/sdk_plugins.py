@@ -306,6 +306,8 @@ def execution_selection(host, *, owner, agent_id, command, sandbox, settings=Non
     from sagents.v2.runtime.execution.sandbox import FileOperation
     settings = settings or host.settings
     network = agent_network_policy(sandbox, settings)
+    # A native process can access files without using the file tool grants.
+    process_override = {"enabled": False} if sandbox.restricted else {}
     if settings.sandbox_plugin == "sage.sandbox.cube-volume":
         if network.mode.value == "public_only":
             from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
@@ -316,7 +318,7 @@ def execution_selection(host, *, owner, agent_id, command, sandbox, settings=Non
         from sagents.v2.runtime.execution.plugins.cube_binding import CubeExecutionPolicy
         policy = CubeExecutionPolicy.model_validate({
             "network": network.model_dump(mode="json"),
-            "process": SERVER_PROCESS_DEFAULTS,
+            "process": {**SERVER_PROCESS_DEFAULTS, **process_override},
         })
         if command is not None and command.invocation_mode == "plan":
             policy = policy.narrow({"filesystem": {"allowed_operations": ["read", "list"]},
@@ -327,7 +329,7 @@ def execution_selection(host, *, owner, agent_id, command, sandbox, settings=Non
     configured_policy = raw.pop("policy", {})
     policy = LocalExecutionPolicy.model_validate({
         **configured_policy,
-        "process": {**SERVER_PROCESS_DEFAULTS, **configured_policy.get("process", {})},
+        "process": {**SERVER_PROCESS_DEFAULTS, **configured_policy.get("process", {}), **process_override},
         "network": network.model_dump(mode="json"),
     })
     if command is not None and command.invocation_mode == "plan":

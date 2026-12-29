@@ -73,12 +73,14 @@ class HarnessRuntime:
 
     def __init__(self, session_store: SessionStore, *, job_runtime=None,
                  execution_binding_provider=None, derived_state_store=None,
-                 runtime_skill_authorizations=(), run_admission: RunAdmission | None = None) -> None:
+                 runtime_skill_authorizations=(), run_admission: RunAdmission | None = None,
+                 workspace_policies=None) -> None:
         self.session_store = session_store
         self.job_runtime = job_runtime
         self.execution_binding_provider = execution_binding_provider
         self.derived_state_store = derived_state_store
         self.run_admission = run_admission
+        self.workspace_policies = workspace_policies
         self._skill_authority = (
             runtime_skill_authorizations
             if isinstance(runtime_skill_authorizations, RuntimeSkillAuthority)
@@ -129,6 +131,11 @@ class HarnessRuntime:
                 message="selected binding provider does not support execution configurations",
                 safe_to_resume=False,
             ))
+        if self.workspace_policies and "identity_documents" in command.config.metadata:
+            if any(not policy.claw_mode for policy in self.workspace_policies(command.agent_id)):
+                metadata = dict(command.config.metadata)
+                metadata.pop("identity_documents")
+                command = command.model_copy(update={"config": command.config.model_copy(update={"metadata": metadata})})
         if self.run_admission is not None:
             command = await self.run_admission(command, context, parent_command=parent_command)
         command = command.with_interrupt(interrupt_existing)

@@ -59,7 +59,12 @@ class SandboxSource:
             wire, intent=intent, grant=self.runtime._grant(intent))
 
     async def read(self, path):
-        return await self.runtime.read_bytes(str(PurePosixPath(self.root) / path), self.invocation)
+        # Indexing uses the plugin's sandbox authorization, independent of file tools.
+        wire = self.runtime.virtual_path(str(PurePosixPath(self.root) / path))
+        intent = self.runtime._intent(self.invocation, FileOperation.READ.value, path=wire)
+        with sandbox_denials_not_applied():
+            return await self.runtime.sandbox.filesystem.read_bytes(
+                wire, intent=intent, grant=self.runtime._grant(intent))
 
 
 def digest(*parts):

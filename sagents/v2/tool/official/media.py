@@ -186,6 +186,9 @@ class MediaTools:
             try:
                 if (kind == "video" and workspace_video_input.get()
                         and callable(getattr(self.runtime.sandbox.filesystem, "open_media", None))):
+                    # Streaming video issues its own read grant after binding.
+                    if any(policy.read_dirs is not None for policy in self.runtime.workspace_policies):
+                        await self.runtime.stat(path, invocation, hash_content=False)
                     uri, size = await bind_workspace_video(self.runtime, invocation, path, mime_type)
                 else:
                     stat = await self.runtime.stat(path, invocation)

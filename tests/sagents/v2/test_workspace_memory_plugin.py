@@ -80,13 +80,13 @@ async def test_incremental_search_refreshes_edits_deletes_and_filename_matches(t
     (tmp_path / "notes.txt").write_text("unrelated content")
     plugin = await workspace_plugin(tmp_path)
     reads = []
-    original = plugin.runtime.read_bytes
+    original = plugin.runtime.sandbox.filesystem.read_bytes
 
-    async def counted(path, invocation):
+    async def counted(path, **kwargs):
         reads.append(path)
-        return await original(path, invocation)
+        return await original(path, **kwargs)
 
-    monkeypatch.setattr(plugin.runtime, "read_bytes", counted)
+    monkeypatch.setattr(plugin.runtime.sandbox.filesystem, "read_bytes", counted)
     try:
         assert (await search(plugin, "cobaltcoffee"))["workspace_results"]
         cold_reads = len(reads)
@@ -261,17 +261,17 @@ async def test_failed_refresh_recovers_without_retaining_deleted_content(tmp_pat
         assert len((await search(plugin, "cobaltcoffee"))["workspace_results"]) == 2
         (tmp_path / "first.md").write_text("replacementcoffee first")
         (tmp_path / "second.md").write_text("replacementcoffee second")
-        original = plugin.runtime.read_bytes
+        original = plugin.runtime.sandbox.filesystem.read_bytes
 
-        async def missing(path, invocation):
+        async def missing(path, **kwargs):
             if path.endswith("second.md"):
                 raise FileNotFoundError(path)
-            return await original(path, invocation)
+            return await original(path, **kwargs)
 
-        monkeypatch.setattr(plugin.runtime, "read_bytes", missing)
+        monkeypatch.setattr(plugin.runtime.sandbox.filesystem, "read_bytes", missing)
         await eventually(plugin, "replacementcoffee")
         (tmp_path / "second.md").unlink()
-        monkeypatch.setattr(plugin.runtime, "read_bytes", original)
+        monkeypatch.setattr(plugin.runtime.sandbox.filesystem, "read_bytes", original)
         assert not (await search(plugin, "cobaltcoffee", "removed"))["workspace_results"]
         assert len((await search(plugin, "replacementcoffee", "recovered"))["workspace_results"]) == 1
     finally:

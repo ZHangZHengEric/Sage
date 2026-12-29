@@ -63,3 +63,32 @@ def test_semantic_bundle_keeps_standard_offer_and_lifecycle_features():
     registry.validate_selection("tool.provider", CapabilitySelection(plugin="sage.memory.tools.semantic", name="official"))
     offer, = registry.get("sage.memory.tools.semantic").descriptor.provides
     assert {"tool.cancel", "tool.release-run"} <= set(offer.features)
+
+
+async def test_disabled_claw_omits_identity_before_memory_admission():
+    from sagents.v2.contracts.commands import StartRun
+    from sagents.v2.package.manifest.agents import AgentSandboxConfig
+    from sagents.v2.runtime.kernel import HarnessRuntime
+    from sagents.v2.runtime.session import EphemeralSessionStore
+    from tests.sagents.v2.test_semantic_memory_tools import CONTEXT
+
+    runtime = HarnessRuntime(
+        EphemeralSessionStore(),
+        workspace_policies=lambda _: (AgentSandboxConfig(claw_mode=False),),
+        run_admission=SemanticMemoryAdmission({
+            "plugin": "sage.memory.engine.semantic", "manifest_hash": "test", "entrypoint": "agent",
+            "agents": {"agent": {"auto_write": True, "recall": True, "scope": "agent"}},
+        }),
+    )
+    command = StartRun(
+        agent_id="agent", input=(), resolved_spec_hash="spec", idempotency_key="visitor",
+        config={"metadata": {
+            "identity_documents": {"USER": "legacy memory", "SOUL": "old persona"},
+            "system_context": "shared persona",
+        }},
+    )
+    handle = await runtime.start_run(command, CONTEXT)
+    saved = await runtime.session_store.get_start_command(handle.run_id)
+    assert "identity_documents" not in saved.config.metadata
+    assert saved.config.metadata["system_context"] == "shared persona"
+    assert "identity_documents" in command.config.metadata

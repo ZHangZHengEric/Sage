@@ -4,6 +4,7 @@ import asyncio
 import base64
 import json
 
+import pytest
 from fastapi.testclient import TestClient
 
 from app.v2.server.main import create_app
@@ -13,7 +14,8 @@ from tests.app.v2.server.test_external_chat import make_host, setup_agent
 from tests.app.v2.server.test_external_memory_isolation import MemoryTestModel
 
 
-def test_idle_imports_automatic_recall_and_recovery(tmp_path, monkeypatch):
+@pytest.mark.parametrize("sandbox", [{}, {"claw_mode": False, "read_dirs": ["attachments"], "write_dirs": []}])
+def test_idle_imports_automatic_recall_and_recovery(tmp_path, monkeypatch, sandbox):
     timings = []
     original = observed.framework_phase_attributes
 
@@ -33,7 +35,7 @@ def test_idle_imports_automatic_recall_and_recovery(tmp_path, monkeypatch):
         agent = client.headers["SAGE-AGENT-ID"]
         base = f"/api/agents/{agent}"
         saved = client.put(base, headers={"Authorization": "Bearer " + token},
-                           json={"name": "Documents", "tools": ["search_memory", "file_read"]})
+                           json={"name": "Documents", "sandbox": sandbox, "tools": ["search_memory", "file_read"]})
         assert saved.status_code == 200
 
         def run(thread, tenant="alice"):

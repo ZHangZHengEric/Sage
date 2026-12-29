@@ -515,6 +515,14 @@ class ApplicationAssembler:
         if memory_engine is not None:
             from sagents.v2.memory.plugins.semantic.admission import SemanticMemoryAdmission
             run_admission = SemanticMemoryAdmission(memory_configuration, authority=memory_provider)
+
+        def workspace_policies(agent_id):
+            # Dynamic workers inherit the root ceiling even without a declaration.
+            member = resolved.agents.get(agent_id, selected_definition)
+            return (selected_definition.sandbox,) if member is selected_definition else (
+                selected_definition.sandbox, member.sandbox,
+            )
+
         control_runtime = HarnessRuntime(
             session_store,
             job_runtime=services["execution.job-runtime"],
@@ -522,6 +530,7 @@ class ApplicationAssembler:
             derived_state_store=derived_state,
             runtime_skill_authorizations=self.state.runtime_skill_authority,
             run_admission=run_admission,
+            workspace_policies=workspace_policies,
         )
         driver_runtime = HarnessRuntime(
             driver_session_store,
@@ -530,6 +539,7 @@ class ApplicationAssembler:
             derived_state_store=derived_state,
             runtime_skill_authorizations=self.state.runtime_skill_authority,
             run_admission=run_admission,
+            workspace_policies=workspace_policies,
         )
 
         # Selection/scope ownership belongs to the application; the Agent graph
@@ -648,6 +658,7 @@ class ApplicationAssembler:
                 scope_override=ExtensionScope.RUN,
             ),
             workspace_initializer=services["workspace.initializer"],
+            workspace_policies=workspace_policies,
             artifact_store=services["artifact.store"],
             job_runtime=services["execution.job-runtime"],
             memory_services=memory_services_by_agent,

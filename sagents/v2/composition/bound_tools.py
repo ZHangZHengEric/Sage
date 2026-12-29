@@ -44,6 +44,7 @@ class BoundToolComposer:
         ..., Awaitable[tuple[ToolCatalog, ToolExecutor, BoundToolScope | None, OfficialToolRuntime]]
     ]
     workspace_initializer: WorkspaceInitializer
+    workspace_policies: Callable[[str], tuple]
     artifact_store: ArtifactStore
     job_runtime: JobRuntime
     memory_services: Mapping[str, MemoryService]
@@ -59,12 +60,14 @@ class BoundToolComposer:
         tenant_id: str | None,
         agent_id: str,
     ) -> BoundTools:
-        await binding.initialize_workspace(self.workspace_initializer)
+        policies = self.workspace_policies(agent_id)
+        if all(policy.claw_mode for policy in policies):
+            await binding.initialize_workspace(self.workspace_initializer)
         from sagents.v2.runtime.execution.environment import _active_environment, _bind_execution_environment
         environment = _active_environment.get()
         if environment is None or environment.run_id != binding.run_id:
             raise RuntimeError("bound tools require their actual SDK Run environment")
-        environment = replace(environment,
+        environment = replace(environment, workspace_policies=policies,
             memory_service=self.memory_services.get(agent_id, self.default_memory_service),
             session_memory_service=self.session_memory_service,
             goal_state_service=self.goal_state_service)

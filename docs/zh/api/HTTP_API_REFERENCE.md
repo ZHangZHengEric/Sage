@@ -72,6 +72,27 @@ Agent API Key 可选择所绑定 Agent 的任一租户工作区。调用方后�
 
 `GET /api/agents/{agent_id}/sessions/{session_id}/missing-history-images` 返回已授权 Session 中旧版 WishSeen 用户图片缺失的媒体 ID，结果去重，扫描截止首次读取的会话序号上限。仅识别数字租户及 `wishseen_w_<32 位小写十六进制>` 会话。Run 的 `workspace_path=projects/w_<id>` 匹配时，从 `user-uploads/feedback` 中读取已有文件，仅在最终模型请求里替换对应签名图片 URL；缺失文件替换为文本提示。不下载签名 URL、不跟随符号链接，也不改写规范历史或摘要检查点。
 
+## 按 Agent 配置 Claw 与工作区权限
+
+以下配置片段可合并到 Agent 创建、更新请求或 Package 的 `manifest.agents.<id>` 中。更新时请保留原有名称、指令、模型等字段。
+
+```json
+{
+  "sandbox": {
+    "claw_mode": false,
+    "read_dirs": ["attachments", "deliveries"],
+    "write_dirs": ["deliveries"]
+  },
+  "memory": {"auto_write": true, "recall": true, "scope": "agent"},
+  "tools": ["file_read", "file_write", "search_memory"]
+}
+```
+
+- `claw_mode` 默认为 `true`，沿用服务器的初始化器。设为 `false` 后，新 Run 跳过初始化和身份文档注入，保留已有文件。调用方仍可通过 `runtimeContext` 传入人设。历史对话和已写入的长期记忆不会被清除。
+- 两个目录列表分别限制官方工具的读取和写入，按租户与 Agent 工作区根目录下的相对目录匹配，包含子目录。禁止绝对路径、空路径和点路径段。创建时未配置或显式传 `null` 表示该方向沿用宿主权限，`[]` 表示全部拒绝。更新 Agent 时省略的 sandbox 字段保持原值。追加已有文件需要读写权限。
+- 搜索范围由 `search_memory` 插件独立决定。工作区搜索插件仍可召回目录列表以外的文档片段，包括历史身份文件。关闭 Claw 不影响搜索，也不禁止显式文件操作。配置任一目录列表时禁用 Shell 进程。
+- 目录限制不改变宿主管理 API 和第三方工具的授权。请仅为访客配置受信任的工具。示例中的附件可由后端上传到 `attachments/`，交付文件写到 `deliveries/`，若传入 `workspace_path`，白名单路径仍从工作区根目录算起。
+
 ## 按 Run 选择执行配置
 
 使用所有者的登录凭证调用 `GET /api/agents/{agent_id}`，读取 `data.run_profiles` 和 `data.run_profile_versions`。从 `GET /api/keys` 找到绑定该 Agent 的 `key_id`，替换示例中的 `akey_EXAMPLE`。空名单表示不授权任何 Key。密钥明文只用于外部请求的 Authorization 头。

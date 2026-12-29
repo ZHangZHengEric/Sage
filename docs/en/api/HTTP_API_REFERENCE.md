@@ -72,6 +72,27 @@ File downloads snapshot the Run-bound working directory, subject to the export l
 
 `GET /api/agents/{agent_id}/sessions/{session_id}/missing-history-images` returns the unique missing media IDs for legacy WishSeen user images in an authorized Session. It scans up to the initial Session sequence head. Only numeric tenants and `wishseen_w_<32 lowercase hex digits>` sessions are recognized. For matching `workspace_path=projects/w_<id>` Runs, existing feedback files under `user-uploads/feedback` replace matching signed image URLs in the final model request; missing files become a text placeholder. It never downloads signed URLs, follows symlinks, or rewrites canonical history or summary checkpoints.
 
+## Per-Agent Claw and workspace access
+
+Merge this fragment into an Agent create or update request or the Package entry at `manifest.agents.<id>`. Keep the existing name, instructions, model and other fields on update.
+
+```json
+{
+  "sandbox": {
+    "claw_mode": false,
+    "read_dirs": ["attachments", "deliveries"],
+    "write_dirs": ["deliveries"]
+  },
+  "memory": {"auto_write": true, "recall": true, "scope": "agent"},
+  "tools": ["file_read", "file_write", "search_memory"]
+}
+```
+
+- `claw_mode` defaults to `true` and follows the server initializer. With `false`, new Runs skip initialization and identity document injection. Existing files, chat history and stored memories remain intact. Supply the persona through `runtimeContext`.
+- The two directory lists independently restrict official tool reads and writes to subtrees relative to the tenant's Agent workspace. Absolute paths, empty paths and dot segments are invalid. An omitted list on creation or explicit `null` inherits host permissions. An empty list denies all access in that direction. Agent updates preserve omitted sandbox fields. Appending to existing files requires both permissions.
+- The selected `search_memory` plugin controls retrieval independently. Workspace search can return excerpts outside the file tool directories, including old identity files. Disabling Claw leaves search and explicit file operations available. Setting either directory list disables shell processes.
+- Host management APIs and third-party tools have separate authorization. Grant only trusted tools to visitors. Upload incoming files under `attachments/` and write results under `deliveries/` under the workspace root. Setting `workspace_path` does not rebase the directory lists.
+
 ## Select an execution profile per Run
 
 Use owner credentials for `GET /api/agents/{agent_id}` to read `data.run_profiles` and `data.run_profile_versions`. Replace `akey_EXAMPLE` with the Agent-bound `key_id` from `GET /api/keys`. An empty allowlist grants no access. Keep the secret in the external Authorization header.
