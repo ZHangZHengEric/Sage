@@ -2,11 +2,12 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import cast
 
 import pytest
 
-from sagents.v2.contracts.errors import SageV2Error
+from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
 from sagents.v2.contracts.items import JsonBlock
 from sagents.v2.runtime.execution.sandbox import FileOperation, FileSystemPolicy
 from sagents.v2.tool import ToolInvocation
@@ -19,6 +20,7 @@ from tests.sagents.v2.test_official_tool_provider_matrix import (
     CONTEXT,
     call,
     ephemeral_plugin_for,
+    plugin_for,
 )
 
 
@@ -355,6 +357,9 @@ TWO_CLASSES = "class A:\n    pass\nclass B:\n    pass\n"
     [
         pytest.param("class A:", r"hunk 1: .*need an unchanged context line", id="existing-anchor"),
         pytest.param("class C:", r"'@@ class C:' was not found", id="missing-anchor"),
+        pytest.param(
+            "-1,0 +2 @@", r"hunk 1: .*need an unchanged context", id="position-header"
+        ),
     ],
 )
 def test_apply_hunks_refuses_additions_under_a_named_anchor(
@@ -418,3 +423,276 @@ async def test_apply_patch_validates_every_hunk_before_touching_the_workspace() 
         assert not await plugin.runtime.exists("nested", invocation)
     finally:
         await plugin.runtime.release_run("run_1")
+
+
+def patch_call(*sections: str, index: int = 1):
+    body = "\n".join(("*** Begin Patch", *sections, "*** End Patch"))
+    return call("apply_patch", {"patch": body}, index=index)
+
+
+def workspace_state(root: Path) -> dict[str, tuple[int, ...]]:
+    """Identity, permissions and times of everything in the workspace."""
+
+    paths = [root, *root.rglob("*")]
+    return {
+        str(path.relative_to(root)): (
+            info.st_ino,
+            info.st_mode,
+            info.st_size,
+            info.st_mtime_ns,
+            info.st_ctime_ns,
+        )
+        for path in paths
+        for info in [path.lstat()]
+    }
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "first",
+    [
+        pytest.param("*** Delete File: run.sh", id="deleted-executable"),
+        pytest.param("*** Add File: new/deep/file.txt\n+x", id="new-nested-file"),
+        pytest.param(
+            "*** Update File: run.sh\n*** Move to: bin/run.sh\n@@\n-echo 1\n+echo 2",
+            id="moved-executable",
+        ),
+        pytest.param("*** Update File: run.sh\n@@\n-echo 1\n+echo 2", id="update"),
+    ],
+)
+@pytest.mark.parametrize(
+    ("second", "message"),
+    [
+        pytest.param(
+            "*** Update File: b.txt\n@@\n-same\n+x", r"b\.txt, hunk 1", id="hunk"
+        ),
+        pytest.param("*** Add File: b.txt\n+x", r"b\.txt", id="existing-file"),
+        pytest.param("*** Delete File: gone.txt", r"gone\.txt", id="missing-file"),
+    ],
+)
+async def test_refused_patch_changes_nothing_in_the_local_workspace(
+    tmp_path: Path, first: str, second: str, message: str
+) -> None:
+    (tmp_path / "run.sh").write_text("echo 1\n")
+    (tmp_path / "run.sh").chmod(0o755)
+    (tmp_path / "b.txt").write_text("same\nsame\n")
+    plugin = await plugin_for(tmp_path)
+    before = workspace_state(tmp_path)
+
+    with pytest.raises(SageV2Error, match=message) as caught:
+        await plugin.executor.execute(patch_call(first, second), CONTEXT)
+
+    assert caught.value.info.metadata["side_effect_state"] == "not_applied"
+    assert workspace_state(tmp_path) == before
+
+
+@pytest.mark.asyncio
+async def test_operations_on_the_same_file_build_on_each_other(tmp_path: Path) -> None:
+    (tmp_path / "a.txt").write_text("one\n")
+    (tmp_path / "old.txt").write_text("old\n")
+    (tmp_path / "config").write_text("one\n")
+    plugin = await plugin_for(tmp_path)
+
+    await plugin.executor.execute(
+        patch_call(
+            "*** Update File: a.txt\n@@\n-one\n+two",
+            "*** Update File: a.txt\n*** Move to: b.txt\n@@\n-two\n+three",
+            "*** Delete File: old.txt",
+            "*** Add File: old.txt\n+new",
+            "*** Delete File: config",
+            "*** Add File: config/main.txt\n+one",
+        ),
+        CONTEXT,
+    )
+
+    assert not (tmp_path / "a.txt").exists()
+    assert (tmp_path / "b.txt").read_text() == "three\n"
+    assert (tmp_path / "old.txt").read_text() == "new\n"
+    assert (tmp_path / "config" / "main.txt").read_text() == "one\n"
+
+
+async def workspace_with(kind: str, root: Path, files: dict[str, str]):
+    """A plugin on either sandbox, with a reader and a writer for "someone else"."""
+
+    if kind == "local":
+        plugin = await plugin_for(root)
+        for name, content in files.items():
+            (root / name).write_text(content)
+
+        def read(name: str) -> str | None:
+            path = root / name
+            return path.read_text() if path.exists() else None
+
+        def edit(name: str, content: str) -> None:
+            (root / name).write_text(content)
+
+        return plugin, read, edit
+
+    plugin = await ephemeral_plugin_for(
+        FileSystemPolicy(allowed_operations=frozenset(FileOperation))
+    )
+    for index, (name, content) in enumerate(files.items(), start=10):
+        await plugin.executor.execute(
+            call("file_write", {"file_path": name, "content": content}, index=index),
+            CONTEXT,
+        )
+    filesystem = plugin.runtime.sandbox.filesystem
+    row = filesystem._provider._row(filesystem._sandbox_id)
+
+    def read(name: str) -> str | None:
+        content = row.files.get(plugin.runtime.virtual_path(name))
+        return None if content is None else content.decode()
+
+    def edit(name: str, content: str) -> None:
+        row.files[plugin.runtime.virtual_path(name)] = content.encode()
+
+    return plugin, read, edit
+
+
+def before_first(plugin, method: str, name: str, action) -> None:
+    """Run an action just before the sandbox first reads or writes a file."""
+
+    filesystem = plugin.runtime.sandbox.filesystem
+    original = getattr(filesystem, method)
+
+    async def wrapped(path, *args, **kwargs):
+        if path.endswith(name):
+            setattr(filesystem, method, original)
+            action()
+        return await original(path, *args, **kwargs)
+
+    setattr(filesystem, method, wrapped)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sandbox", ["local", "in-memory"])
+@pytest.mark.parametrize(
+    "operation",
+    [
+        pytest.param("*** Update File: a.txt\n@@\n-key=1\n+key=2", id="update"),
+        pytest.param("*** Delete File: a.txt", id="delete"),
+        pytest.param(
+            "*** Update File: a.txt\n*** Move to: c.txt\n@@\n-key=1\n+key=2", id="move"
+        ),
+    ],
+)
+async def test_edit_made_while_the_patch_is_checked_is_kept(
+    tmp_path: Path, sandbox: str, operation: str
+) -> None:
+    plugin, read, edit = await workspace_with(
+        sandbox, tmp_path, {"a.txt": "key=1\n", "b.txt": "other\n"}
+    )
+    before_first(
+        plugin,
+        "read_bytes",
+        "b.txt",
+        lambda: edit("a.txt", "key=1\nexternal edit\n"),
+    )
+
+    with pytest.raises(SageV2Error, match="a.txt changed after the patch") as caught:
+        await plugin.executor.execute(
+            patch_call(operation, "*** Update File: b.txt\n@@\n-other\n+changed"),
+            CONTEXT,
+        )
+
+    assert caught.value.info.metadata["side_effect_state"] == "not_applied"
+    assert read("a.txt") == "key=1\nexternal edit\n"
+    assert read("b.txt") == "other\n"
+    assert read("c.txt") is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sandbox", ["local", "in-memory"])
+@pytest.mark.parametrize("edited", [("b.txt",), ("a.txt", "b.txt")])
+async def test_edit_made_while_the_patch_is_written_is_kept(
+    tmp_path: Path, sandbox: str, edited: tuple[str, ...]
+) -> None:
+    plugin, read, edit = await workspace_with(
+        sandbox, tmp_path, {"a.txt": "one\n", "b.txt": "one\n"}
+    )
+    runtime = plugin.runtime
+    write_bytes = runtime.write_bytes
+
+    async def write_then_edit(path, *args, **kwargs):
+        result = await write_bytes(path, *args, **kwargs)
+        runtime.write_bytes = write_bytes
+        for name in edited:
+            edit(name, "someone else\n")
+        return result
+
+    runtime.write_bytes = write_then_edit
+
+    with pytest.raises(SageV2Error, match="b.txt changed after the patch") as caught:
+        await plugin.executor.execute(
+            patch_call(
+                "*** Update File: a.txt\n@@\n-one\n+two",
+                "*** Update File: b.txt\n@@\n-one\n+two",
+            ),
+            CONTEXT,
+        )
+
+    assert caught.value.info.metadata["side_effect_state"] == "unknown"
+    assert caught.value.info.safe_to_resume is False
+    assert read("a.txt") == ("someone else\n" if "a.txt" in edited else "one\n")
+    assert read("b.txt") == "someone else\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "operation",
+    [
+        pytest.param("*** Update File: a.txt\n@@\n-one\n+two", id="update"),
+        pytest.param("*** Add File: n.txt\n+x", id="add"),
+    ],
+)
+async def test_edit_made_right_before_a_local_write_is_kept(
+    tmp_path: Path, operation: str
+) -> None:
+    (tmp_path / "a.txt").write_text("one\n")
+    name = "n.txt" if "n.txt" in operation else "a.txt"
+    plugin = await plugin_for(tmp_path)
+    before_first(
+        plugin,
+        "write_bytes",
+        name,
+        lambda: (tmp_path / name).write_text("someone else\n"),
+    )
+
+    with pytest.raises((SageV2Error, FileExistsError)):
+        await plugin.executor.execute(patch_call(operation), CONTEXT)
+
+    assert (tmp_path / name).read_text() == "someone else\n"
+
+
+@pytest.mark.asyncio
+async def test_failed_rollback_is_not_reported_as_not_applied(tmp_path: Path) -> None:
+    (tmp_path / "a.txt").write_text("one\n")
+    (tmp_path / "b.txt").write_text("one\n")
+    plugin = await plugin_for(tmp_path)
+
+    def lose_the_sandbox() -> None:
+        async def lost(path, content, **kwargs):
+            raise SageV2Error(
+                RuntimeErrorInfo(
+                    code="sandbox.unavailable",
+                    category=ErrorCategory.POLICY_DENIED,
+                    message="sandbox is not ready",
+                )
+            )
+
+        plugin.runtime.sandbox.filesystem.write_bytes = lost
+        raise OSError("disk error")
+
+    before_first(plugin, "write_bytes", "b.txt", lose_the_sandbox)
+
+    with pytest.raises(SageV2Error, match="sandbox is not ready") as caught:
+        await plugin.executor.execute(
+            patch_call(
+                "*** Update File: a.txt\n@@\n-one\n+two",
+                "*** Update File: b.txt\n@@\n-one\n+two",
+            ),
+            CONTEXT,
+        )
+
+    assert caught.value.info.metadata["side_effect_state"] == "unknown"
+    assert caught.value.info.safe_to_resume is False

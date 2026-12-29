@@ -225,6 +225,17 @@ def _known_not_applied(exc: Exception) -> SageV2Error:
     return SageV2Error(info)
 
 
+def _outcome_unknown(exc: SageV2Error) -> SageV2Error:
+    return SageV2Error(
+        exc.info.model_copy(
+            update={
+                "safe_to_resume": False,
+                "metadata": {**exc.info.metadata, "side_effect_state": "unknown"},
+            }
+        )
+    )
+
+
 def _update_operations_are_applied(
     content: str, operations: list[dict[str, Any]]
 ) -> bool:
@@ -507,44 +518,121 @@ class FileSystemTools:
             result=result,
         )
 
-    async def _validate_patch(
-        self, operations: list[dict[str, Any]], invocation: ToolInvocation
+    async def _read_if_exists(
+        self, path: str, invocation: ToolInvocation
+    ) -> bytes | None:
+        if not await self.runtime.exists(path, invocation):
+            return None
+        return await self.runtime.read_bytes(path, invocation)
+
+    async def _require_unchanged(
+        self, path: str, expected: bytes | None, invocation: ToolInvocation
     ) -> None:
-        """Dry-run the patch; stores each update's new text in its operation."""
-
-        view: dict[str, str | None] = {}
-
-        async def current(path: str) -> str | None:
-            if path not in view:
-                view[path] = (
-                    await self.runtime.read_text(path, invocation)
-                    if await self.runtime.exists(path, invocation)
-                    else None
+        # Reading again also refreshes the version the local sandbox compares on
+        # write. That is safe only because the content is compared here.
+        if await self._read_if_exists(path, invocation) != expected:
+            raise _known_not_applied(
+                ValueError(
+                    f"{path} changed after the patch was checked. Read it again and "
+                    "reapply the edit."
                 )
-            return view[path]
+            )
 
+    async def _plan_patch(
+        self, operations: list[dict[str, Any]], invocation: ToolInvocation
+    ) -> tuple[dict[str, bytes | None], dict[str, bytes | None]]:
+        """Return every touched file before and after the patch; None is absent."""
+
+        before: dict[str, bytes | None] = {}
+        after: dict[str, bytes | None] = {}
         for operation in operations:
-            source = self.runtime.virtual_path(operation["path"])
-            action = operation["action"]
-            if action == "add":
-                if await current(source) is not None:
-                    raise FileExistsError(operation["path"])
-                view[source] = operation["content"]
-            elif action == "delete":
-                view[source] = None
-            else:
-                original = await current(source)
-                if original is None:
-                    raise FileNotFoundError(operation["path"])
-                updated = _apply_hunks(original, operation["hunks"], operation["path"])
-                operation["updated"] = updated
-                if operation.get("move_to"):
-                    target = self.runtime.virtual_path(operation["move_to"])
-                    if target != source:
-                        view[source] = None
-                    view[target] = updated
+            name = operation["path"]
+            source = self.runtime.virtual_path(name)
+            target = self.runtime.virtual_path(operation.get("move_to") or name)
+            for path in (source, target):
+                if path not in before:
+                    before[path] = after[path] = await self._read_if_exists(
+                        path, invocation
+                    )
+            current = after[source]
+            if operation["action"] == "add":
+                if current is not None:
+                    raise FileExistsError(name)
+                after[source] = operation["content"].encode()
+                continue
+            if current is None:
+                raise FileNotFoundError(name)
+            after[source] = None
+            if operation["action"] == "update":
+                updated = _apply_hunks(
+                    current.decode("utf-8"), operation["hunks"], name
+                )
+                after[target] = updated.encode()
+        return before, after
+
+    async def _commit_patch(
+        self,
+        before: dict[str, bytes | None],
+        after: dict[str, bytes | None],
+        invocation: ToolInvocation,
+    ) -> None:
+        """Write the planned files, or restore the ones already changed."""
+
+        changed = [path for path in after if after[path] != before[path]]
+        for path in changed:
+            await self._require_unchanged(path, before[path], invocation)
+        # Deletions go last, so a failed write leaves no deleted file to recreate.
+        # The exception is a file that makes way for a directory of the same name.
+        steps = sorted(
+            changed,
+            key=lambda path: (
+                after[path] is None
+                and not any(other.startswith(f"{path}/") for other in changed)
+            ),
+        )
+        written: list[str] = []
+        started: str | None = None
+        try:
+            for path in steps:
+                if written:
+                    await self._require_unchanged(path, before[path], invocation)
+                started = path
+                content = after[path]
+                if content is None:
+                    await self.runtime.delete_file(path, invocation)
                 else:
-                    view[source] = updated
+                    await self.runtime.write_bytes(
+                        path, content, invocation, overwrite=before[path] is not None
+                    )
+                written.append(path)
+                started = None
+        except BaseException as exc:
+            if isinstance(exc, FileExistsError) or (
+                isinstance(exc, SageV2Error)
+                and exc.info.metadata.get("side_effect_state") == "not_applied"
+            ):
+                started = None  # Refused, so this file was not changed.
+            if started is None and not written:
+                raise
+            # A step that failed half way is restored whatever the file holds now.
+            # The other files are restored only if nobody edited them since.
+            try:
+                for path in [*([started] if started else []), *reversed(written)]:
+                    current = await self._read_if_exists(path, invocation)
+                    content = before[path]
+                    if path != started and current != after[path]:
+                        continue
+                    if content is not None:
+                        await self.runtime.write_bytes(path, content, invocation)
+                    elif current is not None:
+                        await self.runtime.delete_file(path, invocation)
+            except SageV2Error as rollback_exc:
+                raise _outcome_unknown(rollback_exc) from exc
+            # Bytes are restored, but modes and created parent directories are not
+            # verified, so no not_applied receipt on this path.
+            if isinstance(exc, SageV2Error):
+                raise _outcome_unknown(exc) from exc
+            raise
 
     @tool(
         description="Apply a structured multi-file patch inside the workspace.",
@@ -559,63 +647,23 @@ class FileSystemTools:
     ) -> dict[str, Any]:
         del session_id
         operations = _parse_patch(patch)
-        snapshots: dict[str, bytes | None] = {}
-        changes: list[dict[str, Any]] = []
         async with self._patch_lock:
             try:
-                # Place every hunk against an in-memory view first: a refusal
-                # here happens before any write, so the workspace (modes,
-                # parent directories, concurrent edits) is untouched by us.
-                await self._validate_patch(operations, invocation)
-            except PatchHunkError as exc:
+                # Work out every file in memory first: a refusal here happens
+                # before any write, so the workspace (modes, parent directories,
+                # concurrent edits) is untouched by us.
+                before, after = await self._plan_patch(operations, invocation)
+            except Exception as exc:
                 raise _known_not_applied(exc) from exc
-            try:
-                for operation in operations:
-                    source = self.runtime.virtual_path(operation["path"])
-                    target = self.runtime.virtual_path(
-                        operation.get("move_to") or operation["path"]
-                    )
-                    for value in {source, target}:
-                        if value not in snapshots:
-                            snapshots[value] = (
-                                await self.runtime.read_bytes(value, invocation)
-                                if await self.runtime.exists(value, invocation)
-                                else None
-                            )
-                    action = operation["action"]
-                    if action == "add":
-                        if await self.runtime.exists(source, invocation):
-                            raise FileExistsError(operation["path"])
-                        await self.runtime.write_text(
-                            operation["path"], operation["content"], invocation
-                        )
-                    elif action == "delete":
-                        await self.runtime.delete_file(operation["path"], invocation)
-                    else:
-                        updated = operation["updated"]
-                        destination = operation.get("move_to") or operation["path"]
-                        await self.runtime.write_text(destination, updated, invocation)
-                        if target != source:
-                            await self.runtime.delete_file(
-                                operation["path"], invocation
-                            )
-                    changes.append(
-                        {
-                            "action": action,
-                            "path": operation["path"],
-                            "move_to": operation.get("move_to"),
-                        }
-                    )
-            except BaseException as exc:
-                for path, content in snapshots.items():
-                    if content is None:
-                        if await self.runtime.exists(path, invocation):
-                            await self.runtime.delete_file(path, invocation)
-                    else:
-                        await self.runtime.write_bytes(path, content, invocation)
-                # Bytes are restored, but modes and created parent directories
-                # are not verified, so no not_applied receipt on this path.
-                raise
+            await self._commit_patch(before, after, invocation)
+        changes = [
+            {
+                "action": operation["action"],
+                "path": operation["path"],
+                "move_to": operation.get("move_to"),
+            }
+            for operation in operations
+        ]
         return {
             "status": "success",
             "success": True,
@@ -767,6 +815,7 @@ class PatchHunkError(ValueError):
 class _PatchHunk:
     anchors: list[str] = field(default_factory=list)
     lines: list[str] = field(default_factory=list)
+    header: str = ""
     end_of_file: bool = False
 
 
@@ -815,8 +864,10 @@ def _parse_patch(patch: str) -> list[dict[str, Any]]:
                         operation["hunks"].append(current)
                         current = _PatchHunk()
                     anchor = line[2:].strip()
-                    if anchor and not _UNIFIED_HUNK_HEADER.match(line):
-                        current.anchors.append(anchor)
+                    if anchor:
+                        current.header = line.strip()
+                        if not _UNIFIED_HUNK_HEADER.match(line):
+                            current.anchors.append(anchor)
                 elif line == "*** End of File":
                     current.end_of_file = True
                 else:
@@ -900,13 +951,13 @@ def _apply_hunks(original: str, hunks: list[_PatchHunk], path: str) -> str:
     for number, hunk in enumerate(hunks, start=1):
         old = [line[1:] for line in hunk.lines if line.startswith((" ", "-"))]
         if not old:
-            if hunk.anchors:
-                # Without context lines the anchor cannot say where the text
+            if hunk.header:
+                # Without context lines the header cannot say where the text
                 # goes (it used to be ignored, so additions landed in the
                 # wrong class); a bare '@@' keeps the append behaviour.
                 _anchor_start(texts, hunk, f"{path}, hunk {number}")
                 raise PatchHunkError(
-                    f"{path}, hunk {number}: additions under '@@ {hunk.anchors[-1]}' "
+                    f"{path}, hunk {number}: additions under '{hunk.header}' "
                     "need an unchanged context line to say where they go. Include "
                     "the neighbouring line(s) with a leading space, or use a bare "
                     "'@@' to append at the end of the file."
