@@ -601,6 +601,121 @@ async def test_edit_made_while_the_patch_is_checked_is_kept(
     assert read("c.txt") is None
 
 
+def after_read(plugin, name: str, count: int, action) -> None:
+    """Run an action right after the sandbox has read a file `count` times."""
+
+    filesystem = plugin.runtime.sandbox.filesystem
+    original = filesystem.read_bytes
+    reads = 0
+
+    async def wrapped(path, *args, **kwargs):
+        nonlocal reads
+        content = await original(path, *args, **kwargs)
+        if path.endswith(name):
+            reads += 1
+            if reads == count:
+                action()
+        return content
+
+    filesystem.read_bytes = wrapped
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sandbox", ["local", "in-memory"])
+@pytest.mark.parametrize(
+    "reads",
+    [
+        pytest.param(1, id="while-checking"),
+        pytest.param(2, id="before-the-source-is-deleted"),
+    ],
+)
+async def test_move_keeps_its_source_when_the_destination_was_edited(
+    tmp_path: Path, sandbox: str, reads: int
+) -> None:
+    # The destination already holds the planned text, so it is never written.
+    plugin, read, edit = await workspace_with(
+        sandbox, tmp_path, {"a.txt": "one\n", "b.txt": "two\n"}
+    )
+    after_read(plugin, "b.txt", reads, lambda: edit("b.txt", "external edit\n"))
+
+    with pytest.raises(SageV2Error, match="b.txt changed after the patch") as caught:
+        await plugin.executor.execute(
+            patch_call("*** Update File: a.txt\n*** Move to: b.txt\n@@\n-one\n+two"),
+            CONTEXT,
+        )
+
+    assert caught.value.info.metadata["side_effect_state"] == "not_applied"
+    assert read("a.txt") == "one\n"
+    assert read("b.txt") == "external edit\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sandbox", ["local", "in-memory"])
+async def test_chained_move_keeps_its_source_when_the_written_file_was_edited(
+    tmp_path: Path, sandbox: str
+) -> None:
+    plugin, read, edit = await workspace_with(sandbox, tmp_path, {"a.txt": "one\n"})
+    runtime = plugin.runtime
+    write_bytes = runtime.write_bytes
+
+    async def write_then_edit(path, *args, **kwargs):
+        result = await write_bytes(path, *args, **kwargs)
+        edit("c.txt", "external edit\n")
+        return result
+
+    runtime.write_bytes = write_then_edit
+
+    with pytest.raises(SageV2Error, match="c.txt changed after the patch") as caught:
+        await plugin.executor.execute(
+            patch_call(
+                "*** Update File: a.txt\n*** Move to: b.txt\n@@\n-one\n+two",
+                "*** Update File: b.txt\n*** Move to: c.txt\n@@\n-two\n+three",
+            ),
+            CONTEXT,
+        )
+
+    assert caught.value.info.metadata["side_effect_state"] == "unknown"
+    assert read("a.txt") == "one\n"
+    assert read("b.txt") is None
+    assert read("c.txt") == "external edit\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sandbox", ["local", "in-memory"])
+@pytest.mark.parametrize(
+    ("left", "expected"),
+    [
+        pytest.param("external edit\n", "external edit\n", id="external-edit"),
+        pytest.param("tw", "one\n", id="half-written"),
+        pytest.param("two\n", "one\n", id="written"),
+    ],
+)
+async def test_failed_write_restores_only_what_the_patch_wrote(
+    tmp_path: Path, sandbox: str, left: str, expected: str
+) -> None:
+    plugin, read, edit = await workspace_with(
+        sandbox, tmp_path, {"a.txt": "one\n", "b.txt": "one\n"}
+    )
+
+    def fail() -> None:
+        edit("b.txt", left)
+        raise OSError("disk error")
+
+    before_first(plugin, "write_bytes", "b.txt", fail)
+
+    with pytest.raises(OSError, match="disk error"):
+        await plugin.executor.execute(
+            patch_call(
+                "*** Update File: a.txt\n@@\n-one\n+two",
+                "*** Update File: b.txt\n@@\n-one\n+two",
+            ),
+            CONTEXT,
+        )
+
+    assert read("a.txt") == "one\n"
+    assert read("b.txt") == expected
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sandbox", ["local", "in-memory"])
 @pytest.mark.parametrize("edited", [("b.txt",), ("a.txt", "b.txt")])

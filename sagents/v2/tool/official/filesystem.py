@@ -540,11 +540,15 @@ class FileSystemTools:
 
     async def _plan_patch(
         self, operations: list[dict[str, Any]], invocation: ToolInvocation
-    ) -> tuple[dict[str, bytes | None], dict[str, bytes | None]]:
-        """Return every touched file before and after the patch; None is absent."""
+    ) -> tuple[dict[str, bytes | None], dict[str, bytes | None], dict[str, str]]:
+        """Return every touched file before and after the patch, and the moves.
+
+        None is an absent file. A move maps its source to where its text ends up.
+        """
 
         before: dict[str, bytes | None] = {}
         after: dict[str, bytes | None] = {}
+        moved: dict[str, str] = {}
         for operation in operations:
             name = operation["path"]
             source = self.runtime.virtual_path(name)
@@ -568,19 +572,27 @@ class FileSystemTools:
                     current.decode("utf-8"), operation["hunks"], name
                 )
                 after[target] = updated.encode()
-        return before, after
+                if target != source:
+                    for origin, holder in moved.items():
+                        if holder == source:
+                            moved[origin] = target
+                    moved[source] = target
+        return before, after, moved
 
     async def _commit_patch(
         self,
         before: dict[str, bytes | None],
         after: dict[str, bytes | None],
+        moved: dict[str, str],
         invocation: ToolInvocation,
     ) -> None:
         """Write the planned files, or restore the ones already changed."""
 
         changed = [path for path in after if after[path] != before[path]]
-        for path in changed:
-            await self._require_unchanged(path, before[path], invocation)
+        # A file the patch leaves as it is counts too: it can be the destination
+        # of a move whose source is deleted below.
+        for path, content in before.items():
+            await self._require_unchanged(path, content, invocation)
         # Deletions go last, so a failed write leaves no deleted file to recreate.
         # The exception is a file that makes way for a directory of the same name.
         steps = sorted(
@@ -594,10 +606,14 @@ class FileSystemTools:
         started: str | None = None
         try:
             for path in steps:
-                if written:
-                    await self._require_unchanged(path, before[path], invocation)
-                started = path
                 content = after[path]
+                if content is None and path in moved:
+                    # The moved text must be in place before its source goes away.
+                    target = moved[path]
+                    held = after[target] if target in written else before[target]
+                    await self._require_unchanged(target, held, invocation)
+                await self._require_unchanged(path, before[path], invocation)
+                started = path
                 if content is None:
                     await self.runtime.delete_file(path, invocation)
                 else:
@@ -614,17 +630,24 @@ class FileSystemTools:
                 started = None  # Refused, so this file was not changed.
             if started is None and not written:
                 raise
-            # A step that failed half way is restored whatever the file holds now.
-            # The other files are restored only if nobody edited them since.
+            # Restore only what this patch wrote. Anything else in a file now is
+            # someone else's edit, also in the file whose step failed.
             try:
                 for path in [*([started] if started else []), *reversed(written)]:
                     current = await self._read_if_exists(path, invocation)
-                    content = before[path]
-                    if path != started and current != after[path]:
+                    content, planned = before[path], after[path]
+                    # A write that stopped half way leaves the start of the new text.
+                    partial = (
+                        path == started
+                        and current is not None
+                        and planned is not None
+                        and planned.startswith(current)
+                    )
+                    if current == content or (current != planned and not partial):
                         continue
                     if content is not None:
                         await self.runtime.write_bytes(path, content, invocation)
-                    elif current is not None:
+                    else:
                         await self.runtime.delete_file(path, invocation)
             except SageV2Error as rollback_exc:
                 raise _outcome_unknown(rollback_exc) from exc
@@ -652,10 +675,10 @@ class FileSystemTools:
                 # Work out every file in memory first: a refusal here happens
                 # before any write, so the workspace (modes, parent directories,
                 # concurrent edits) is untouched by us.
-                before, after = await self._plan_patch(operations, invocation)
+                before, after, moved = await self._plan_patch(operations, invocation)
             except Exception as exc:
                 raise _known_not_applied(exc) from exc
-            await self._commit_patch(before, after, invocation)
+            await self._commit_patch(before, after, moved, invocation)
         changes = [
             {
                 "action": operation["action"],
