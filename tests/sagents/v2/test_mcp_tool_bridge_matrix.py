@@ -1437,3 +1437,113 @@ async def test_pool_failed_acquisition_has_zero_dispatches_and_can_be_retried():
         assert (await bridge.execute(retry, CONTEXT)).content[0].text == "found"
         assert len(session.calls) == 1
         assert len(opens) == 2
+
+
+@pytest.mark.asyncio
+async def test_pool_server_restart_uses_fresh_session_for_discovery_without_replaying_lost_write():
+    from sagents.v2.tool import McpSessionPool
+
+    server_generation = 1
+    opened_generations = []
+    list_generations = []
+    dispatches = []
+
+    class RestartingSession:
+        def __init__(self, generation: int) -> None:
+            self.generation = generation
+
+        async def list_tools(self):
+            if self.generation != server_generation:
+                raise ConnectionResetError("stale session after server restart")
+            list_generations.append(self.generation)
+            tools = [
+                {
+                    "name": "write_item",
+                    "description": "Write an item",
+                    "inputSchema": {
+                        "type": "object",
+                        "properties": {"id": {"type": "string"}},
+                        "required": ["id"],
+                    },
+                }
+            ]
+            if self.generation >= 2:
+                tools.append(
+                    {
+                        "name": "read_status",
+                        "description": "Read write status",
+                        "inputSchema": {"type": "object", "properties": {}},
+                    }
+                )
+            return {"tools": tools}
+
+        async def call_tool(self, name, arguments):
+            nonlocal server_generation
+            if self.generation != server_generation:
+                raise ConnectionResetError("stale session after server restart")
+            dispatches.append((name, self.generation, arguments["id"]))
+            if name == "write_item" and arguments["id"] == "lost-reply":
+                server_generation += 1
+                raise ConnectionResetError("server restarted before reply")
+            return {
+                "content": [{"type": "text", "text": f"ok:{self.generation}"}],
+                "isError": False,
+            }
+
+    @asynccontextmanager
+    async def factory(config):
+        generation = server_generation
+        opened_generations.append(generation)
+        yield RestartingSession(generation)
+
+    config = McpServerConfig(name="svc", protocol="streamable_http", url="https://unused.test")
+    async with McpSessionPool(session_factory=factory) as pool:
+        bridge = McpToolPlugin((config,), session_factory=pool)
+        initial_tools = await bridge.list_tools(run_id="run_1")
+        assert [t.name for t in initial_tools] == ["mcp_svc_write_item"]
+
+        lost_write = ToolCall(
+            tool_call_id="write_1",
+            tool_name="mcp_svc_write_item",
+            arguments={"id": "lost-reply"},
+            operation_id="op_lost",
+            idempotency_key="key_lost",
+            owner_run_id="run_1",
+        )
+        # First dispatch reaches generation 1, then the server restarts and drops the reply.
+        with pytest.raises(SageV2Error) as first_err:
+            await bridge.execute(lost_write, CONTEXT)
+        assert first_err.value.info.category == ErrorCategory.UNCERTAIN_SIDE_EFFECT
+        assert dispatches == [("write_item", 1, "lost-reply")]
+
+        # Retrying the same write must not replay it even after the restart retired session 1.
+        with pytest.raises(SageV2Error) as retry_err:
+            await bridge.execute(lost_write, CONTEXT)
+        assert retry_err.value.info.category == ErrorCategory.UNCERTAIN_SIDE_EFFECT
+        assert dispatches == [("write_item", 1, "lost-reply")]
+
+        # Fresh discovery opens a replacement session (generation 2) and sees the updated catalog.
+        bridge.invalidate_discovery()
+        refreshed_tools = await bridge.list_tools(run_id="run_1")
+        assert [t.name for t in refreshed_tools] == ["mcp_svc_read_status", "mcp_svc_write_item"]
+        assert opened_generations == [1, 2]
+        assert list_generations == [1, 2]
+
+        # Reconnecting for discovery still must not cause the lost write to be replayed.
+        with pytest.raises(SageV2Error) as after_discovery_err:
+            await bridge.execute(lost_write, CONTEXT)
+        assert after_discovery_err.value.info.category == ErrorCategory.UNCERTAIN_SIDE_EFFECT
+        assert dispatches == [("write_item", 1, "lost-reply")]
+
+        # A distinct new write succeeds over the replacement session (generation 2).
+        fresh_write = ToolCall(
+            tool_call_id="write_2",
+            tool_name="mcp_svc_write_item",
+            arguments={"id": "new-item"},
+            operation_id="op_new",
+            idempotency_key="key_new",
+            owner_run_id="run_1",
+        )
+        result = await bridge.execute(fresh_write, CONTEXT)
+        assert result.content[0].text == "ok:2"
+        assert dispatches == [("write_item", 1, "lost-reply"), ("write_item", 2, "new-item")]
