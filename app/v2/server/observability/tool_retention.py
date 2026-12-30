@@ -44,8 +44,13 @@ async def prune_tool_logs(db, now):
     # of pre-upgrade rows from delaying newly expired records.
     processed = 0
     expiry = logs.c.tool_expires_at
-    for condition in (expiry.between(1, now), expiry.is_(None)):
-        query = select(logs.c.id, logs.c.payload).where(condition).order_by(expiry, logs.c.id).limit(256)
+    # MySQL filesorts the entire legacy payload set if the NULL column
+    # appears in ORDER BY. Its secondary index already carries the primary id.
+    for condition, ordering in (
+        (expiry.between(1, now), (expiry, logs.c.id)),
+        (expiry.is_(None), (logs.c.id,)),
+    ):
+        query = select(logs.c.id, logs.c.payload).where(condition).order_by(*ordering).limit(256)
         stream = await db.stream(query.execution_options(yield_per=1))
         deadlines, summaries, expired, unrelated = [], [], [], []
         size = 0
