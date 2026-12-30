@@ -19,6 +19,7 @@ from app.v2.server.database.upsert import upsert
 from .orm import dropped, logs, models, expiry, events, timings, maintenance_lock
 from .evidence_storage import EvidenceReadBudget, EvidenceStorage
 from .retention import EvidenceInventory
+from .tool_retention import prune_tool_logs, tool_deadline, expire_tool_details
 from .writer import ObservationWriter
 from sagents.v2.runtime.observability.evidence.capture import DiagnosticCapture, merge_model_patch
 from sagents.v2.runtime.observability.evidence.raw import retained_size
@@ -88,12 +89,14 @@ class DatabaseDiagnostics(DiagnosticCapture):
         for key, value in batch:
             if key is None:
                 try:
-                    payload = self._encode(value.model_dump(mode="json"))
+                    record = value.model_dump(mode="json")
+                    payload = self._encode(record)
                 except (ValueError, TypeError):
                     self._evidence_writer.record_failure()
                     continue
                 log_rows.append({
                     "session_id": value.session_id, "run_id": value.run_id, "payload": payload,
+                    "tool_expires_at": tool_deadline(record),
                 })
             else:
                 changes[key].append(value)
@@ -259,8 +262,10 @@ class DatabaseDiagnostics(DiagnosticCapture):
                 restored.append(row)
         model_rows = restored
         decoded_logs = []
+        now = time.time()
         for encoded in log_rows:
             row = json.loads(encoded)
+            expire_tool_details(row, now)
             budget.retain(row)
             decoded_logs.append(row)
         log_rows = decoded_logs
@@ -294,7 +299,10 @@ class DatabaseDiagnostics(DiagnosticCapture):
     async def _prune(self, now):
         now = time.time() if now is None else now
         removed = []
+        processed_logs = 0
+
         async def write(db):
+            nonlocal processed_logs
             # Re-evaluate the budget after acquiring the shared SQL lock. During
             # rolling deployment two processes must not spend the same eviction
             # budget against different records.
@@ -303,6 +311,7 @@ class DatabaseDiagnostics(DiagnosticCapture):
                 maintenance_lock.c.id == "retention",
             ).with_for_update())
             removed.clear()
+            processed_logs = await prune_tool_logs(db, now)
             identity = tuple_(*(models.c[n] for n in MODEL_KEY))
             retention_identity = tuple_(*(expiry.c[n] for n in MODEL_KEY))
             usage = {}
@@ -388,7 +397,7 @@ class DatabaseDiagnostics(DiagnosticCapture):
                 payloads = await self._inventory.referenced_payloads(db, candidates, MODEL_KEY)
             paths = (part for parts in candidates.values() for part in parts)
             await asyncio.to_thread(self._remove_expired_files, payloads, paths)
-        return len(removed)
+        return len(removed) + processed_logs
 
     def _file_usage(self, payloads=None):
         usage = defaultdict(int)

@@ -59,6 +59,17 @@ def _create_missing_host_tables(connection) -> None:
     missing = [table for table in Base.metadata.sorted_tables if table.name not in existing]
     if missing:
         Base.metadata.create_all(connection, tables=missing, checkfirst=False)
+    if "diagnostic_logs" in existing:
+        table = _diagnostics_orm.logs
+        column = table.c.tool_expires_at
+        if column.name not in {item["name"] for item in inspect(connection).get_columns(table.name)}:
+            connection.exec_driver_sql(
+                "ALTER TABLE diagnostic_logs ADD COLUMN " + str(CreateColumn(column).compile(dialect=connection.dialect))
+            )
+        # Retry index creation independently after interrupted MySQL DDL.
+        for index in table.indexes:
+            if index.columns.contains_column(column):
+                index.create(connection, checkfirst=True)
     upgrade_identity_schema(connection)
     upgrade_skill_schema(connection)
     if "agents" in existing and "run_profiles" not in {

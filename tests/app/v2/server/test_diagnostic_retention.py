@@ -248,3 +248,102 @@ async def test_incremental_gc_collects_old_empty_staging_file(retention_case):
     os.utime(staged, (case.now - 7200,) * 2)
     await case.sink.prune(now=case.now)
     assert not staged.exists()
+
+
+@pytest.mark.parametrize("event,days", [
+    ("tool.call.completed", 1), ("tool.call.failed", 7), ("tool.call.interrupted", 7),
+])
+async def test_tool_payload_retention_without_model_request(database, retention_case, event, days):
+    from app.v2.server.observability.orm import logs
+    from sagents.v2.runtime.observability.contracts import LogLevel, LogRecord
+
+    case = retention_case
+    record = LogRecord(
+        level=LogLevel.INFO, event=event, message="tool", component="test",
+        timestamp=datetime.fromtimestamp(case.now, timezone.utc),
+        session_id=case.session, run_id=case.run, tool_call_id="call",
+        attributes={"tool_name": "read", "operation_id": "op", "arguments": {"path": "file"},
+                    "execution_result": {"tool_call_id": "call", "output": "content"}},
+    )
+    case.sink.write(record)
+    before = await case.sink.export_evidence(case.session, {case.run})
+    assert before["tools"][0]["result_available"]
+    deadline = case.now + days * 86400
+    await case.sink.prune(now=deadline - 1)
+    async with database.session() as db:
+        row = (await db.execute(select(logs).where(logs.c.session_id == case.session))).one()
+        assert row.tool_expires_at == deadline
+        assert "content" in row.payload
+    await case.sink.prune(now=deadline)
+    after = await case.sink.export_evidence(case.session, {case.run})
+    assert after["logs"][0]["attributes"] == {
+        "tool_name": "read", "operation_id": "op", "evidence_expired": True,
+    }
+    assert not after["tools"][0]["result_available"]
+    assert after["tools"][0]["outcome"] == event.split(".")[-1]
+    await case.sink.prune(now=case.now + 30 * 86400)
+    assert not (await case.sink.export_evidence(case.session, {case.run}))["logs"]
+
+
+async def test_legacy_tool_log_read_and_backfill(database, retention_case):
+    from app.v2.server.observability.orm import logs
+
+    case = retention_case
+    record = {"event": "tool.call.completed", "timestamp": case.now - 2 * 86400,
+              "attributes": {"arguments": "private", "execution_result": "large", "tool_name": "read"}}
+    async with database.transaction() as db:
+        await db.execute(logs.insert(), [
+            {"session_id": case.session, "run_id": case.run, "payload": json.dumps(dict(record, event=event))}
+            for event in ("tool.call.completed", "other")
+        ])
+    evidence = await case.sink.export_evidence(case.session, {case.run})
+    assert evidence["logs"][0]["attributes"]["evidence_expired"]
+    assert evidence["logs"][1]["attributes"] == record["attributes"]
+    await case.sink.prune(now=case.now)
+    async with database.transaction() as db:
+        rows = (await db.execute(select(logs).where(logs.c.session_id == case.session).order_by(logs.c.id))).all()
+        assert "private" not in rows[0].payload and "large" not in rows[0].payload
+        assert rows[0].tool_expires_at == case.now + 28 * 86400
+        assert rows[1].tool_expires_at == 0
+        assert json.loads(rows[1].payload)["attributes"] == record["attributes"]
+        await db.execute(delete(logs).where(logs.c.session_id == case.session))
+
+
+async def test_tool_retention_upgrades_existing_log_table_twice(tmp_path):
+    from sqlalchemy import inspect, text
+    from app.v2.server.database import DatabaseSettings
+    from app.v2.server.database.schema import create_host_schema
+
+    db = Database(DatabaseSettings(url=f"sqlite+aiosqlite:///{tmp_path}/legacy.db"))
+    await db.start()
+    try:
+        async with db.transaction() as session:
+            await session.execute(text(
+                "CREATE TABLE diagnostic_logs (id INTEGER PRIMARY KEY, session_id TEXT, run_id TEXT, payload TEXT)"
+            ))
+            await session.execute(text("INSERT INTO diagnostic_logs VALUES (1,'s','r','{}')"))
+        await create_host_schema(db)
+        await create_host_schema(db)
+        async with db.session() as session:
+            assert (await session.execute(text("SELECT payload,tool_expires_at FROM diagnostic_logs"))).one() == ("{}", None)
+            connection = await session.connection()
+            indexes = await connection.run_sync(lambda conn: inspect(conn).get_indexes("diagnostic_logs"))
+            assert any(index["column_names"] == ["tool_expires_at"] for index in indexes)
+    finally:
+        await db.stop()
+
+
+async def test_tool_retention_drains_legacy_batches(database, retention_case):
+    from app.v2.server.observability.orm import logs
+
+    case = retention_case
+    payload = json.dumps({"event": "tool.call.failed", "timestamp": case.now - 31 * 86400,
+                          "attributes": {"arguments": "old"}})
+    async with database.transaction() as db:
+        await db.execute(logs.insert(), [
+            {"session_id": case.session, "run_id": case.run, "payload": payload} for _ in range(257)
+        ])
+    assert await case.sink.prune(now=case.now) == 256
+    assert await case.sink.prune(now=case.now) == 1
+    assert await case.sink.prune(now=case.now) == 0
+    assert not (await case.sink.export_evidence(case.session, {case.run}))["logs"]

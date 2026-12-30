@@ -26,7 +26,7 @@ async def _copy_row(db, table, values):
     stored = (await db.execute(select(table).filter_by(
         **{key: values[key] for key in keys}
     ))).mappings().one()
-    if dict(stored) != values:
+    if any(stored[key] != value for key, value in values.items()):
         raise ValueError(f"Conflicting row already exists in {table.name}")
 
 
@@ -65,7 +65,8 @@ async def import_diagnostics(database, path: Path):
                 ("models", models), ("logs", logs), ("dropped", dropped),
                 ("performance_events", events), ("performance_models", timings),
             ):
-                columns = ", ".join(table.c.keys())
+                # The new SQL-only deadline is assigned during incremental retention.
+                columns = ", ".join(key for key in table.c.keys() if key != "tool_expires_at")
                 for record in source.execute(f"SELECT {columns} FROM {name}"):
                     values = dict(record)
                     if table is logs:
