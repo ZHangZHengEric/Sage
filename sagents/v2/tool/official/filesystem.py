@@ -7,6 +7,7 @@ import fnmatch
 import hashlib
 import posixpath
 import re
+from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 from typing import Any, Literal, cast
 
@@ -222,6 +223,17 @@ def _known_not_applied(exc: Exception) -> SageV2Error:
             metadata={"side_effect_state": "not_applied"},
         )
     return SageV2Error(info)
+
+
+def _outcome_unknown(exc: SageV2Error) -> SageV2Error:
+    return SageV2Error(
+        exc.info.model_copy(
+            update={
+                "safe_to_resume": False,
+                "metadata": {**exc.info.metadata, "side_effect_state": "unknown"},
+            }
+        )
+    )
 
 
 def _update_operations_are_applied(
@@ -506,6 +518,160 @@ class FileSystemTools:
             result=result,
         )
 
+    async def _read_if_exists(
+        self, path: str, invocation: ToolInvocation
+    ) -> bytes | None:
+        if not await self.runtime.exists(path, invocation):
+            return None
+        return await self.runtime.read_bytes(path, invocation)
+
+    async def _require_unchanged(
+        self, path: str, expected: bytes | None, invocation: ToolInvocation
+    ) -> None:
+        # Reading again also refreshes the version the local sandbox compares on
+        # write. That is safe only because the content is compared here.
+        if await self._read_if_exists(path, invocation) != expected:
+            raise _known_not_applied(
+                ValueError(
+                    f"{path} changed after the patch was checked. Read it again and "
+                    "reapply the edit."
+                )
+            )
+
+    async def _plan_patch(
+        self, operations: list[dict[str, Any]], invocation: ToolInvocation
+    ) -> tuple[dict[str, bytes | None], dict[str, bytes | None], dict[str, str]]:
+        """Return every touched file before and after the patch, and the moves.
+
+        None is an absent file. A move maps its source to where its text ends up.
+        """
+
+        before: dict[str, bytes | None] = {}
+        after: dict[str, bytes | None] = {}
+        moved: dict[str, str] = {}
+        for operation in operations:
+            name = operation["path"]
+            source = self.runtime.virtual_path(name)
+            target = self.runtime.virtual_path(operation.get("move_to") or name)
+            for path in (source, target):
+                if path not in before:
+                    before[path] = after[path] = await self._read_if_exists(
+                        path, invocation
+                    )
+            current = after[source]
+            if operation["action"] == "add":
+                if current is not None:
+                    raise FileExistsError(name)
+                after[source] = operation["content"].encode()
+                continue
+            if current is None:
+                raise FileNotFoundError(name)
+            after[source] = None
+            if operation["action"] == "update":
+                updated = _apply_hunks(
+                    current.decode("utf-8"), operation["hunks"], name
+                )
+                after[target] = updated.encode()
+                if target != source:
+                    for origin, holder in moved.items():
+                        if holder == source:
+                            moved[origin] = target
+                    moved[source] = target
+        for source, target in moved.items():
+            if target.startswith(f"{source}/"):
+                # The source would have to go before its text is written.
+                raise ValueError(
+                    f"{source} cannot be moved into a directory of its own name. "
+                    "Move it to another path first."
+                )
+        return before, after, moved
+
+    async def _commit_patch(
+        self,
+        before: dict[str, bytes | None],
+        after: dict[str, bytes | None],
+        moved: dict[str, str],
+        invocation: ToolInvocation,
+    ) -> None:
+        """Write the planned files, or restore the ones already changed."""
+
+        changed = [path for path in after if after[path] != before[path]]
+        # A file the patch leaves as it is counts too: it can be the destination
+        # of a move whose source is deleted below.
+        for path, content in before.items():
+            await self._require_unchanged(path, content, invocation)
+        # Deletions go last, so a failed write leaves no deleted file to recreate.
+        # The exception is a file that makes way for a directory of the same name.
+        steps = sorted(
+            changed,
+            key=lambda path: (
+                after[path] is None
+                and not any(other.startswith(f"{path}/") for other in changed)
+            ),
+        )
+        written: list[str] = []
+        started: str | None = None
+        try:
+            for path in steps:
+                content = after[path]
+                if content is None and path in moved:
+                    # The moved text must be in place before its source goes away.
+                    target = moved[path]
+                    held = after[target] if target in written else before[target]
+                    await self._require_unchanged(target, held, invocation)
+                await self._require_unchanged(path, before[path], invocation)
+                started = path
+                if content is None:
+                    await self.runtime.delete_file(path, invocation)
+                else:
+                    await self.runtime.write_bytes(
+                        path, content, invocation, overwrite=before[path] is not None
+                    )
+                written.append(path)
+                started = None
+        except BaseException as exc:
+            if isinstance(exc, FileExistsError) or (
+                isinstance(exc, SageV2Error)
+                and exc.info.metadata.get("side_effect_state") == "not_applied"
+            ):
+                started = None  # Refused, so this file was not changed.
+            if started is None and not written:
+                raise
+            # Undo only what this patch is known to have done. A write that failed may
+            # have changed its file or not, and the content does not prove which, so
+            # that file stays as it is. A failed delete can be undone when the file is
+            # gone: creating it again overwrites nothing.
+            undo = [*reversed(written)]
+            if started is not None and after[started] is None:
+                undo.insert(0, started)
+            # Files come back before new ones go, so moved text always has a place.
+            undo.sort(key=lambda path: before[path] is None)
+            kept: set[str] = set()
+            try:
+                for path in undo:
+                    if path in kept:
+                        continue
+                    content = before[path]
+                    current = await self._read_if_exists(path, invocation)
+                    if current != after[path]:
+                        # Someone else's edit. If it took the place of a moved file,
+                        # the destination is the only copy left of the moved text.
+                        if path in moved and current != content:
+                            kept.add(moved[path])
+                    elif content is not None:
+                        await self.runtime.write_bytes(
+                            path, content, invocation, overwrite=current is not None
+                        )
+                    else:
+                        await self.runtime.delete_file(path, invocation)
+            except SageV2Error as rollback_exc:
+                raise _outcome_unknown(rollback_exc) from exc
+            # Bytes are restored, but modes and created parent directories are not
+            # verified, so no not_applied receipt on this path.
+            if isinstance(exc, SageV2Error):
+                raise _outcome_unknown(exc) from exc
+            raise
+
     @tool(
         description="Apply a structured multi-file patch inside the workspace.",
         side_effect_level=SideEffectLevel.WRITE,
@@ -519,57 +685,23 @@ class FileSystemTools:
     ) -> dict[str, Any]:
         del session_id
         operations = _parse_patch(patch)
-        snapshots: dict[str, bytes | None] = {}
-        changes: list[dict[str, Any]] = []
         async with self._patch_lock:
             try:
-                for operation in operations:
-                    source = self.runtime.virtual_path(operation["path"])
-                    target = self.runtime.virtual_path(
-                        operation.get("move_to") or operation["path"]
-                    )
-                    for value in {source, target}:
-                        if value not in snapshots:
-                            snapshots[value] = (
-                                await self.runtime.read_bytes(value, invocation)
-                                if await self.runtime.exists(value, invocation)
-                                else None
-                            )
-                    action = operation["action"]
-                    if action == "add":
-                        if await self.runtime.exists(source, invocation):
-                            raise FileExistsError(operation["path"])
-                        await self.runtime.write_text(
-                            operation["path"], operation["content"], invocation
-                        )
-                    elif action == "delete":
-                        await self.runtime.delete_file(operation["path"], invocation)
-                    else:
-                        original = await self.runtime.read_text(
-                            operation["path"], invocation
-                        )
-                        updated = _apply_hunks(original, operation["hunks"])
-                        destination = operation.get("move_to") or operation["path"]
-                        await self.runtime.write_text(destination, updated, invocation)
-                        if target != source:
-                            await self.runtime.delete_file(
-                                operation["path"], invocation
-                            )
-                    changes.append(
-                        {
-                            "action": action,
-                            "path": operation["path"],
-                            "move_to": operation.get("move_to"),
-                        }
-                    )
-            except BaseException:
-                for path, content in snapshots.items():
-                    if content is None:
-                        if await self.runtime.exists(path, invocation):
-                            await self.runtime.delete_file(path, invocation)
-                    else:
-                        await self.runtime.write_bytes(path, content, invocation)
-                raise
+                # Work out every file in memory first: a refusal here happens
+                # before any write, so the workspace (modes, parent directories,
+                # concurrent edits) is untouched by us.
+                before, after, moved = await self._plan_patch(operations, invocation)
+            except Exception as exc:
+                raise _known_not_applied(exc) from exc
+            await self._commit_patch(before, after, moved, invocation)
+        changes = [
+            {
+                "action": operation["action"],
+                "path": operation["path"],
+                "move_to": operation.get("move_to"),
+            }
+            for operation in operations
+        ]
         return {
             "status": "success",
             "success": True,
@@ -713,6 +845,22 @@ def _validate_patch_path(raw_path: str) -> str:
     return raw_path
 
 
+class PatchHunkError(ValueError):
+    """A hunk that cannot be placed; the message tells the model what to change."""
+
+
+@dataclass
+class _PatchHunk:
+    anchors: list[str] = field(default_factory=list)
+    lines: list[str] = field(default_factory=list)
+    header: str = ""
+    end_of_file: bool = False
+
+
+# "@@ -10,4 +10,5 @@ heading" and "@@ ... @@" carry positions, not a file line.
+_UNIFIED_HUNK_HEADER = re.compile(r"@@ .*@@(?: |$)")
+
+
 def _parse_patch(patch: str) -> list[dict[str, Any]]:
     lines = patch.splitlines()
     if (
@@ -744,18 +892,26 @@ def _parse_patch(patch: str) -> list[dict[str, Any]]:
             if index < len(lines) - 1 and lines[index].startswith("*** Move to: "):
                 operation["move_to"] = lines[index][13:].strip()
                 index += 1
-            current: list[str] = []
+            current = _PatchHunk()
             while index < len(lines) - 1 and not lines[index].startswith(
                 ("*** Add File: ", "*** Delete File: ", "*** Update File: ")
             ):
-                if lines[index].startswith("@@"):
-                    if current:
+                line = lines[index]
+                if line.startswith("@@"):
+                    if current.lines:
                         operation["hunks"].append(current)
-                    current = []
-                elif lines[index] != "*** End of File":
-                    current.append(lines[index])
+                        current = _PatchHunk()
+                    anchor = line[2:].strip()
+                    if anchor:
+                        current.header = line.strip()
+                        if not _UNIFIED_HUNK_HEADER.match(line):
+                            current.anchors.append(anchor)
+                elif line == "*** End of File":
+                    current.end_of_file = True
+                else:
+                    current.lines.append(line)
                 index += 1
-            if current:
+            if current.lines:
                 operation["hunks"].append(current)
         else:
             raise ValueError(f"invalid patch header: {header}")
@@ -766,24 +922,100 @@ def _parse_patch(patch: str) -> list[dict[str, Any]]:
     return operations
 
 
-def _apply_hunks(original: str, hunks: list[list[str]]) -> str:
-    lines = original.splitlines()
-    for hunk in hunks:
-        old = [line[1:] for line in hunk if line.startswith((" ", "-"))]
-        new = [line[1:] for line in hunk if line.startswith((" ", "+"))]
-        if not old:
-            lines.extend(new)
-            continue
-        match = next(
-            (
-                index
-                for index in range(0, len(lines) - len(old) + 1)
-                if lines[index : index + len(old)] == old
-            ),
-            None,
+def _anchor_start(texts: list[str], hunk: _PatchHunk, label: str) -> int:
+    start = 0
+    for anchor in hunk.anchors:
+        found = next(
+            (i for i in range(start, len(texts)) if texts[i].strip() == anchor), None
         )
-        if match is None:
-            raise ValueError("patch hunk context was not found")
-        lines[match : match + len(old)] = new
-    trailing = "\n" if original.endswith("\n") or lines else ""
-    return "\n".join(lines) + trailing
+        if found is None:
+            raise PatchHunkError(
+                f"{label}: the line '@@ {anchor}' was not found. After '@@', copy one "
+                "whole line of the file that comes before the change, or use a bare "
+                "'@@'."
+            )
+        start = found + 1
+    return start
+
+
+def _locate_hunk(
+    texts: list[str], hunk: _PatchHunk, old: list[str], cursor: int, label: str
+) -> int:
+    """Return the only line where the hunk fits, or explain what is unclear."""
+
+    start = _anchor_start(texts, hunk, label)
+    # The hunk may repeat its anchor as the first context line. Earlier hunks
+    # have already used the lines before the cursor.
+    start = max(start - 1, cursor)
+
+    last = len(texts) - len(old)
+    if hunk.end_of_file and last >= start and texts[last:] == old:
+        return last
+    matches = [
+        i
+        for i in range(start, last + 1)
+        if texts[i] == old[0] and texts[i : i + len(old)] == old
+    ]
+    if not matches:
+        raise PatchHunkError(
+            f"{label}: patch hunk context was not found"
+            + (f" from line {start + 1} on" if start else "")
+            + ". Read the file again and copy its lines exactly; hunks must follow "
+            "the order of the file."
+        )
+    if len(matches) > 1:
+        shown = ", ".join(str(i + 1) for i in matches[:5])
+        raise PatchHunkError(
+            f"{label}: patch hunk context matches {len(matches)} places (lines "
+            f"{shown}{', ...' if len(matches) > 5 else ''}). Add unchanged lines "
+            "around the change until it matches only one"
+            + ("." if hunk.anchors else ", or name an earlier line with '@@ <line>'.")
+        )
+    return matches[0]
+
+
+def _apply_hunks(original: str, hunks: list[_PatchHunk], path: str) -> str:
+    texts = original.splitlines()
+    lines = original.splitlines(keepends=True)
+    endings = [line[len(text) :] for line, text in zip(lines, texts)]
+    newline = max(("\n", "\r\n", "\r"), key=endings.count)
+    unterminated = bool(endings) and not endings[-1]
+    if unterminated:
+        lines[-1] += newline
+
+    updated: list[str] = []
+    appended: list[str] = []
+    cursor = 0
+    for number, hunk in enumerate(hunks, start=1):
+        old = [line[1:] for line in hunk.lines if line.startswith((" ", "-"))]
+        if not old:
+            if hunk.header:
+                # Without context lines the header cannot say where the text
+                # goes (it used to be ignored, so additions landed in the
+                # wrong class); a bare '@@' keeps the append behaviour.
+                _anchor_start(texts, hunk, f"{path}, hunk {number}")
+                raise PatchHunkError(
+                    f"{path}, hunk {number}: additions under '{hunk.header}' "
+                    "need an unchanged context line to say where they go. Include "
+                    "the neighbouring line(s) with a leading space, or use a bare "
+                    "'@@' to append at the end of the file."
+                )
+            appended.extend(
+                line[1:] + newline for line in hunk.lines if line.startswith("+")
+            )
+            continue
+        start = _locate_hunk(texts, hunk, old, cursor, f"{path}, hunk {number}")
+        updated.extend(lines[cursor:start])
+        cursor = start
+        for line in hunk.lines:
+            if line.startswith("+"):
+                updated.append(line[1:] + newline)
+            elif line.startswith((" ", "-")):
+                if line.startswith(" "):
+                    updated.append(lines[cursor])
+                cursor += 1
+    updated.extend(lines[cursor:])
+    updated.extend(appended)
+    if unterminated and updated:
+        updated[-1] = updated[-1].splitlines()[0]
+    return "".join(updated)
