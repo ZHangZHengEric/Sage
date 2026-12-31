@@ -18,6 +18,7 @@ Sage is an **RSI Agent Harness**, bringing task execution, independent evaluatio
 | Your goal | Start here |
 | --- | --- |
 | Understand how RSI improves a Package | [RSI workflow](applications/RSI.md) |
+| Compare harnesses on the same tasks with DeepSeek models | [sagents benchmarks](BENCHMARK.md) |
 | Inspect an iteration without a model key | [First RSI run](applications/FIRST_RSI_RUN.md) |
 | Install Desktop and use RSI | [Desktop](applications/DESKTOP.md) |
 | Talk with an agent on macOS | [Sage Voice setup (中文)](https://github.com/ZHangZHengEric/Sage/blob/main/app/v2/voice/README.md) |

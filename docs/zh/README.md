@@ -18,6 +18,7 @@ Sage 是一个 **RSI Agent Harness**，整合任务执行、独立评测与递�
 | 你的目标 | 从这里开始 |
 | --- | --- |
 | 理解 RSI 如何改进 Package | [RSI 流程](applications/RSI.md) |
+| 查看 DeepSeek 模型下的框架同题对比 | [sagents 框架评测](BENCHMARK.md) |
 | 无需模型密钥体验一次迭代 | [首次 RSI 运行](applications/FIRST_RSI_RUN.md) |
 | 安装桌面端并使用 RSI | [Desktop](applications/DESKTOP.md) |
 | 在 macOS 上与智能体语音对话 | [Sage Voice 启动与配置](https://github.com/ZHangZHengEric/Sage/blob/main/app/v2/voice/README.md) |
