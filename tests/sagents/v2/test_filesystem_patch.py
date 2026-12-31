@@ -683,15 +683,17 @@ async def test_chained_move_keeps_its_source_when_the_written_file_was_edited(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("sandbox", ["local", "in-memory"])
 @pytest.mark.parametrize(
-    ("left", "expected"),
+    "left",
     [
-        pytest.param("external edit\n", "external edit\n", id="external-edit"),
-        pytest.param("tw", "one\n", id="half-written"),
-        pytest.param("two\n", "one\n", id="written"),
+        pytest.param("external edit\n", id="other-text"),
+        # These look like a write of ours that stopped, but can be an edit too.
+        pytest.param("", id="empty"),
+        pytest.param("tw", id="start-of-the-new-text"),
+        pytest.param("two\n", id="the-new-text"),
     ],
 )
-async def test_failed_write_restores_only_what_the_patch_wrote(
-    tmp_path: Path, sandbox: str, left: str, expected: str
+async def test_failed_write_leaves_its_file_as_it_is(
+    tmp_path: Path, sandbox: str, left: str
 ) -> None:
     plugin, read, edit = await workspace_with(
         sandbox, tmp_path, {"a.txt": "one\n", "b.txt": "one\n"}
@@ -713,7 +715,50 @@ async def test_failed_write_restores_only_what_the_patch_wrote(
         )
 
     assert read("a.txt") == "one\n"
-    assert read("b.txt") == expected
+    assert read("b.txt") == left
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("sandbox", ["local", "in-memory"])
+@pytest.mark.parametrize(
+    ("deleted", "left", "source", "destination"),
+    [
+        pytest.param(True, None, "one\n", None, id="deleted"),
+        pytest.param(False, None, "one\n", None, id="not-deleted"),
+        # Someone else took the name, so the destination keeps the moved text.
+        pytest.param(True, "external edit\n", "external edit\n", "two\n", id="replaced"),
+    ],
+)
+async def test_failed_delete_never_loses_the_moved_text(
+    tmp_path: Path,
+    sandbox: str,
+    deleted: bool,
+    left: str | None,
+    source: str,
+    destination: str | None,
+) -> None:
+    plugin, read, edit = await workspace_with(sandbox, tmp_path, {"a.txt": "one\n"})
+    filesystem = plugin.runtime.sandbox.filesystem
+    delete = filesystem.delete
+
+    async def failing(path, *args, **kwargs):
+        filesystem.delete = delete
+        if deleted:
+            await delete(path, *args, **kwargs)
+        if left is not None:
+            edit("a.txt", left)
+        raise OSError("disk error")
+
+    filesystem.delete = failing
+
+    with pytest.raises(OSError, match="disk error"):
+        await plugin.executor.execute(
+            patch_call("*** Update File: a.txt\n*** Move to: b.txt\n@@\n-one\n+two"),
+            CONTEXT,
+        )
+
+    assert read("a.txt") == source
+    assert read("b.txt") == destination
 
 
 @pytest.mark.asyncio
@@ -777,6 +822,62 @@ async def test_edit_made_right_before_a_local_write_is_kept(
         await plugin.executor.execute(patch_call(operation), CONTEXT)
 
     assert (tmp_path / name).read_text() == "someone else\n"
+
+
+@pytest.mark.asyncio
+async def test_failed_patch_keeps_moved_text_when_the_source_cannot_come_back(
+    tmp_path: Path,
+) -> None:
+    (tmp_path / "p").write_text("one\n")
+    (tmp_path / "b.txt").write_text("one\n")
+    plugin = await plugin_for(tmp_path)
+
+    def fail() -> None:
+        raise OSError("disk error")
+
+    before_first(plugin, "write_bytes", "b.txt", fail)
+
+    # The new directory p stays, so the file p cannot be written again.
+    with pytest.raises(OSError):
+        await plugin.executor.execute(
+            patch_call(
+                "*** Update File: p\n*** Move to: q\n@@\n-one\n+two",
+                "*** Add File: p/x.txt\n+x",
+                "*** Update File: b.txt\n@@\n-one\n+two",
+            ),
+            CONTEXT,
+        )
+
+    assert (tmp_path / "q").read_text() == "two\n"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "sections",
+    [
+        pytest.param(
+            ("*** Update File: p\n*** Move to: p/x.txt\n@@\n-one\n+two",), id="direct"
+        ),
+        pytest.param(
+            (
+                "*** Update File: p\n*** Move to: q\n@@\n-one\n+two",
+                "*** Update File: q\n*** Move to: p/x.txt\n@@\n-two\n+three",
+            ),
+            id="chained",
+        ),
+    ],
+)
+async def test_move_into_a_directory_of_its_own_name_is_refused(
+    tmp_path: Path, sections: tuple[str, ...]
+) -> None:
+    (tmp_path / "p").write_text("one\n")
+    plugin = await plugin_for(tmp_path)
+
+    with pytest.raises(SageV2Error, match="a directory of its own name") as caught:
+        await plugin.executor.execute(patch_call(*sections), CONTEXT)
+
+    assert caught.value.info.metadata["side_effect_state"] == "not_applied"
+    assert (tmp_path / "p").read_text() == "one\n"
 
 
 @pytest.mark.asyncio

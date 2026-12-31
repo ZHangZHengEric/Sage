@@ -577,6 +577,13 @@ class FileSystemTools:
                         if holder == source:
                             moved[origin] = target
                     moved[source] = target
+        for source, target in moved.items():
+            if target.startswith(f"{source}/"):
+                # The source would have to go before its text is written.
+                raise ValueError(
+                    f"{source} cannot be moved into a directory of its own name. "
+                    "Move it to another path first."
+                )
         return before, after, moved
 
     async def _commit_patch(
@@ -630,23 +637,31 @@ class FileSystemTools:
                 started = None  # Refused, so this file was not changed.
             if started is None and not written:
                 raise
-            # Restore only what this patch wrote. Anything else in a file now is
-            # someone else's edit, also in the file whose step failed.
+            # Undo only what this patch is known to have done. A write that failed may
+            # have changed its file or not, and the content does not prove which, so
+            # that file stays as it is. A failed delete can be undone when the file is
+            # gone: creating it again overwrites nothing.
+            undo = [*reversed(written)]
+            if started is not None and after[started] is None:
+                undo.insert(0, started)
+            # Files come back before new ones go, so moved text always has a place.
+            undo.sort(key=lambda path: before[path] is None)
+            kept: set[str] = set()
             try:
-                for path in [*([started] if started else []), *reversed(written)]:
-                    current = await self._read_if_exists(path, invocation)
-                    content, planned = before[path], after[path]
-                    # A write that stopped half way leaves the start of the new text.
-                    partial = (
-                        path == started
-                        and current is not None
-                        and planned is not None
-                        and planned.startswith(current)
-                    )
-                    if current == content or (current != planned and not partial):
+                for path in undo:
+                    if path in kept:
                         continue
-                    if content is not None:
-                        await self.runtime.write_bytes(path, content, invocation)
+                    content = before[path]
+                    current = await self._read_if_exists(path, invocation)
+                    if current != after[path]:
+                        # Someone else's edit. If it took the place of a moved file,
+                        # the destination is the only copy left of the moved text.
+                        if path in moved and current != content:
+                            kept.add(moved[path])
+                    elif content is not None:
+                        await self.runtime.write_bytes(
+                            path, content, invocation, overwrite=current is not None
+                        )
                     else:
                         await self.runtime.delete_file(path, invocation)
             except SageV2Error as rollback_exc:
