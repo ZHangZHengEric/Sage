@@ -1,14 +1,18 @@
 import asyncio
+import json
 import os
 import socket
 import sys
 import tempfile
+import threading
 import unittest
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, cast
 from unittest.mock import patch
 
 import anyio
+import httpx
 from mcp import ClientSession, ErrorData, StdioServerParameters
 from mcp.shared.exceptions import McpError
 
@@ -556,50 +560,67 @@ class TestMcpHttpClientPool(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(FakeClient.calls, 2)
         await pool.close_all(drain=False)
 
-    async def test_server_restart_session_terminated_reconnects_and_retries_safely(
-        self,
-    ):
-        pool = McpConnectionPool()
+    async def test_error_from_the_tool_call_is_not_retried(self):
+        terminated = McpError(ErrorData(code=32600, message="Session terminated"))
+        errors = [
+            terminated,
+            anyio.ClosedResourceError(),
+            httpx.ConnectError("refused"),
+            BaseExceptionGroup("mixed", [terminated, httpx.ReadError("lost")]),
+            BaseExceptionGroup(
+                "nested",
+                [BaseExceptionGroup("inner", [anyio.ClosedResourceError()])],
+            ),
+        ]
+        for params_cls in (StreamableHttpServerParameters, SseServerParameters):
+            for error in errors:
 
+                class FakeClient(_BaseFakeFastMCPClient):
+                    instances = []
+                    calls = 0
+
+                    async def call_tool_mcp(self, name, arguments, timeout=None):
+                        type(self).calls += 1
+                        if type(self).calls == 1:
+                            raise error
+                        return _FakeResult()
+
+                pool = McpConnectionPool()
+                params = params_cls(url="http://mcp.example")
+                with self.subTest(params=params_cls.__name__, error=error), patch(
+                    "sagents.v1.tool.mcp_connection_pool.FastMCPClient", FakeClient
+                ):
+                    with self.assertRaises(type(error)) as caught:
+                        await pool.call_tool("server", params, "pay", {})
+                    self.assertIs(caught.exception, error)
+                    self.assertEqual(FakeClient.calls, 1)
+
+                    # The next independent call still works.
+                    result = await pool.call_tool("server", params, "pay", {})
+                    self.assertIsInstance(result, _FakeResult)
+                await pool.close_all(drain=False)
+
+    async def test_tool_does_not_run_when_listing_the_tools_times_out(self):
         class FakeClient(_BaseFakeFastMCPClient):
             instances = []
             calls = 0
 
+            async def list_tools(self):
+                await asyncio.Event().wait()
+
             async def call_tool_mcp(self, name, arguments, timeout=None):
                 type(self).calls += 1
-                if len(type(self).instances) == 1:
-                    raise McpError(ErrorData(code=32600, message="Session terminated"))
                 return _FakeResult()
 
+        pool = McpConnectionPool()
         params = StreamableHttpServerParameters(url="http://mcp.example")
         with patch("sagents.v1.tool.mcp_connection_pool.FastMCPClient", FakeClient):
-            result = await pool.call_tool("server", params, "echo", {})
-
-        self.assertIsInstance(result, _FakeResult)
-        self.assertEqual(len(FakeClient.instances), 2)
-        self.assertEqual(FakeClient.calls, 2)
-        await pool.close_all(drain=False)
-
-    async def test_closed_local_sse_stream_reconnects_before_sending(self):
-        pool = McpConnectionPool()
-
-        class FakeClient(_BaseFakeFastMCPClient):
-            instances = []
-            calls = 0
-
-            async def call_tool_mcp(self, name, arguments, timeout=None):
-                type(self).calls += 1
-                if len(type(self).instances) == 1:
-                    raise anyio.ClosedResourceError()
-                return _FakeResult()
-
-        params = SseServerParameters(url="http://mcp.example")
-        with patch("sagents.v1.tool.mcp_connection_pool.FastMCPClient", FakeClient):
-            result = await pool.call_tool("server", params, "echo", {})
-
-        self.assertIsInstance(result, _FakeResult)
-        self.assertEqual(len(FakeClient.instances), 2)
-        self.assertEqual(FakeClient.calls, 2)
+            with self.assertRaises(asyncio.TimeoutError):
+                await pool.call_tool(
+                    "server", params, "pay", {}, {"list_tools_timeout_seconds": 0.01}
+                )
+        self.assertEqual(FakeClient.calls, 0)
+        self.assertEqual(len(FakeClient.instances), 1)
         await pool.close_all(drain=False)
 
     async def test_request_timeout_does_not_cancel_other_calls(self):
@@ -644,6 +665,8 @@ class TestMcpHttpClientPool(unittest.IsolatedAsyncioTestCase):
             instances = []
 
             async def list_tools(self):
+                if not long_started.is_set():
+                    return []
                 raise asyncio.TimeoutError("list_tools timed out")
 
             async def call_tool_mcp(self, name, arguments, timeout=None):
@@ -790,6 +813,123 @@ class TestMcpHttpClientPool(unittest.IsolatedAsyncioTestCase):
 
         self.assertEqual(FakeClient.observed_timeout, 1800.0)
         await pool.close_all(drain=False)
+
+
+class _ForgetfulMcpHandler(BaseHTTPRequestHandler):
+    """An MCP server that forgets its sessions once, like after a restart."""
+
+    protocol_version = "HTTP/1.1"
+
+    def log_message(self, format, *args):
+        pass
+
+    def _reply(self, status, body=None, headers=()):
+        data = b"" if body is None else json.dumps(body).encode()
+        self.send_response(status)
+        self.send_header("Content-Type", "application/json")
+        self.send_header("Content-Length", str(len(data)))
+        for header in headers:
+            self.send_header(*header)
+        self.end_headers()
+        self.wfile.write(data)
+
+    def _forget(self, moment):
+        server = cast(Any, self.server)
+        if server.forget != moment or server.forgotten:
+            return False
+        server.forgotten = server.session
+        return True
+
+    def do_GET(self):
+        self._reply(405)
+
+    def do_DELETE(self):
+        self._reply(200)
+
+    def do_POST(self):
+        server = cast(Any, self.server)
+        message = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+        method = message["method"]
+        headers = []
+        if method == "initialize":
+            server.session += 1
+            headers = [("mcp-session-id", str(server.session))]
+            result = {
+                "protocolVersion": message["params"]["protocolVersion"],
+                "capabilities": {"tools": {}},
+                "serverInfo": {"name": "forgetful", "version": "1"},
+            }
+        elif int(self.headers["mcp-session-id"]) <= server.forgotten:
+            return self._reply(404)
+        elif "id" not in message:
+            return self._reply(202)
+        elif method == "tools/list":
+            if self._forget("listing"):
+                return self._reply(404)
+            result = {"tools": server.tools}
+        else:
+            if self._forget("before_call"):
+                return self._reply(404)
+            server.paid += 1
+            if self._forget("error_reply"):
+                error = {"code": 32600, "message": "Session terminated"}
+                return self._reply(
+                    200, {"jsonrpc": "2.0", "id": message["id"], "error": error}
+                )
+            self._forget("after_call")
+            result = {"content": [{"type": "text", "text": "ok"}]}
+        self._reply(
+            200, {"jsonrpc": "2.0", "id": message["id"], "result": result}, headers
+        )
+
+
+class TestMcpHttpSessionLoss(unittest.IsolatedAsyncioTestCase):
+    TOOL = {"name": "pay", "inputSchema": {"type": "object"}}
+
+    async def _pay(self, forget, tools=(TOOL,)):
+        """Return how often the tool ran, and what the caller got."""
+        server = cast(Any, ThreadingHTTPServer(("127.0.0.1", 0), _ForgetfulMcpHandler))
+        server.forget, server.tools = forget, list(tools)
+        server.session = server.forgotten = server.paid = 0
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.server_close)
+        self.addCleanup(server.shutdown)
+        pool = McpConnectionPool()
+        self.addAsyncCleanup(pool.close_all, drain=False)
+        params = StreamableHttpServerParameters(
+            url=f"http://127.0.0.1:{server.server_port}/mcp"
+        )
+        try:
+            result = await asyncio.wait_for(pool.call_tool("s", params, "pay", {}), 20)
+        except Exception as exc:
+            return server.paid, exc
+        return server.paid, result.content[0].text
+
+    async def test_session_lost_after_the_reply(self):
+        self.assertEqual(await self._pay("after_call"), (1, "ok"))
+
+    async def test_session_lost_after_the_reply_of_an_unlisted_tool(self):
+        paid, error = await self._pay("after_call", tools=())
+        self.assertEqual(paid, 1)
+        self.assertIsInstance(error, McpError)
+
+    async def test_same_error_whether_or_not_the_tool_ran(self):
+        for forget, runs in (("before_call", 0), ("error_reply", 1)):
+            with self.subTest(forget):
+                paid, error = await self._pay(forget)
+                self.assertEqual(paid, runs)
+                self.assertIsInstance(error, McpError)
+                self.assertEqual(error.error.code, 32600)
+                self.assertEqual(error.error.message, "Session terminated")
+
+    async def test_session_lost_before_the_tools_are_listed(self):
+        self.assertEqual(await self._pay("listing"), (1, "ok"))
+
+    async def test_reply_that_fails_validation(self):
+        tool = {**self.TOOL, "outputSchema": {"type": "object"}}
+        paid, error = await self._pay(None, tools=[tool])
+        self.assertEqual(paid, 1)
+        self.assertIsInstance(error, RuntimeError)
 
 
 @unittest.skipUnless(

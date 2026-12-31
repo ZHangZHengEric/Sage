@@ -789,6 +789,8 @@ class McpHttpClientPoolEntry:
                         tool_call_id=tool_call_id,
                     )
                 )
+            if isinstance(self.server_params, StreamableHttpServerParameters):
+                await self._list_tools_before_call(client)
             result = await client.call_tool_mcp(
                 tool_name,
                 arguments,
@@ -819,6 +821,24 @@ class McpHttpClientPoolEntry:
             await self._close_client_instance(client)
             if registered:
                 await self._checkin_client(client)
+
+    async def _list_tools_before_call(self, client: FastMCPClient) -> None:
+        # The SDK validates a result against the listed tools, and lists them after
+        # the reply if the session has not done so. Losing the session there would
+        # lose the result of a call that succeeded.
+        try:
+            await asyncio.wait_for(
+                client.list_tools(),
+                timeout=self.list_tools_timeout_seconds,
+            )
+        except asyncio.TimeoutError:
+            raise
+        except Exception as exc:
+            if not _is_connection_error(exc):
+                raise
+            raise McpConnectionStaleError(
+                f"MCP connection failed before the tool call: {exc}"
+            ) from exc
 
     async def _warn_if_call_stalled(
         self,
@@ -1046,17 +1066,12 @@ class McpConnectionPool:
                         f"server={key}, tool={tool_name}, error={exc}"
                     )
                 except Exception as exc:
-                    safe_to_retry = _is_safe_to_retry_session_error(exc)
-                    if entry.closed or safe_to_retry:
+                    if entry.closed or _is_safe_to_retry_session_error(exc):
                         await self._discard_http_client_entry(key, entry)
-                    if safe_to_retry and attempt + 1 < attempts:
-                        call_logger.warning(
-                            f"MCP session unavailable before tool execution; "
-                            f"reconnecting once: server={key}, tool={tool_name}"
-                        )
-                        continue
                     # The request may already have reached the MCP server. Do not
-                    # retry automatically because tools may have side effects.
+                    # retry automatically because tools may have side effects. The
+                    # error can't rule that out: the SDK reports a 404 exactly like
+                    # an error reply from a tool that ran.
                     raise
         entry = await self._get_or_create_entry(server_name, server_params, config)
         return await entry.call_tool(tool_name, arguments, tool_call_id=tool_call_id)
