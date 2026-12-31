@@ -244,6 +244,13 @@ class LLMContinuationJudge:
             },
         )
         original = request
+        evidence = request.messages[1]
+
+        def remember_summary(message: ModelMessage) -> None:
+            # Schema repairs must not restore an input already rejected for size.
+            nonlocal evidence
+            evidence = message
+
         attempts: list[UsageSummary] = []
         from sagents.v2.model.recovery_scope import current_recovery_scope
         scope = current_recovery_scope()
@@ -252,7 +259,7 @@ class LLMContinuationJudge:
         for attempt in range(limit + 1):
             completed = None
             async for event in stream_auxiliary_model(
-                self.model, request, timeout_seconds=self.timeout_seconds,
+                self.model, request, timeout_seconds=self.timeout_seconds, on_summary=remember_summary,
                 timeout_error=auxiliary_model_timeout_error(
                     code="agent.continuation.judge_timeout", operation="LLM continuation Judge",
                     timeout_seconds=self.timeout_seconds, plugin_id="sage.agent.continuation.llm-judge",
@@ -297,7 +304,9 @@ class LLMContinuationJudge:
                 "request_id": new_id("judge_repair"),
                 "messages": (
                     original.messages[0],
-                    ModelMessage(role="user", content=(TextBlock(text=judge_input + correction),)),
+                    evidence,
+                    ModelMessage(role="user", content=(TextBlock(text=correction),),
+                                 metadata={"inference_view_only": True, "runtime_continuation_guidance": True}),
                 ),
             })
         raise AssertionError("unreachable Judge recovery state")

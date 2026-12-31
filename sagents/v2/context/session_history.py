@@ -17,8 +17,8 @@ from sagents.v2.context.plugins.run_history_window import RecentRunHistoryWindow
 from sagents.v2.context.message_time import FROZEN_TIME_KEY, frozen_time_context, historical_time_context
 from sagents.v2.contracts.conversation import order_tool_context
 from sagents.v2.contracts.commands import StartRun
-from sagents.v2.contracts.events import ContinuationEventData, ItemEventData, RuntimeEvent
-from sagents.v2.contracts.errors import SageV2Error, error_diagnostic_message
+from sagents.v2.contracts.events import ContinuationEventData, ItemEventData, RunEventData, RuntimeEvent
+from sagents.v2.contracts.errors import RuntimeErrorInfo, SageV2Error, error_diagnostic_message
 from sagents.v2.contracts.items import (
     ItemStatus,
     MessageItemData,
@@ -38,8 +38,12 @@ from sagents.v2.contracts.session_commit import (
     SessionCommitProposalStatus,
 )
 from sagents.v2.model import ModelMessage, ModelToolCall
+from sagents.v2.model.recovery_presentation import historical_failure_message
 from sagents.v2.runtime.observability.timing import measure_framework_phase
 from sagents.v2.runtime.session.write_format import LEGACY_SESSION_WRITES
+
+
+_TIMED_EVENTS = ("continuation.decided", "run.failed")
 
 
 class SessionHistoryReader(Protocol):
@@ -109,7 +113,8 @@ class SessionEventModelProjector:
 
     Tool-call Items are folded into the assistant message from the same Step,
     and ToolResult Items become provider-neutral `tool` messages. Cancellation
-    closes missing tool pairs with explicit unknown-outcome messages. Other
+    closes missing tool pairs with explicit unknown-outcome messages. A failed
+    Run contributes one bounded report at its terminal event. Other
     lifecycle, reasoning, usage, policy, and protocol events are ignored. The
     normal ContextAssembler sanitizer performs the final complete-pair check.
     """
@@ -121,7 +126,8 @@ class SessionEventModelProjector:
         {Visibility.PUBLIC, Visibility.MODEL_VISIBLE}
     )
 
-    def __init__(self, *, judge_metadata: bool = True):
+    def __init__(self, *, judge_metadata: bool = True, include_run_failures: bool = not LEGACY_SESSION_WRITES):
+        self.include_run_failures = include_run_failures
         self.judge_metadata = judge_metadata
 
     def project(self, events: tuple[RuntimeEvent, ...]) -> tuple[ModelMessage, ...]:
@@ -136,19 +142,19 @@ class SessionEventModelProjector:
         projected: list[_ProjectedMessage] = []
         cancelled: set[str] = set()
         seen_items: set[str] = set()
-        continuation_times: dict[str, datetime] = {}
+        event_times: dict[str, datetime] = {}
         async for events in batches:
             self._append(events, projected, seen_items, cancelled)
             if item_times is not None:
                 for event in events:
-                    if event.type == "continuation.decided":
-                        continuation_times[event.event_id] = event.occurred_at
+                    if event.type in _TIMED_EVENTS:
+                        event_times[event.event_id] = event.occurred_at
                     data = event.data
                     if (isinstance(data, ItemEventData) and data.item is not None
                             and data.operation in {"completed", "snapshot"}):
                         item_times.setdefault(data.item.item_id, event.occurred_at)
         if item_times is not None:
-            item_times.update(continuation_times)
+            item_times.update(event_times)
         return self._finish(projected, cancelled)
 
     def _append(self, events, projected, seen_items, cancelled):
@@ -156,6 +162,10 @@ class SessionEventModelProjector:
             if event.type == "run.cancelled":
                 cancelled.add(event.run_id)
             data = event.data
+            if event.type == "run.failed" and isinstance(data, RunEventData):
+                if self.include_run_failures:
+                    projected.append(self._failure(event, data.error))
+                continue
             if (
                 event.type == "continuation.decided"
                 and isinstance(data, ContinuationEventData)
@@ -343,6 +353,31 @@ class SessionEventModelProjector:
             return None
         return decoded if isinstance(decoded, dict) else None
 
+    @classmethod
+    def _failure(cls, event: RuntimeEvent, error: RuntimeErrorInfo | None) -> _ProjectedMessage:
+        facts = {}
+        if error is not None:
+            facts.update(error_code=error.code, category=error.category.value)
+            stage = error.metadata.get("stage")
+            if stage in ("tool_selection", "memory_recall", "request_preparation", "model", "continuation", "preload"):
+                facts["stage"] = stage
+            if stage == "tool_selection" and error.metadata.get("tool_execution_started") is False:
+                facts["tool_execution_started"] = False
+            if message := historical_failure_message(error):
+                facts["message"] = message
+        text = (
+            "Historical run failed. Explain only recorded facts. If the cause or outcome is unknown, "
+            "say so. Do not infer a tool failure or repeat an operation from this report alone.\n"
+            + json.dumps(facts, separators=(",", ":"))
+        )
+        return _ProjectedMessage(
+            message=ModelMessage(
+                role="assistant", content=(TextBlock(text=text),),
+                metadata={**cls._metadata(event, event.event_id), "source": "run_failure", "synthetic": True},
+            ),
+            step_key=(event.run_id, event.turn_id, event.step_id),
+        )
+
     @staticmethod
     def _metadata(event: RuntimeEvent, item_id: str) -> dict[str, str]:
         return {
@@ -507,7 +542,7 @@ class SessionHistoryLedgerBuilder:
         if window is not None and window.max_age_seconds is not None:
             item_times = {}
             for event in events:
-                if event.type == "continuation.decided":
+                if event.type in _TIMED_EVENTS:
                     item_times[event.event_id] = event.occurred_at
                 data = event.data
                 if isinstance(data, ItemEventData) and data.item is not None:
@@ -689,7 +724,7 @@ class SessionHistoryLedgerBuilder:
                     item_times[data.item.item_id] = event.occurred_at
             item_times.update(
                 (event.event_id, event.occurred_at)
-                for event in events if event.type == "continuation.decided"
+                for event in events if event.type in _TIMED_EVENTS
             )
         return self.projector.project(events)
 
@@ -738,7 +773,9 @@ class SessionHistoryLedgerBuilder:
     async def rebuild_before_judge_metadata(self, command, *, run_id, base, through_run_sequence, events):
         """Reproduce the original agent-loop/4 projection for hash verification only."""
         legacy = SessionHistoryLedgerBuilder(
-            self.reader, SessionEventModelProjector(judge_metadata=False),
+            self.reader, SessionEventModelProjector(
+                judge_metadata=False, include_run_failures=self.projector.include_run_failures,
+            ),
             history_window=self.history_window, context_budget=self.context_budget,
         )
         if base is None:

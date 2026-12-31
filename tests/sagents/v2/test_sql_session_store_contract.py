@@ -87,6 +87,34 @@ async def test_small_sql_execution_snapshot_accepts_already_validated_events():
     assert await prepared.read_events(handle.run_id) == expected
 
 
+@pytest.mark.parametrize("head, sequences, detail", [
+    (2, [1, 2, 3], "observed_last=3)"),
+    (3, [1, 2], "observed_last=2)"),
+    (3, [], "observed_last=None)"),
+    (3, [1, 3, 4], "observed_last=4, expected=2, observed=3)"),
+    (3, [1, 2, 2], "observed_last=2, expected=3, observed=2)"),
+])
+async def test_sql_run_sequence_error_reports_boundaries_without_content(head, sequences, detail):
+    from sagents.v2.runtime.session.plugins._shared.aggregate import DurableAggregateCache
+
+    source = SessionStoreCoordinator()
+    handle = (await source.create_run(command(), CONTEXT)).handle
+    payload = await source.export_session_state(handle.session_id)
+    payload["runs"][0]["last_run_sequence"] = head
+    events = payload["run_events"][handle.run_id]
+    del events[len(sequences):]
+    for event, sequence in zip(events, sequences, strict=True):
+        event["run_sequence"] = sequence
+
+    with pytest.raises(SageV2Error) as caught:
+        DurableAggregateCache._prepare_session(payload)
+    info = caught.value.info
+    assert info.code == "session_store.corrupt_sequence"
+    assert f"session_revision={payload['sessions'][0]['revision']}, run_revision=0, state=queued" in info.message
+    assert f"last_run_sequence={head}, event_count={len(sequences)}, {detail}" in info.message
+    assert "hello" not in info.message
+
+
 async def test_authorization_loads_persisted_session_before_owner_check():
     source = SessionStoreCoordinator()
     created = await source.create_run(command(), CONTEXT)

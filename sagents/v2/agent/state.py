@@ -9,6 +9,7 @@ from typing import Annotated, Literal
 from pydantic import Field, TypeAdapter
 
 from sagents.v2.model.contracts import ModelMessage
+from sagents.v2.runtime.session.write_format import LEGACY_SESSION_WRITES
 from sagents.v2.contracts.model_recovery import ModelRecoveryState
 from sagents.v2.agent.policy.tool_policy import ToolPolicyDecision
 from sagents.v2.tool.contracts import ToolCall
@@ -33,6 +34,8 @@ class AgentLoopCheckpointState(StrictModel):
     step_number: int = Field(ge=1)
     messages: tuple[ModelMessage, ...] = ()
     ledger_digest: str | None = None
+    # Older checkpoints hashed a ledger without terminal failure reports.
+    history_includes_failures: bool = not LEGACY_SESSION_WRITES
     # Present only for SQL-selected, size-limited history windows. Legacy
     # checkpoints still verify the original full ledger against their hash.
     storage_history_base: tuple[ModelMessage, ...] | None = None
@@ -142,6 +145,8 @@ class AgentLoopCheckpointCodec:
             "retry_model_step",
             "recovery_run_prefix",
         }
+        if not state.history_includes_failures:
+            excluded.add("history_includes_failures")
         if state.goal_reply_summary is None:
             excluded.add("goal_reply_summary")
         if not include_history_base:
@@ -192,6 +197,7 @@ class AgentLoopCheckpointCodec:
     @staticmethod
     def decode(payload: dict) -> AgentLoopCheckpointState:
         payload = dict(payload)
+        payload.setdefault("history_includes_failures", False)
         if "model_recovery" not in payload:
             transient = int(payload.get("provider_retry_attempts") or 0)
             arguments = int(payload.get("model_argument_recovery_attempts") or 0)

@@ -250,3 +250,48 @@ async def test_canonical_stream_reconciles_a_preview_before_finishing(family, co
             (repair_cursor, "先显示后半段", True),
         ]
         assert all(f["type"] != content_type for _, f in await project(repair_cursor))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", ["step.started", "run.completed"])
+async def test_worker_restart_closes_previews_once_across_reconnects(boundary):
+    from sagents.v2.contracts.events import ItemEventData, RunEventData
+    from tests.sagents.v2.test_protocol_adapters_matrix import event
+
+    events = [
+        event("run.started", sequence=1, data=RunEventData(state="running")),
+        event("reasoning.started", sequence=2, item_id="thought"),
+        event("message.started", sequence=3, item_id="partial"),
+    ]
+    preview = event("message.delta", sequence=3, item_id="partial",
+                    data=ItemEventData(operation="delta", delta="partial")).model_copy(
+                        update={"preview_sequence": 1, "preview_epoch": "old"})
+    if boundary == "step.started":
+        events.append(event("step.started", sequence=4))
+    events.append(event("run.completed", sequence=len(events) + 1, data=RunEventData(state="completed")))
+
+    async def project(cursor=None):
+        async def source():
+            for value in events:
+                yield value
+                if value.run_sequence == 3 and cursor is None:
+                    yield preview
+
+        output = []
+        async for chunk in canonical_agui_sse(source(), thread_id="session_1", run_id="run_1",
+                                              last_event_id=cursor):
+            position, payload = chunk.splitlines()[:2]
+            output.append((position[4:], json.loads(payload[6:])))
+        return output
+
+    live = await project()
+    start = next(i for i, (_, f) in enumerate(live) if f["type"] == "TEXT_MESSAGE_CONTENT")
+    tail = [f for _, f in live[start + 1:]]
+    assert [f["type"] for f in tail if f["type"] != "CUSTOM"] == [
+        "TEXT_MESSAGE_END", "REASONING_MESSAGE_END", "REASONING_END", "RUN_FINISHED",
+    ]
+    interrupted = [f["value"]["message_id"] for f in tail if f.get("name") == "sage.message.interrupted"]
+    assert interrupted == ["partial", "thought"]
+    for i in range(start, len(live)):
+        cursor = live[i][0]
+        assert await project(cursor) == live[i + 1:]

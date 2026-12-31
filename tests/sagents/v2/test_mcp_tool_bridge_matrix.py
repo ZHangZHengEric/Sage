@@ -1437,3 +1437,31 @@ async def test_pool_failed_acquisition_has_zero_dispatches_and_can_be_retried():
         assert (await bridge.execute(retry, CONTEXT)).content[0].text == "found"
         assert len(session.calls) == 1
         assert len(opens) == 2
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("wrapped", [False, True])
+async def test_mcp_invalid_params_is_input_feedback_not_a_transport_loss(wrapped):
+    from mcp.shared.exceptions import McpError
+    from mcp.types import ErrorData, INVALID_PARAMS
+
+    class InvalidParams(FakeSession):
+        async def call_tool(self, name, arguments):
+            error = McpError(ErrorData(code=INVALID_PARAMS, message="Invalid range"))
+            if wrapped:
+                raise ExceptionGroup("session", [error])
+            raise error
+
+    @asynccontextmanager
+    async def factory(config):
+        yield InvalidParams()
+
+    bridge = McpToolPlugin((McpServerConfig(name="drive", protocol="stdio", command="mcp"),),
+                           session_factory=factory)
+    tool = (await bridge.list_tools(run_id="run_1"))[0]
+    call = ToolCall(tool_call_id="call_1", tool_name=tool.name, arguments={"query": "report"},
+                    operation_id="op", idempotency_key="invalid", owner_run_id="run_1")
+    with pytest.raises(SageV2Error, match="Invalid range") as caught:
+        await bridge.execute(call, CONTEXT)
+    assert caught.value.info.code == "tool.arguments_invalid"
+    assert caught.value.info.category == ErrorCategory.VALIDATION
+    assert caught.value.info.metadata["side_effect_state"] == "not_applied"

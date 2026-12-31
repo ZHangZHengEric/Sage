@@ -888,7 +888,22 @@ class LocalWorkerDispatcher:
         for run_id, request in tuple(self._requests.items()):
             if request.claimed or (not request.recovered and not self.distributed_claims) or request.result.done():
                 continue
-            snapshot = await request.agent.runtime.get_run(run_id)
+            runtime = request.agent.runtime
+            read_run = getattr(runtime.session_store, "read_dispatch_run", runtime.get_run)
+            try:
+                snapshot = await read_run(run_id)
+            except SageV2Error as exc:
+                if exc.info.category != ErrorCategory.CORRUPT_STATE:
+                    raise
+                # This observer owns no lease. Leave remote execution and the
+                # durable queue intact, and fail only this generation's waiter.
+                if not request.claimed and not request.result.done():
+                    self._discard_request(run_id, request)
+                    request.result.set_exception(exc)
+                    _LOGGER.exception(
+                        "scheduler.deferred_read.failed", "Failed to read deferred Run", exc, run_id=run_id,
+                    )
+                continue
             if snapshot.state == RunState.SUSPEND_REQUESTED:
                 wake = getattr(self.scheduler, "reschedule_pending", None)
                 if wake is not None:

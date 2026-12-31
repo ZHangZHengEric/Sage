@@ -7,6 +7,7 @@ if TYPE_CHECKING:
     from sagents.v2.tool.official.runtime import OfficialToolRuntime
 
 import asyncio
+import json
 from datetime import datetime, timedelta, timezone
 from types import SimpleNamespace
 
@@ -234,6 +235,153 @@ async def test_serial_memory_pages_preserve_projection_across_split_runs(monkeyp
     batches = [batch async for batch in history.iter_omitted_memory(current.run_id, expected[-1:])]
     assert [len(batch) for batch in batches] == [2, 2, 1]
     assert tuple(message for batch in batches for message in batch) == expected[:-1]
+
+
+@pytest.mark.asyncio
+async def test_failed_selection_reaches_next_request_without_claiming_previous_tool_results():
+    from sagents.v2.context.session_history import SessionEventModelProjector
+    from sagents.v2.tool import LexicalToolSelectionPolicy
+
+    runtime = ephemeral_runtime()
+    store = runtime.session_store
+    first = await runtime.start_run(command("change time", "time"), CONTEXT)
+    call = ModelToolCall(tool_call_id="earlier", name="update", arguments={})
+    model = ScriptedModelProvider((
+        ScriptedModelStep(events=(completed(calls=(call,)),)),
+        ScriptedModelStep(events=(completed("time changed"),)),
+    ))
+
+    async def update(call, _context):
+        return ToolExecutionResult(tool_call_id=call.tool_call_id, operation_id=call.operation_id,
+                                   content=(TextBlock(text="revision 2"),))
+
+    await execute(runtime, first, model, definitions=(
+        ToolDefinition(name="update", description="update", input_schema={"type": "object"}),
+    ), handlers={"update": update})
+
+    class FailedSelection(LexicalToolSelectionPolicy):
+        async def prepare(self, context):
+            raise SageV2Error(RuntimeErrorInfo(
+                code="model.structured_output_invalid", category=ErrorCategory.VALIDATION,
+                message="private raw response", metadata={"diagnostic_message": "private trace"},
+            ))
+
+    failed = await runtime.start_run(command("rename", "rename", session_id=first.session_id), CONTEXT)
+    engine = AgentLoopEngine(
+        runtime=runtime, model=ScriptedModelProvider(()), tool_catalog=InMemoryToolCatalog(()),
+        tool_executor=InMemoryToolExecutor({}, {}), tool_selection_policy=FailedSelection(),
+    )
+    assert (await engine.execute(failed.run_id, CONTEXT)).state == RunState.FAILED
+    error = (await runtime.get_run_result(failed.run_id)).error
+    assert error is not None and error.metadata["failure_summary"]["preserved_tool_call_ids"] == []
+
+    followup = await runtime.start_run(command("why?", "why", session_id=first.session_id), CONTEXT)
+    answer = ScriptedModelProvider((ScriptedModelStep(events=(completed("selection failed"),)),))
+    await execute(runtime, followup, answer)
+    request = answer.requests[0]
+    assert ("tool", "revision 2") in message_texts(request)
+    user, report, question = message_texts(request)[-3:]
+    assert user == ("user", "rename") and question == ("user", "why?")
+    assert report[0] == "assistant" and "private" not in report[1]
+    facts = json.loads(report[1].splitlines()[-1])
+    assert facts["stage"] == "tool_selection" and facts["tool_execution_started"] is False
+    assert facts["error_code"] == error.code and "output format" in facts["message"]
+
+    events = await store.read_events(failed.run_id)
+    projector = SessionEventModelProjector()
+    assert len(projector.project(events[:-1])) == 1
+    assert len(projector.project(events)) == 2
+
+    async def pages():
+        for event in events:
+            yield (event,)
+
+    times = {}
+    assert await projector.project_batches(pages(), item_times=times) == projector.project(events)
+    assert times[events[-1].event_id] == events[-1].occurred_at
+    legacy = events[-1].model_copy(update={"data": events[-1].data.model_copy(update={
+        "error": error.model_copy(update={"metadata": {"failure_summary": error.metadata["failure_summary"]}}),
+    })})
+    old_report = cast(TextBlock, projector.project((legacy,))[0].content[0]).text
+    assert error.code in old_report and "stage" not in old_report and "tool_execution_started" not in old_report
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("legacy", [True, False])
+async def test_failed_history_respects_checkpoint_projection_and_window(legacy):
+    from sagents.v2.agent.persistence import AgentRunPersistence, InterruptedRunLog, digest_ledger
+    from sagents.v2.agent.state import AgentLoopCheckpointCodec, AgentLoopCheckpointState
+    from sagents.v2.context.session_history import SessionEventModelProjector
+
+    runtime = ephemeral_runtime()
+    store = runtime.session_store
+    previous = await runtime.start_run(command("first", "first"), CONTEXT)
+    failure = RuntimeErrorInfo(code="model.response_refused", category=ErrorCategory.PROVIDER_PERMANENT,
+                               message="private", metadata={"refusal_text": "private refusal"})
+    step = ScriptedModelStep(events=(), error=failure)
+    assert (await execute(runtime, previous, ScriptedModelProvider((step,)))).state == RunState.FAILED
+    recent = await runtime.start_run(command("recent", "recent", session_id=previous.session_id), CONTEXT)
+    await execute(runtime, recent, ScriptedModelProvider((ScriptedModelStep(events=(completed("recent reply"),)),)))
+    request = command("follow up", "second", session_id=previous.session_id)
+    current = await runtime.start_run(request, CONTEXT)
+    run = await runtime.get_run(current.run_id)
+    original = SessionHistoryLedgerBuilder(store, projector=SessionEventModelProjector(include_run_failures=not legacy))
+    prefix = await original.build(request, run_id=current.run_id)
+    assert len(prefix) == (4 if legacy else 5)
+    assert "private" not in str(prefix)
+    payload = AgentLoopCheckpointCodec.encode(
+        AgentLoopCheckpointState(turn_id="turn", step_number=1), ledger_digest=digest_ledger(prefix),
+    )
+    if legacy:
+        del payload["history_includes_failures"]
+    saved = AgentLoopCheckpointCodec.decode(payload)
+    assert saved.history_includes_failures is not legacy
+    checkpoint = SimpleNamespace(
+        run_sequence=run.last_run_sequence, run_id=current.run_id,
+        checkpoint_codec_version=AgentLoopCheckpointCodec.version,
+    )
+    history = SessionHistoryLedgerBuilder(store, history_window=RecentRunHistoryWindow(max_turns=1))
+    persistence = AgentRunPersistence(runtime, skill_loader=None, preload_skills=(), clock=None)
+    log = InterruptedRunLog(checkpoint, (), saved, delta_only=False)
+    _, messages, _ = await persistence.restore_running_ledger(log, request, run, CONTEXT, history)
+    assert messages == prefix
+    assert await history.window_start(current.run_id) == len(prefix) - 3
+    restored = await persistence.restore_suspended_ledger(saved, checkpoint, request, current.run_id, history)
+    assert restored.messages == prefix
+    assert history.projector.include_run_failures
+    if not legacy:
+        # A new checkpoint must not validate against a history missing the failure.
+        incomplete = tuple(m for m in prefix if m.metadata.get("source") != "run_failure")
+        with pytest.raises(SageV2Error) as omitted:
+            await persistence.restore_suspended_ledger(
+                saved.model_copy(update={"ledger_digest": digest_ledger(incomplete)}),
+                checkpoint, request, current.run_id, history,
+            )
+        assert omitted.value.info.code == "loop.checkpoint_ledger_mismatch"
+    with pytest.raises(SageV2Error) as caught:
+        await persistence.restore_suspended_ledger(
+            saved.model_copy(update={"ledger_digest": "sha256:tampered"}), checkpoint, request, current.run_id, history,
+        )
+    assert caught.value.info.code == "loop.checkpoint_ledger_mismatch"
+
+
+def test_failure_history_includes_terminal_event_in_sql_redis_and_archive_bounds():
+    from sagents.v2.runtime.session.plugins._shared.redis_session import RedisSessionCoordination
+    from sagents.v2.runtime.session.plugins._shared.run_reads import SqlRunReads
+
+    for kind in ("JSONB", "JSON"):
+        reader = SqlRunReads()
+        reader.json_type = kind
+        visible = reader._context_event_fields()[0]
+        assert "'run.failed'" in visible and "'step.failed'" not in visible
+    events = [
+        {"type": name, "session_sequence": i, "run_id": "run", "data": {"kind": name.split(".")[0]}}
+        for i, name in enumerate(("run.accepted", "step.failed", "turn.failed", "run.failed"), 1)
+    ]
+    delta = {"upserts": {}, "appends": {"run_events": {"run": events}}}
+    groups, suffix, spanning = RedisSessionCoordination._recent_context_suffix([(1, json.dumps(delta))], 0, 4)
+    assert suffix == [events[-1]] and spanning is None
+    assert groups[0][:3] == ("run", 4, 4) and groups[0][3] > 0
 
 
 @pytest.mark.asyncio

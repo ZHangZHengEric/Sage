@@ -52,8 +52,8 @@ class AgUiProtocolAdapter:
 
     def __init__(self, *, enable_sage_extensions: bool = True) -> None:
         self.enable_sage_extensions = enable_sage_extensions
-        self._started_text: set[str] = set()
-        self._started_reasoning: set[str] = set()
+        self._started_text: dict[str, str] = {}
+        self._started_reasoning: dict[str, str] = {}
         self._streamed_text: set[str] = set()
         self._streamed_reasoning: set[str] = set()
         self._hidden_items: set[str] = set()
@@ -76,6 +76,31 @@ class AgUiProtocolAdapter:
         )
 
     def translate(self, event: RuntimeEvent) -> AdapterResult:
+        result = self._translate(event)
+        if event.type not in {"step.started", "run.completed"}:
+            return result
+        # Model steps in one Run are sequential. A worker can die after a
+        # durable start, leaving only ephemeral deltas and no Item snapshot.
+        # Close those frames at the next durable boundary, even on replay.
+        frames = []
+        for started, streamed, ends in (
+            (self._started_text, self._streamed_text, ("TEXT_MESSAGE_END",)),
+            (self._started_reasoning, self._streamed_reasoning, ("REASONING_MESSAGE_END", "REASONING_END")),
+        ):
+            for item_id, run_id in tuple(started.items()):
+                if run_id != event.run_id:
+                    continue
+                del started[item_id]
+                streamed.discard(item_id)
+                frames.extend(self._frame(event, name, {"messageId": item_id}) for name in ends)
+                frames.extend(self._extension(event, "sage.message.interrupted", {
+                    "message_id": item_id, "status": "cancelled",
+                }).frames)
+        if not frames:
+            return result
+        return AdapterResult(frames=(*frames, *result.frames), losses=result.losses)
+
+    def _translate(self, event: RuntimeEvent) -> AdapterResult:
         data = event.data
         if isinstance(data, RunEventData):
             return self._run(event, data)
@@ -214,7 +239,7 @@ class AgUiProtocolAdapter:
                 return self._extension(
                     event, f"sage.{event.type}", data.model_dump(mode="json")
                 )
-            self._started_text.add(item_id)
+            self._started_text[item_id] = event.run_id
             return AdapterResult(
                 frames=(
                     self._frame(
@@ -229,7 +254,7 @@ class AgUiProtocolAdapter:
                 return self._extension(
                     event, f"sage.{event.type}", data.model_dump(mode="json")
                 )
-            self._started_reasoning.add(item_id)
+            self._started_reasoning[item_id] = event.run_id
             return AdapterResult(
                 frames=(
                     self._frame(event, "REASONING_START", {"messageId": item_id}),
@@ -244,7 +269,7 @@ class AgUiProtocolAdapter:
             self._streamed_text.add(item_id)
             frames = []
             if item_id not in self._started_text:
-                self._started_text.add(item_id)
+                self._started_text[item_id] = event.run_id
                 frames.append(
                     self._frame(
                         event,
@@ -264,7 +289,7 @@ class AgUiProtocolAdapter:
             self._streamed_reasoning.add(item_id)
             frames = []
             if item_id not in self._started_reasoning:
-                self._started_reasoning.add(item_id)
+                self._started_reasoning[item_id] = event.run_id
                 frames.extend(
                     (
                         self._frame(event, "REASONING_START", {"messageId": item_id}),
@@ -310,7 +335,7 @@ class AgUiProtocolAdapter:
             frames.append(
                 self._frame(event, "TEXT_MESSAGE_END", {"messageId": item_id})
             )
-            self._started_text.discard(item_id)
+            self._started_text.pop(item_id, None)
             self._streamed_text.discard(item_id)
             if data.item.status.value in {"cancelled", "suspended", "failed"}:
                 frames.extend(self._extension(event, "sage.message.interrupted", {
@@ -345,7 +370,7 @@ class AgUiProtocolAdapter:
                     self._frame(event, "REASONING_END", {"messageId": item_id}),
                 )
             )
-            self._started_reasoning.discard(item_id)
+            self._started_reasoning.pop(item_id, None)
             self._streamed_reasoning.discard(item_id)
             if data.item.status.value in {"cancelled", "suspended", "failed"}:
                 frames.extend(self._extension(event, "sage.message.interrupted", {

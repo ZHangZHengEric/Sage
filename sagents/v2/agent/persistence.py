@@ -393,6 +393,22 @@ class AgentRunPersistence:
             events = await read_current_events()
         return InterruptedRunLog(checkpoint, tuple(events), saved_state, delta_only)
 
+    @staticmethod
+    def _checkpoint_rebuilder(state, rebuilder):
+        if state.history_includes_failures:
+            return rebuilder
+        from copy import copy
+        from sagents.v2.context.session_history import SessionEventModelProjector, SessionHistoryLedgerBuilder
+
+        # Match the original projection before window selection and hashing.
+        # Share the per-Run window offsets without mutating another Run's projector.
+        if type(rebuilder) is SessionHistoryLedgerBuilder and type(rebuilder.projector) is SessionEventModelProjector:
+            rebuilder = copy(rebuilder)
+            rebuilder.projector = SessionEventModelProjector(
+                judge_metadata=rebuilder.projector.judge_metadata, include_run_failures=False,
+            )
+        return rebuilder
+
     async def restore_running_ledger(
         self, recovery_log: InterruptedRunLog, command, run, context, ledger_rebuilder,
     ):
@@ -412,6 +428,7 @@ class AgentRunPersistence:
                     through_run_sequence=through_run_sequence, events=events,
                 )
         else:
+            ledger_rebuilder = self._checkpoint_rebuilder(state, ledger_rebuilder)
             rebuild = ledger_rebuilder.rebuild
             prepare = getattr(ledger_rebuilder, "prepare_rebuild", None)
             if callable(prepare):
@@ -444,6 +461,7 @@ class AgentRunPersistence:
             ledger_rebuilder.restore_storage_base(run_id, state.storage_history_base)
             rebuilt_messages = (*state.storage_history_base, *state.recovery_run_prefix)
         elif state.storage_history_base is None:
+            ledger_rebuilder = self._checkpoint_rebuilder(state, ledger_rebuilder)
             rebuilt_messages = await ledger_rebuilder.rebuild(
                 command, run_id=run_id, through_run_sequence=checkpoint.run_sequence,
             )

@@ -548,6 +548,19 @@ class McpToolPlugin:
         except Exception as exc:
             if phase == "cleanup":
                 return response, self._exception_details(exc)
+            if phase == "call":
+                from mcp.shared.exceptions import McpError
+                from mcp.types import INVALID_PARAMS
+
+                # AnyIO may wrap a single JSON-RPC rejection in nested task groups.
+                cause = exc
+                while isinstance(cause, BaseExceptionGroup) and len(cause.exceptions) == 1:
+                    cause = cause.exceptions[0]
+                if isinstance(cause, McpError) and cause.error.code == INVALID_PARAMS:
+                    raise self._error(
+                        "tool.arguments_invalid", cause.error.message,
+                        metadata={"side_effect_state": "not_applied"},
+                    ) from exc
             timeout = self._is_timeout(exc)
             before_dispatch = phase == "connect"
             diagnostic = (

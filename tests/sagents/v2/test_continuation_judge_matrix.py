@@ -149,6 +149,64 @@ async def test_llm_judge_uses_shared_prompt_contract_and_reports_usage():
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("repair_first", [False, True])
+async def test_judge_schema_repair_reuses_latest_full_input_summary(monkeypatch, repair_first):
+    from sagents.v2.context.plugins.summarizer_model import ModelConversationSummarizer
+
+    sources = []
+    summaries = ("Intermediate summary of the entire Judge input", "Compact evidence")
+
+    async def summarize(self, request):
+        sources.append(request.messages)
+        return summaries[len(sources) - 1]
+
+    monkeypatch.setattr(ModelConversationSummarizer, "summarize", summarize)
+    overflow = ScriptedModelStep(events=(), error=RuntimeErrorInfo(
+        code="model.context_window_exceeded", message="too large", category=ErrorCategory.VALIDATION,
+    ))
+    steps = [_judge_step("invalid")] if repair_first else []
+    model = ScriptedModelProvider((*steps, overflow, overflow, _judge_step("invalid"), _judge_step("completed")))
+    context = _context(ledger=(
+        _text_message("user", "Publish the report."),
+        *_tool_pair("publish", "a", {"status": "failed", "error": {"code": "access.denied"}}),
+        *_tool_pair("todo_write", "b", {"tasks": [{"id": "verify", "status": "pending"}]}),
+        _text_message("assistant", "Work is complete."),
+    ))
+    decision = await LLMContinuationJudge(cast(ModelProvider, model)).decide(context)
+
+    # Open Todo state is still checked locally even when omitted by the summary.
+    assert decision.reason_code == "judge.continue" and "Todo" in decision.reason
+    assert len(model.requests) == len(steps) + 4
+    first, retry, compact, repair = model.requests[-4:]
+    assert sources == [first.messages[1:], retry.messages[1:]]
+    original = sources[0][0].content[0].text
+    for text in ("Create files only after verification.", "Publish the report.", "access.denied", "Work is complete."):
+        assert text in original
+    assert all(r.messages[0] == first.messages[0] for r in model.requests)
+    assert retry.messages[1].content[0].text == summaries[0]
+    assert compact.messages[1].content[0].text == summaries[1]
+    assert repair.messages[:-1] == compact.messages
+    assert "Return one JSON object" in repair.messages[-1].content[0].text
+
+
+@pytest.mark.asyncio
+async def test_judge_non_reducing_summary_stops_without_requesting_another_step(monkeypatch):
+    from sagents.v2.context.plugins.summarizer_model import ModelConversationSummarizer
+
+    async def summarize(self, request):
+        return request.messages[0].content[0].text
+
+    monkeypatch.setattr(ModelConversationSummarizer, "summarize", summarize)
+    model = ScriptedModelProvider((ScriptedModelStep(events=(), error=RuntimeErrorInfo(
+        code="model.context_window_exceeded", message="too large", category=ErrorCategory.VALIDATION,
+    )),))
+    with pytest.raises(SageV2Error) as caught:
+        await LLMContinuationJudge(cast(ModelProvider, model)).decide(_context())
+    assert caught.value.info.code == "context.summary_no_progress"
+    assert len(model.requests) == 1
+
+
+@pytest.mark.asyncio
 async def test_llm_judge_timeout_is_reported_by_selected_plugin():
     policy = LLMJudgeContinuationPolicy(
         LLMContinuationJudge(cast(ModelProvider, SlowModel()), timeout_seconds=0.01)

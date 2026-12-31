@@ -166,6 +166,8 @@ async def test_other_node_replays_receipt_and_recovers_partial_answer(postgres_n
                     started = await change(first, run, RunState.RUNNING, "running",
                                            EventDraft(type="run.started", data=RunEventData(state="running")))
                     assert await asyncio.wait_for(pending, 2) == started.events[0]
+                    assert await second.read_dispatch_run(rid) == started.run
+                    assert consumer._coordinator._runs[rid].state == run.state
                 finally:
                     pending.cancel()
                     await asyncio.gather(pending, return_exceptions=True)

@@ -498,13 +498,13 @@ async def test_references_compact_old_batches_and_preserve_recent_bodies(
     assert tuple(message.model_dump_json() for message in source) == original
 
 
-def _summary_completion(text: str) -> ModelStreamEvent:
+def _summary_completion(text: str, finish_reason: str = "stop") -> ModelStreamEvent:
     return ModelStreamEvent(
         kind=ModelEventKind.COMPLETED,
         response=ModelResponse(
             response_id="summary_response",
             text=text,
-            finish_reason="stop",
+            finish_reason=finish_reason,
             usage=UsageSummary(),
         ),
     )
@@ -575,13 +575,18 @@ async def test_pressure_does_not_regenerate_checkpoint_without_reducible_history
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("field", ["tool_outcomes", "todo_state_at_compaction_boundary"])
-async def test_summary_echoed_derived_fields_are_rebuilt_without_model_retry(field):
+@pytest.mark.parametrize("extra", [
+    {"open_tasks_note": "unverified"},
+    {"type": "object"},
+    {"unknown": {"nested": [1, 2]}},
+    {"tool_outcomes": {"invented": "completed"}, "todo_state_at_compaction_boundary": []},
+])
+async def test_summary_projects_required_fields_and_rebuilds_tool_facts_without_retry(extra):
     payload = {"summary": "verified", **{
         key: [] for key in ModelConversationSummarizer._FIELDS[1:]
-    }, field: {"invented": "must not become authoritative"}}
+    }}
     model = ScriptedModelProvider((
-        ScriptedModelStep(events=(_summary_completion(json.dumps(payload)),)),
+        ScriptedModelStep(events=(_summary_completion(json.dumps(payload | extra)),)),
     ))
     value = await ModelConversationSummarizer(cast(ModelProvider, model)).summarize(
         SummarizationRequest(scope=scope(), messages=ledger()[1:4], target_tokens=512)
@@ -589,23 +594,82 @@ async def test_summary_echoed_derived_fields_are_rebuilt_without_model_retry(fie
 
     decoded = json.loads(value)
     assert len(model.requests) == 1
-    assert "invented" not in decoded.get(field, {})
-    assert decoded["tool_outcomes"]["lookup "]["status"] == "completed"
+    assert decoded == payload | {"tool_outcomes": {"lookup ": {"status": "completed"}}}
 
 
-@pytest.mark.parametrize("change", ["unknown", "missing", "wrong_type"])
+@pytest.mark.parametrize("change", ["missing", "wrong_type", "wrong_item", "wrong_summary"])
 def test_summary_still_rejects_invalid_required_contract(change):
     payload = {"summary": "verified", **{
         key: [] for key in ModelConversationSummarizer._FIELDS[1:]
-    }}
-    if change == "unknown":
-        payload["unknown"] = []
-    elif change == "missing":
+    }, "extra": "ignored"}
+    if change == "missing":
         del payload["open_tasks"]
+    elif change == "wrong_item":
+        payload["decisions"] = [1]
+    elif change == "wrong_summary":
+        payload["summary"] = []
     else:
         payload["decisions"] = "invalid"
     with pytest.raises(ValueError):
         ModelConversationSummarizer._parse_payload(json.dumps(payload))
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("split", [False, True])
+async def test_invalid_summary_after_repair_extracts_from_original_history(split):
+    messages = (
+        *ledger()[1:3],
+        ModelMessage(role="tool", tool_call_id="call_1", content=(TextBlock(text="x" * 12000),)),
+        ModelMessage(role="user", content=(TextBlock(text="latest requirement"),)),
+    )
+    request = SummarizationRequest(
+        scope=scope(), messages=messages, target_tokens=512,
+        previous_summary=json.dumps({"summary": "prior state", "files_touched": ["saved.txt"]}),
+    )
+    caps = await ScriptedModelProvider(()).capabilities("primary")
+    if split:
+        caps = caps.model_copy(update={"max_input_tokens": 6500})
+    model = ScriptedModelProvider(
+        tuple(ScriptedModelStep(events=(_summary_completion(text),))
+              for text in ("not-json", '{"summary":"unverified"}')),
+        capabilities=caps,
+    )
+    value = await ModelConversationSummarizer(cast(ModelProvider, model)).summarize(request)
+
+    assert len(model.requests) == 2
+    source = cast(TextBlock, model.requests[0].messages[1].content[0]).text
+    assert ("latest requirement" not in source) == split
+    assert value == await ExtractiveConversationSummarizer().summarize(request)
+    decoded = json.loads(value)
+    assert decoded["summary"] == "prior state"
+    assert decoded["files_touched"] == ["saved.txt"]
+    assert decoded["user_requirements"][-1] == "latest requirement"
+    assert decoded["tool_outcomes"]["lookup "]["status"] == "completed"
+
+
+@pytest.mark.asyncio
+async def test_repeated_truncation_saves_one_reusable_extractive_checkpoint():
+    source = ledger()
+    result = source[3].model_copy(update={"content": (TextBlock(text="data " * 1000),)})
+    source = (*source[:3], result, *source[4:])
+    truncated = ScriptedModelStep(events=(_summary_completion('{"summary":"partial', "length"),))
+    model = ScriptedModelProvider((truncated, truncated))
+    store = InMemoryConversationSummaryStore()
+    reducer = PersistentSummaryContextReducer(
+        store, summarizer=ModelConversationSummarizer(cast(ModelProvider, model)),
+        protected_recent_units=2,
+    )
+    budget = ContextBudget(max_input_tokens=100_000, max_messages=4)
+    projection = await reducer.reduce(source, budget, scope=scope())
+    reused = await reducer.reduce(source, budget, scope=scope())
+
+    assert len(model.requests) == 2
+    assert reused.messages == projection.messages
+    assert projection.messages[-2:] == source[-2:]
+    stored = await store.get("session_1")
+    assert stored is not None and stored.revision == 1
+    assert "partial" not in stored.text
+    assert json.loads(stored.text)["user_requirements"] == ["old question"]
 
 
 @pytest.mark.asyncio

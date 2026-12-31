@@ -427,7 +427,7 @@ class RedisSessionCoordination:
                     if event["type"] == "run.accepted":
                         accepted.add(event["run_id"])
                     data = event["data"]
-                    if (event["type"] in {"run.cancelled", "continuation.decided"}
+                    if (event["type"] in archive_history_index.CONTEXT_EVENTS
                             or data["kind"] == "item" and data["operation"] in {"completed", "snapshot"}):
                         archive_history_index.add_event(index, event, len(_json(event).encode("utf-8")))
                         suffix.append(event)

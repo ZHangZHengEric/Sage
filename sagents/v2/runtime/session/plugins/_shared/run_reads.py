@@ -516,7 +516,8 @@ class SqlRunReads:
         event_type = extract("type")
         kind, operation = extract("data", "kind"), extract("data", "operation")
         item = f"({kind} = 'item' AND {operation} IN ('completed','snapshot'))"
-        visible = f"({event_type} IN ('continuation.decided','run.cancelled') OR {item})"
+        lifecycle = ", ".join(f"'{name}'" for name in archive_history_index.CONTEXT_EVENTS)
+        visible = f"({event_type} IN ({lifecycle}) OR {item})"
         return visible, item, extract
 
     async def _read_archive_history_index(self, cursor, session_id, revision, *, key=archive_history_index.KEY):

@@ -249,6 +249,18 @@ def test_ag_ui_text_delta_and_completion_form_one_lifecycle_without_duplicate_te
     assert [frame.name for frame in complete.frames] == ["TEXT_MESSAGE_END"]
 
 
+def test_ag_ui_recovery_only_closes_the_interrupted_runs_messages():
+    adapter = AgUiProtocolAdapter(enable_sage_extensions=False)
+    adapter.translate(event("message.started", item_id="first"))
+    adapter.translate(event("message.started", item_id="second").model_copy(update={"run_id": "run_2"}))
+    restart = adapter.translate(event("step.started", sequence=2))
+    assert [(f.name, f.payload["messageId"]) for f in restart.frames] == [("TEXT_MESSAGE_END", "first")]
+    assert not adapter.translate(event("step.started", sequence=3)).frames
+    other = adapter.translate(event("run.completed", sequence=2).model_copy(update={"run_id": "run_2"}))
+    assert [f.name for f in other.frames] == ["TEXT_MESSAGE_END", "RUN_FINISHED"]
+    assert other.frames[0].payload["messageId"] == "second"
+
+
 def test_ag_ui_completed_snapshots_cover_text_reasoning_tool_and_result():
     adapter = AgUiProtocolAdapter()
     cases = [

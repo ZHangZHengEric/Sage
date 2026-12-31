@@ -221,12 +221,20 @@ async def test_sanitized_completed_tool_empty_final_response(recover):
     assert "do not repeat completed operations" in guidance[0].content[0].text
     events = await runtime.session_store.read_events(handle.run_id)
     assert sum(e.type == "tool.call.started" for e in events) == 1
+    from sagents.v2.context.session_history import SessionEventModelProjector
+
+    messages = SessionEventModelProjector().project(events)
+    failures = [m for m in messages if m.metadata.get("source") == "run_failure"]
+    assert len(failures) == (0 if recover else 1)
     if not recover:
         summary = (await runtime.get_run_result(handle.run_id)).error.metadata[
             "failure_summary"
         ]
         assert summary["preserved_tool_call_ids"]
         assert summary["kind"] == "empty"
+        assert any(m.role == "tool" and m.tool_call_id in summary["preserved_tool_call_ids"] for m in messages)
+        assert '"stage":"model"' in failures[0].content[0].text
+        assert "tool_execution_started" not in failures[0].content[0].text
 
 
 @pytest.mark.parametrize(

@@ -62,6 +62,57 @@ async def until(condition):
 
 
 @pytest.mark.asyncio
+async def test_remote_run_read_failure_only_settles_its_local_waiter(monkeypatch):
+    from sagents.v2.runtime.session.plugins.postgres.distributed import DistributedPostgresSessionStore
+
+    scheduler = InMemoryScheduler()
+    dispatcher = LocalWorkerDispatcher(scheduler, max_concurrent_runs=1, distributed_claims=True)
+    claim = scheduler.claim
+    remote_ready = asyncio.Event()
+    driver = Driver()
+    observer = Driver()
+    store = DistributedPostgresSessionStore("postgresql://localhost/test")
+    observer.runtime.session_store = store
+    error = SageV2Error(RuntimeErrorInfo(
+        code="session_store.corrupt_sequence", category=ErrorCategory.CORRUPT_STATE,
+        message="event sequence is corrupt",
+    ))
+
+    async def local_claim(*args, **kwargs):
+        await remote_ready.wait()
+        monkeypatch.setattr(scheduler, "claim", claim)
+        return None
+
+    completed = SimpleNamespace(state=RunState.COMPLETED)
+    driver.runtime.get_run = AsyncMock(side_effect=error)
+    read = AsyncMock(return_value=completed)
+    monkeypatch.setattr(store, "_query_get_run", read)
+    monkeypatch.setattr(scheduler, "claim", local_claim)
+    try:
+        failed = await dispatcher.submit(driver, RUN, CONTEXT)
+        lease = await claim("remote", lease_duration=dispatcher.lease_duration, wait_timeout=0)
+        assert lease.work.run_id == RUN.run_id
+        other = await dispatcher.submit(observer, SimpleNamespace(run_id="other"), CONTEXT)
+        await claim("remote-2", lease_duration=dispatcher.lease_duration, wait_timeout=0)
+        remote_ready.set()
+        with pytest.raises(SageV2Error) as caught:
+            await asyncio.wait_for(failed, 2)
+        assert caught.value is error
+        assert await asyncio.wait_for(other, 2) is completed
+        read.assert_awaited_once_with("other")
+        await scheduler.assert_fence(lease)
+        assert dispatcher.ready and dispatcher.scheduler_health()["claim_failures"] == 0
+        driver.runtime.get_run = driver.get_run
+        next_run = await dispatcher.submit(driver, SimpleNamespace(run_id="next"), CONTEXT)
+        assert (await asyncio.wait_for(next_run, 2)).state == RunState.COMPLETED
+        assert driver.effects == ["next"]
+    finally:
+        await dispatcher.close()
+        await scheduler.close()
+        await store.close()
+
+
+@pytest.mark.asyncio
 async def test_redis_misconf_at_exec_then_read_only_then_writable(monkeypatch):
     scheduler = RedisDistributedScheduler(
         redis_url="redis://unused", max_concurrent_runs=1

@@ -491,9 +491,16 @@ class AgentLoopEngine:
                             safe_to_resume=True,
                         )
                     )
+                    selection_failed = not tool_selection_task.cancelled() and tool_selection_task.exception() is exc
+                    if selection_failed:
+                        # Initial selection completes before even the automatic recall tool can run.
+                        error = error.model_copy(update={"metadata": {
+                            **error.metadata, "stage": "tool_selection", "tool_execution_started": False,
+                        }})
+                    elif self.automatic_memory_recall:
+                        error = error.model_copy(update={"metadata": {**error.metadata, "stage": "memory_recall"}})
                     if self._provider_retry_allowed(error, command, state) and (
-                        not self.automatic_memory_recall
-                        or (not tool_selection_task.cancelled() and tool_selection_task.exception() is exc)
+                        not self.automatic_memory_recall or selection_failed
                     ):
                         run, state = await self._schedule_provider_retry(
                             await self.runtime.get_run(run.run_id), state,
@@ -1849,6 +1856,7 @@ class AgentLoopEngine:
             # Resume/recovery can use a fresh engine whose selection plugin has
             # no process-local preparation state. Expanded tools were restored
             # from the checkpoint; prepare the current catalog before select().
+            stage = "tool_selection"
             try:
                 text_only = state.goal_reply_summary is not None
                 if not text_only or not self._builtin_step_request_builder:
@@ -1858,6 +1866,7 @@ class AgentLoopEngine:
                         messages=state.messages,
                         language=context.language,
                     )
+                stage = "request_preparation"
                 prepared_step = await self.step_request_builder.prepare(
                     command=command,
                     run_id=run.run_id,
@@ -1871,16 +1880,22 @@ class AgentLoopEngine:
                 )
             except SageV2Error as exc:
                 run = await self.runtime.get_run(run.run_id)
-                if self._provider_retry_allowed(exc.info, command, state):
+                error = exc.info.model_copy(update={"metadata": {**exc.info.metadata, "stage": stage}})
+                if self._provider_retry_allowed(error, command, state):
                     run, state = await self._schedule_provider_retry(
-                        run, state, step_id, exc.info, command, context
+                        run, state, step_id, error, command, context
                     )
                     if can_defer_run(run.run_id, model_retry=True):
                         return _DriveIteration(run, state, empty_response_retries, context_overflow_retries, stop=True)
                     return _DriveIteration(run, state, empty_response_retries, context_overflow_retries)
-                return _DriveIteration(await self._fail(run, state, step_id, exc.info, context), state, empty_response_retries, context_overflow_retries, stop=True)
+                return _DriveIteration(await self._fail(run, state, step_id, error, context), state, empty_response_retries, context_overflow_retries, stop=True)
             except Exception as exc:
-                return _DriveIteration(await self._fail(run, state, step_id, RuntimeErrorInfo(code='loop.request_preparation_failed', category=ErrorCategory.PROVIDER_PERMANENT, message=exception_diagnostic_message(exc), safe_to_resume=True), context), state, empty_response_retries, context_overflow_retries, stop=True)
+                error = RuntimeErrorInfo(
+                    code="loop.request_preparation_failed", category=ErrorCategory.PROVIDER_PERMANENT,
+                    message=exception_diagnostic_message(exc), safe_to_resume=True, metadata={"stage": stage},
+                )
+                return _DriveIteration(await self._fail(run, state, step_id, error, context),
+                                       state, empty_response_retries, context_overflow_retries, stop=True)
             request = project_retry_request(prepared_step.request, state.model_recovery)
             with measure_framework_phase("model_budget_check"):
                 budget = await evaluate_run_budget(
@@ -1933,7 +1948,7 @@ class AgentLoopEngine:
                     request_size = self._request_characters(request.messages)
                 run, state, recovered = await self._recover_model_failure(
                     run, state, step_id, exc.info.model_copy(update={"metadata": {
-                        **exc.info.metadata, "request_characters": request_size}}), command, context
+                        **exc.info.metadata, "stage": "model", "request_characters": request_size}}), command, context
                 )
                 return _DriveIteration(run, state, empty_response_retries, context_overflow_retries,
                     stop=not recovered or can_defer_run(
@@ -1941,7 +1956,12 @@ class AgentLoopEngine:
                     model_retry=state.model_recovery.pending_action == ModelRecoveryAction.RETRY_SAME_REQUEST,
                 ))
             except Exception as exc:
-                return _DriveIteration(await self._fail(run, state, step_id, RuntimeErrorInfo(code='model.provider_error', category=ErrorCategory.PROVIDER_PERMANENT, message=str(exc), safe_to_resume=True), context), state, empty_response_retries, context_overflow_retries, stop=True)
+                error = RuntimeErrorInfo(
+                    code="model.provider_error", category=ErrorCategory.PROVIDER_PERMANENT,
+                    message=str(exc), safe_to_resume=True, metadata={"stage": "model"},
+                )
+                return _DriveIteration(await self._fail(run, state, step_id, error, context),
+                                       state, empty_response_retries, context_overflow_retries, stop=True)
             finally:
                 if reads is not None and reads.store is store and reads.run_id == run.run_id:
                     response_checkpoint = reads.response_checkpoint
@@ -2364,6 +2384,7 @@ class AgentLoopEngine:
                 error = exc.info if isinstance(exc, SageV2Error) else RuntimeErrorInfo(
                     code="model.internal_error", category=ErrorCategory.PROVIDER_PERMANENT,
                     message="The continuation evaluator failed unexpectedly.", safe_to_resume=True)
+                error = error.model_copy(update={"metadata": {**error.metadata, "stage": "continuation"}})
                 return _DriveIteration(await self._fail(run, state, step_id, error, context),
                     state, empty_response_retries, context_overflow_retries, stop=True)
             run = await self.runtime.get_run(run.run_id)
@@ -5308,7 +5329,12 @@ class AgentLoopEngine:
         if error.code.startswith("model.") or "model_failure" in error.metadata:
             from sagents.v2.model.recovery_presentation import failure_presentation
             summary = failure_presentation(error, language=context.language,
-                tool_call_ids=tuple(m.tool_call_id for m in state.messages if m.role == "tool" and m.tool_call_id),
+                tool_call_ids=tuple(
+                    m.tool_call_id for m in state.messages
+                    if m.role == "tool" and m.tool_call_id
+                    and m.metadata.get("source_run_id", run.run_id) == run.run_id
+                    and m.metadata.get("tool_result_received") is not False
+                ),
                 correlation_id=run.run_id)
             error = error.model_copy(update={"message": summary["message"],
                 "metadata": {**error.metadata, "failure_summary": summary}})

@@ -40,6 +40,10 @@ _rendered_summary_source: ContextVar[tuple[SummarizationRequest, str] | None] = 
 )
 
 
+class _InvalidSummaryOutput(Exception):
+    """A fragment still failed validation after the repair attempt."""
+
+
 class ModelConversationSummarizer:
     """Use any v2 ModelProvider for a bounded, structured rolling summary.
 
@@ -185,10 +189,15 @@ class ModelConversationSummarizer:
                 raise recovery_error(
                     "model.context_recovery_exhausted", "Context recovery reached its model-call limit"
                 )
-            result = await adaptive_summary(parts[0], summarize_fragment, merge=self._merge_payloads)
-            for part in parts[1:]:
-                value = await adaptive_summary(part, summarize_fragment, merge=self._merge_payloads)
-                result = self._merge_payloads(result, value)
+            try:
+                result = await adaptive_summary(parts[0], summarize_fragment, merge=self._merge_payloads)
+                for part in parts[1:]:
+                    value = await adaptive_summary(part, summarize_fragment, merge=self._merge_payloads)
+                    result = self._merge_payloads(result, value)
+            except _InvalidSummaryOutput:
+                # A fragment is serialized text, not a ledger. Extract once from
+                # the complete request, including prior state and tool pairs.
+                return await extract_snapshot(request)
         if len(parts) > 1 and len(result) >= len(source):
             raise recovery_error("context.summary_no_progress", "Summary splitting did not reduce its source")
         return await bounded_to_thread(
@@ -307,6 +316,13 @@ class ModelConversationSummarizer:
                     "Conversation summary failed", exc, attributes={**exc.info.metadata, **progress})
                 raise exc
             if discover is None:
+                if result is None:
+                    logger.warning(
+                        "context.summary.invalid_output_extractive",
+                        "Summary repair failed, extracting task facts from history",
+                        attributes=progress,
+                    )
+                    raise _InvalidSummaryOutput
                 logger.info("context.summary.completed", "Conversation summary completed", attributes=progress)
             return result
 
@@ -385,7 +401,7 @@ class ModelConversationSummarizer:
             parts.append(part)
         return "".join(parts)
 
-    async def _summarize(self, request: SummarizationRequest, progress) -> str:
+    async def _summarize(self, request: SummarizationRequest, progress) -> str | None:
         capabilities = await self.model.capabilities(self.model_binding)
         cached = _rendered_summary_source.get()
         if cached is not None and cached[0] is request:
@@ -501,9 +517,9 @@ class ModelConversationSummarizer:
             # The API output limit is the bound. Do not truncate verified
             # identifiers or drop requirements after a complete valid response.
             return json.dumps(payload, ensure_ascii=False, separators=(",", ":"))
-        raise RuntimeError(
-            f"summary model returned invalid structured output: {last_error}"
-        )
+        # Let transport recovery complete its dispatch before falling back.
+        progress["validation_error"] = last_error
+        return None
 
     @staticmethod
     def _merge_payloads(first: str, second: str) -> str:
@@ -548,17 +564,9 @@ class ModelConversationSummarizer:
                 if text.lstrip().lower().startswith("json\n"):
                     text = text.lstrip()[5:]
         parsed = json.loads(text)
-        # Older checkpoints also contain host-derived task facts. A model can
-        # echo those keys even though all seven requested fields are valid.
-        # The host rebuilds these facts from the ledger after parsing, so ignore
-        # only those known keys rather than paying for another full generation.
-        derived_fields = {"tool_outcomes", "todo_state_at_compaction_boundary"}
-        if (
-            not isinstance(parsed, dict)
-            or not set(cls._FIELDS).issubset(parsed)
-            or set(parsed) - set(cls._FIELDS) - derived_fields
-        ):
-            raise ValueError("summary JSON has the wrong fields")
+        # Project only the required fields. Tool and Todo state comes from the ledger.
+        if not isinstance(parsed, dict) or not set(cls._FIELDS).issubset(parsed):
+            raise ValueError("summary JSON is missing required fields")
         if not isinstance(parsed["summary"], str):
             raise ValueError("summary JSON field 'summary' must be a string")
         normalized: dict[str, object] = {"summary": parsed["summary"].strip()}

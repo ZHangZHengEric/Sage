@@ -124,6 +124,10 @@ class Model:
                     self.waiting_for_input.add(request.run_id)
                     yield completion("Please confirm the next step.")
                     return
+                if not self.team:
+                    yield ModelStreamEvent(kind=cast('ModelEventKind', "text_delta"), delta="partial")
+                    while not any(e.type == "message.started" for e in await self.store.read_events(request.run_id)):
+                        await asyncio.sleep(0.01)
                 (self.root / "ready").write_text("waiting for LLM with saved tools")
                 await asyncio.Event().wait()
             yield completion(f"done {name}")
@@ -450,6 +454,21 @@ async def test_hard_kill_preserves_ledger_and_does_not_repeat_tools(tmp_path, sc
         ]
         assert (tmp_path / "effect-root").read_text() == "applied\n"
         assert sum(e.type == "tool.call.started" for e in after) == 1
+        if scenario == "model":
+            from sagents.v2.interfaces.protocols.ag_ui import AgUiProtocolAdapter
+
+            partial = next(e.item_id for e in before if e.type == "message.started")
+            adapter = AgUiProtocolAdapter()
+            frames = [frame for e in after for frame in adapter.translate(e).frames]
+            start = next(i for i, f in enumerate(frames) if f.name == "TEXT_MESSAGE_START"
+                         and f.payload["messageId"] == partial)
+            assert [f.name for f in frames[start:] if f.name.startswith("TEXT_MESSAGE_")] == [
+                "TEXT_MESSAGE_START", "TEXT_MESSAGE_END",
+                "TEXT_MESSAGE_START", "TEXT_MESSAGE_CONTENT", "TEXT_MESSAGE_END",
+            ]
+            assert frames[start + 1].payload["messageId"] == partial
+            assert frames[start + 2].payload["name"] == "sage.message.interrupted"
+            assert frames[-1].name == "RUN_FINISHED"
         if scenario != "unknown":
             assert len(model.requests) == (2 if scenario == "first-model" else 1)
             assert any(

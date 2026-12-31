@@ -135,7 +135,7 @@ def _reconcile_completion(
     item = event.data.item if isinstance(event.data, ItemEventData) else None
     if item is None or not isinstance(item.data, (MessageItemData, ReasoningItemData)):
         return frames
-    chunks = previews.pop(item.item_id, ())
+    chunks = previews.get(item.item_id, ())
     replace = item.item_id in messages_at_cursor
     if not chunks and not replace:
         return frames
@@ -221,6 +221,10 @@ async def canonical_agui_sse(
             if not steered_message and not owned_user_text.allow(payload):
                 continue
             kind = payload.get("type")
+            if frame.name in _CONTENT_BEFORE_END:
+                previews.pop(payload["messageId"], None)
+                messages_at_cursor.discard(payload["messageId"])
+                assistant_messages.discard(payload["messageId"])
             if kind == "TEXT_MESSAGE_START" and payload.get("role") == "assistant":
                 assistant_messages.add(str(payload.get("messageId")))
             if not opened:
@@ -247,8 +251,6 @@ async def canonical_agui_sse(
             if not position.follows(cursor):
                 if kind in {"TEXT_MESSAGE_START", "REASONING_MESSAGE_START"}:
                     messages_at_cursor.add(payload["messageId"])
-                elif kind in {"TEXT_MESSAGE_END", "REASONING_MESSAGE_END"}:
-                    messages_at_cursor.discard(payload["messageId"])
                 continue
             if kind in _CONTENT_EVENTS:
                 if is_completion and payload["messageId"] in messages_at_cursor:

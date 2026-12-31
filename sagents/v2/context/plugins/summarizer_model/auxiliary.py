@@ -1,6 +1,9 @@
 """API-driven recovery for auxiliary inference views; canonical history is immutable."""
 
 from __future__ import annotations
+
+from collections.abc import Callable
+
 from sagents.v2.model.recovery_scope import recovery_operation
 from sagents.v2.model.recovery import (
     collect_response,
@@ -17,6 +20,7 @@ from sagents.v2.contracts.items import TextBlock
 
 async def stream_auxiliary_model(
     model, request, *, timeout_seconds=None, timeout_error=None, transient_retries=None,
+    on_summary: Callable[[ModelMessage], None] | None = None,
 ):
     """Shared recovery used by selection, completion judging and memory queries."""
     from sagents.v2.context.contracts import ContextReductionScope
@@ -78,6 +82,9 @@ async def stream_auxiliary_model(
                             "context.summary_no_progress",
                             "Auxiliary context recovery did not reduce its source",
                         ) from exc
+                    summary_message = ModelMessage(role="user", content=(TextBlock(text=summary),))
+                    if on_summary is not None:
+                        on_summary(summary_message)
                     request = request.model_copy(
                         update={
                             "request_id": new_id("auxiliary_context_retry"),
@@ -87,9 +94,7 @@ async def stream_auxiliary_model(
                                     for m in original.messages
                                     if m.role in {"system", "developer"}
                                 ),
-                                ModelMessage(
-                                    role="user", content=(TextBlock(text=summary),)
-                                ),
+                                summary_message,
                             ),
                             "metadata": {
                                 **original.metadata,

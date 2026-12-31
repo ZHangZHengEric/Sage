@@ -117,6 +117,16 @@ _MESSAGES.update(
 )
 
 
+def historical_failure_message(error) -> str | None:
+    """Use only fixed descriptions. Provider text and refusal details are private."""
+    summary = error.metadata.get("failure_summary")
+    kind = summary.get("kind") if isinstance(summary, dict) else None
+    if not isinstance(kind, str):
+        return None
+    pair = _MESSAGES.get(kind)
+    return pair[0] if pair else None
+
+
 def failure_presentation(
     error, *, language="en", tool_call_ids=(), correlation_id=None
 ):

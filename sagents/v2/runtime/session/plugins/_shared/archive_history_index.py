@@ -3,7 +3,8 @@
 from sagents.v2.contracts.run_state import SessionConcurrencyMode, TERMINAL_RUN_STATES
 
 
-NAMESPACE = "sage.session.history-window.v1"
+NAMESPACE = "sage.session.history-window.v2"
+CONTEXT_EVENTS = ("continuation.decided", "run.cancelled", "run.failed")
 KEY = "turns"
 RECENT_KEY = "recent"
 _RECENT_TURN_COUNT = 64
@@ -25,7 +26,7 @@ def from_snapshot(payload):
 def add_event(index, event, size):
     data = event["data"]
     is_item = data["kind"] == "item" and data["operation"] in {"completed", "snapshot"}
-    if not is_item and event["type"] not in {"continuation.decided", "run.cancelled"}:
+    if not is_item and event["type"] not in CONTEXT_EVENTS:
         return
     sequence = event.get("session_sequence")
     if sequence is None:

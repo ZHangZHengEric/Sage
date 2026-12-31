@@ -4269,14 +4269,24 @@ class SessionStoreCoordinator(ManagedSessionHeadQueries, RunMetadataQueries, Ses
                     raise ValueError("only terminal Run event history can be deferred")
                 partial_sessions.add(run_row.session_id)
                 continue
-            expected = list(range(1, len(events) + 1))
-            actual = [event.run_sequence for event in events]
-            if actual != expected or run_row.last_run_sequence != len(events):
+            mismatch = next(
+                ((index, event.run_sequence) for index, event in enumerate(events, 1)
+                 if event.run_sequence != index),
+                None,
+            )
+            if mismatch or run_row.last_run_sequence != len(events):
+                detail = f", expected={mismatch[0]}, observed={mismatch[1]}" if mismatch else ""
                 raise SageV2Error(
                     RuntimeErrorInfo(
                         code="session_store.corrupt_sequence",
                         category=ErrorCategory.CORRUPT_STATE,
-                        message=f"run {run_id!r} event sequence is corrupt",
+                        message=(
+                            f"run {run_id!r} event sequence is corrupt "
+                            f"(session_revision={sessions[run_row.session_id].revision}, "
+                            f"run_revision={run_row.revision}, state={run_row.state.value}, "
+                            f"last_run_sequence={run_row.last_run_sequence}, event_count={len(events)}, "
+                            f"observed_last={events[-1].run_sequence if events else None}{detail})"
+                        ),
                     )
                 )
         session_events: dict[str, list[RuntimeEvent]] = {

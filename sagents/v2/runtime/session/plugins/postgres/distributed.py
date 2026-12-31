@@ -60,6 +60,11 @@ class _DistributedPostgresState(_PostgresSessionState):
             # Another ingress may have committed the same idempotency key.
             return await super().create_run(command, context)
 
+    async def read_dispatch_run(self, run_id):
+        # A remote observer needs only the durable Run header. Leave the
+        # resident Session and its revision baseline to execution callers.
+        return await self._query_get_run(run_id)
+
     async def _prepare_session_access(self, session_id):
         async with self._reader_connection() as connection:
             cursor = await connection.execute(
