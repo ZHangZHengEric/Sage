@@ -30,6 +30,7 @@ class RunExecutionEnvironment:
     memory_service: Any = None
     session_memory_service: Any = None
     goal_state_service: Any = None
+    workspace_policies: tuple = ()
 
 
 _active_environment = ContextVar[RunExecutionEnvironment | None]("sage_run_environment", default=None)

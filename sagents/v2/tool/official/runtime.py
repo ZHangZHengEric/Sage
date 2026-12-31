@@ -168,6 +168,7 @@ class OfficialToolRuntime:
         goal_state_service: GoalStateService | None = None,
         artifact_store: ArtifactStore | None = None,
     ) -> None:
+        self.workspace_policies: tuple = ()
         self.sandbox = sandbox
         self.grant_issuer = grant_issuer
         self.memory_service = memory_service
@@ -222,6 +223,24 @@ class OfficialToolRuntime:
             network_port=network_port,
         )
 
+    def _file_grant(self, intent: OperationIntent, *, write_probe: bool = False):
+        if intent.path is None:
+            raise PermissionError("File access requires a workspace path")
+        write = write_probe or intent.operation not in (FileOperation.READ, FileOperation.LIST)
+        for policy in self.workspace_policies:
+            dirs = policy.write_dirs if write else policy.read_dirs
+            if dirs is None:
+                continue
+            root = PurePosixPath(self.virtual_path("."))
+            path = PurePosixPath(intent.path)
+            if ".." in path.parts or not any(
+                root / directory in path.parents
+                or (intent.operation == FileOperation.LIST and path == root / directory)
+                for directory in dirs
+            ):
+                raise PermissionError("Path outside Agent workspace directory permissions")
+        return self._grant(intent)
+
     def _grant(self, intent: OperationIntent):
         return self.grant_issuer.issue(
             ref=self.sandbox.ref,
@@ -234,26 +253,28 @@ class OfficialToolRuntime:
         intent = self._intent(invocation, FileOperation.READ.value, path=path)
         with sandbox_denials_not_applied():
             return await self.sandbox.filesystem.read_bytes(
-                path, intent=intent, grant=self._grant(intent)
+                path, intent=intent, grant=self._file_grant(intent)
             )
 
     async def read_text(self, path: str, invocation: ToolInvocation) -> str:
         return (await self.read_bytes(path, invocation)).decode("utf-8")
 
-    async def exists(self, path: str, invocation: ToolInvocation) -> bool:
+    async def exists(self, path: str, invocation: ToolInvocation, *, for_write: bool = False) -> bool:
         try:
-            await self.stat(path, invocation, hash_content=False)
+            await self.stat(path, invocation, hash_content=False, _write_probe=for_write)
         except FileNotFoundError:
             return False
         return True
 
-    async def stat(self, path: str, invocation: ToolInvocation, *, hash_content: bool = True):
+    async def stat(self, path: str, invocation: ToolInvocation, *, hash_content: bool = True, _write_probe: bool = False):
         path = self.virtual_path(path)
         intent = self._intent(invocation, FileOperation.READ.value, path=path)
         filesystem = self.sandbox.filesystem
         stat = filesystem.stat if hash_content else getattr(filesystem, "stat_metadata", filesystem.stat)
         with sandbox_denials_not_applied():
-            return await stat(path, intent=intent, grant=self._grant(intent))
+            # A create/overwrite needs only an internal existence check, never file content.
+            grant = self._file_grant(intent, write_probe=_write_probe and not hash_content)
+            return await stat(path, intent=intent, grant=grant)
 
     async def write_bytes(
         self,
@@ -266,7 +287,7 @@ class OfficialToolRuntime:
         path = self.virtual_path(path)
         operation = (
             FileOperation.WRITE
-            if await self.exists(path, invocation)
+            if await self.exists(path, invocation, for_write=True)
             else FileOperation.CREATE
         )
         intent = self._intent(invocation, operation.value, path=path)
@@ -275,7 +296,7 @@ class OfficialToolRuntime:
                 path,
                 content,
                 intent=intent,
-                grant=self._grant(intent),
+                grant=self._file_grant(intent),
                 overwrite=overwrite,
             )
         return stat.path
@@ -289,7 +310,7 @@ class OfficialToolRuntime:
         append: bool = False,
     ) -> str:
         payload = content.encode()
-        if append and await self.exists(path, invocation):
+        if append and await self.exists(path, invocation, for_write=True):
             payload = await self.read_bytes(path, invocation) + payload
         return await self.write_bytes(path, payload, invocation)
 
@@ -298,7 +319,7 @@ class OfficialToolRuntime:
         intent = self._intent(invocation, FileOperation.DELETE.value, path=path)
         with sandbox_denials_not_applied():
             await self.sandbox.filesystem.delete(
-                path, intent=intent, grant=self._grant(intent)
+                path, intent=intent, grant=self._file_grant(intent)
             )
 
     async def list_paths(self, path: str | None, invocation: ToolInvocation):
@@ -306,7 +327,7 @@ class OfficialToolRuntime:
         intent = self._intent(invocation, FileOperation.LIST.value, path=path)
         with sandbox_denials_not_applied():
             return await self.sandbox.filesystem.list_paths(
-                path, intent=intent, grant=self._grant(intent)
+                path, intent=intent, grant=self._file_grant(intent)
             )
 
     async def glob_paths(
@@ -316,7 +337,7 @@ class OfficialToolRuntime:
         intent = self._intent(invocation, FileOperation.LIST.value, path=root)
         filesystem = self.sandbox.filesystem
         with sandbox_denials_not_applied():
-            grant = self._grant(intent)
+            grant = self._file_grant(intent)
             glob_paths = getattr(filesystem, "glob_paths", None)
             if glob_paths is not None:
                 return await glob_paths(root, pattern, limit=limit, intent=intent, grant=grant)
@@ -341,7 +362,7 @@ class OfficialToolRuntime:
             with sandbox_denials_not_applied():
                 return await list_directory(
                     root, depth=depth, include_hidden=include_hidden, max_items_per_dir=max_items_per_dir,
-                    intent=intent, grant=self._grant(intent),
+                    intent=intent, grant=self._file_grant(intent),
                 )
         entries = []
         per_parent: dict[str, int] = {}
@@ -365,6 +386,9 @@ class OfficialToolRuntime:
         env_vars: dict[str, str],
         block_until_ms: int,
     ) -> dict[str, Any]:
+        if any(policy.restricted for policy in self.workspace_policies):
+            with sandbox_denials_not_applied():
+                raise PermissionError("Shell disabled by Agent workspace directory permissions")
         cwd = self.virtual_path(workdir)
         # A non-login shell preserves command semantics without sourcing host
         # profile files that are outside the sandbox's declared environment.

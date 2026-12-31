@@ -313,6 +313,7 @@ class ConversationService:
     async def start(self, request, *, user_id: str, last_event_id: str | None = None,
                     agent_id: str | None = None, workspace_directory: str | None = None,
                     runtime_context: dict | None = None, package=None, api_key=None, agent_profile=None,
+                    interrupt_existing: bool = False,
                     notification_connection_id: str | None = None,
                     wishseen_feedback_root: str | None = None):
         started_at = perf_counter()
@@ -434,6 +435,7 @@ class ConversationService:
                     command = stored
                 elif api_key is not None:
                     command = freeze_profile(command, admitted.agent, agent_profile, api_key.key_id)
+            command = command.with_interrupt(interrupt_existing)
             # Validate and claim ownership before Run creation or workspace writes.
             with log_duration(logger, "server.admission.phase", "会话归属绑定结束",
                               session_id=thread_id, attributes={"phase": "thread_bind"}):

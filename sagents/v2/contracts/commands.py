@@ -78,6 +78,9 @@ class RunConfig(StrictModel):
     metadata: dict[str, Any] = Field(default_factory=dict)
 
 
+INTERRUPTED_BY_USER_MESSAGE = "interrupted_by_user_message"
+
+
 class StartRun(StrictModel):
     """Request one execution in a new, existing, or forked Session.
 
@@ -91,6 +94,8 @@ class StartRun(StrictModel):
     input: tuple[InputItem, ...]
     config: RunConfig = Field(default_factory=RunConfig)
     session_concurrency_mode: SessionConcurrencyMode = SessionConcurrencyMode.SERIAL
+    # Admission only. Never inherit this capability or change a replay digest.
+    interrupt_existing: bool = Field(default=False, strict=True, exclude=True)
     base_session_revision: int | None = Field(default=None, ge=0)
     resolved_spec_hash: str
     idempotency_key: Identifier
@@ -100,6 +105,11 @@ class StartRun(StrictModel):
     continuation_of_run_id: Identifier | None = None
     continuation_instruction: str | None = Field(default=None, max_length=16_000)
     invocation_mode: str | None = None
+
+    def with_interrupt(self, enabled: bool) -> "StartRun":
+        if not isinstance(enabled, bool):
+            raise TypeError("interrupt_existing must be a boolean")
+        return self.model_copy(update={"interrupt_existing": True}) if enabled else self
 
     @model_validator(mode="after")
     def validate_fork(self) -> "StartRun":

@@ -149,7 +149,8 @@ async def test_recall_enters_context_with_stable_provenance():
 
 
 @pytest.mark.asyncio
-async def test_automatic_recall_is_a_real_tool_pair_not_runtime_context():
+@pytest.mark.parametrize("mode", ["direct", "foreground_timeout", "worker_timeout"])
+async def test_automatic_recall_is_a_real_tool_pair_not_runtime_context(monkeypatch, mode):
     runtime = ephemeral_runtime()
     request = command(memory=True).model_copy(
         update={
@@ -163,6 +164,34 @@ async def test_automatic_recall_is_a_real_tool_pair_not_runtime_context():
             )
         }
     )
+    generator = None
+    if mode == "worker_timeout":
+        parent = await runtime.start_run(request, CONTEXT)
+        request = request.model_copy(update={
+            "background_of_run_id": parent.run_id, "idempotency_key": "worker",
+            "invocation_mode": "background_delegation",
+        })
+
+    if mode != "direct":
+        monkeypatch.setattr("sagents.v2.memory.query.MEMORY_QUERY_TIMEOUT_SECONDS", 0.05)
+
+        class SlowQueryModel:
+            calls = 0
+            cancelled = False
+
+            async def stream(self, request):
+                assert request.metadata["purpose"] == "memory_recall_query"
+                assert request.reasoning_mode == "minimum" and request.max_output_tokens == 512
+                self.calls += 1
+                try:
+                    await asyncio.sleep(60)
+                    yield None
+                finally:
+                    self.cancelled = True
+
+        slow_model = SlowQueryModel()
+        generator = LLMMemoryRecallQueryGenerator(cast(ModelProvider, slow_model))
+
     handle = await runtime.start_run(request, CONTEXT)
     definition = ToolDefinition(
         name="search_memory",
@@ -225,17 +254,21 @@ async def test_automatic_recall_is_a_real_tool_pair_not_runtime_context():
         tool_catalog=InMemoryToolCatalog((definition,)),
         tool_executor=executor,
         automatic_memory_recall=True,
+        memory_recall_query_generator=generator,
         context_assembler=DefaultContextAssembler(
             providers=(RunMetadataContextProvider(),),
             history_reader=runtime.session_store,
         ),
     )
 
-    await loop.execute(handle.run_id, CONTEXT)
-
+    result = await asyncio.wait_for(loop.execute(handle.run_id, CONTEXT), timeout=3)
+    assert result.state.value == "completed"
+    if mode != "direct":
+        assert slow_model.cancelled and slow_model.calls == 1
     assert len(executor.calls) == 1
     assert executor.calls[0].tool_name == "search_memory"
     assert executor.calls[0].arguments == {"query": "remember me", "top_k": 4}
+    assert model.requests[0].reasoning_mode is None
     model_messages = model.requests[0].messages
     assert model_messages[0].role == "system"
     assert "The response language is en." in cast(TextBlock, model_messages[0].content[0]).text
@@ -250,15 +283,15 @@ async def test_automatic_recall_is_a_real_tool_pair_not_runtime_context():
 
 
 @pytest.mark.asyncio
-async def test_automatic_recall_preserves_selected_query_failure_for_recovery():
+async def test_automatic_recall_preserves_authorization_failure():
     class FailingRecallQuery:
         async def generate(self, user_input: str, *, run_id: str) -> str:
             raise SageV2Error(
                 RuntimeErrorInfo(
                     code="memory.recall_query.test_failure",
-                    category=ErrorCategory.PROVIDER_TRANSIENT,
-                    message="query provider unavailable",
-                    retryable=True,
+                    category=ErrorCategory.AUTHORIZATION,
+                    message="query access denied",
+                    retryable=False,
                     safe_to_resume=True,
                 )
             )
@@ -282,8 +315,7 @@ async def test_automatic_recall_preserves_selected_query_failure_for_recovery():
     assert not any(event.type == "interaction.requested" for event in events)
     error = events[-1].data.error
     assert error.code == "memory.recall_query.test_failure"
-    assert error.retryable is True
-    assert error.metadata["recovery_questionnaire"]["resumable"] is False
+    assert error.retryable is False
     assert getattr(loop.model, 'requests') == []
 
 
@@ -312,6 +344,8 @@ async def test_llm_memory_query_plugin_generates_keywords():
     )
 
     assert query == "Sage runtime context v1"
+    assert model.requests[0].reasoning_mode == "minimum"
+    assert model.requests[0].max_output_tokens == 512
     assert model.requests[0].model_binding == "fast"
     assert model.requests[0].metadata["purpose"] == "memory_recall_query"
 
@@ -408,7 +442,10 @@ async def test_llm_recall_query_rejects_malformed_output(text):
 @pytest.mark.asyncio
 async def test_llm_memory_query_timeout_is_reported_by_selected_plugin():
     class SlowModel:
+        calls = 0
+
         def stream(self, request):
+            self.calls += 1
             async def events():
                 await asyncio.sleep(60)
                 if False:
@@ -416,13 +453,14 @@ async def test_llm_memory_query_timeout_is_reported_by_selected_plugin():
 
             return events()
 
-    generator = LLMMemoryRecallQueryGenerator(
-        cast(ModelProvider, SlowModel()), language="zh", timeout_seconds=0.01
-    )
+    model = cast(ModelProvider, SlowModel())
+    assert LLMMemoryRecallQueryGenerator(model, timeout_seconds=60).timeout_seconds == 5
+    generator = LLMMemoryRecallQueryGenerator(model, language="zh", timeout_seconds=0.01)
 
     with pytest.raises(SageV2Error) as caught:
         await generator.generate("你好啊", run_id="run_1")
 
+    assert getattr(model, "calls") == 1
     assert caught.value.info.code == "memory.recall_query.model_timeout"
     assert caught.value.info.category == ErrorCategory.PROVIDER_TRANSIENT
     assert caught.value.info.metadata["plugin_id"] == (
@@ -727,3 +765,23 @@ def test_child_memory_keeps_external_user_after_recovery_and_respects_new_worksp
     assert private.workspace_id != "shared-agent-workspace"
     legacy = command_memory_scope(bind_memory_identity(child, CONTEXT, parent_command=command()))
     assert legacy.workspace_id != "agent_1"
+
+
+@pytest.mark.asyncio
+async def test_memory_degrades_only_optional_provider_failures():
+    from sagents.v2.memory.query import generate_recall_query
+
+    async def generate(text, *, run_id, category):
+        if category is None:
+            raise asyncio.CancelledError()
+        raise SageV2Error(RuntimeErrorInfo(code="query.failed", category=category, message="failed"))
+
+    async def query(category):
+        return await generate_recall_query(generate, "x" * 900, run_id="worker", category=category)
+
+    assert await query(ErrorCategory.PROVIDER_TRANSIENT) == "x" * 512
+    assert await query(ErrorCategory.RATE_LIMITED) == "x" * 512
+    with pytest.raises(SageV2Error):
+        await query(ErrorCategory.AUTHORIZATION)
+    with pytest.raises(asyncio.CancelledError):
+        await query(None)

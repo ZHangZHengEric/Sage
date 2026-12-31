@@ -72,6 +72,27 @@ File downloads snapshot the Run-bound working directory, subject to the export l
 
 `GET /api/agents/{agent_id}/sessions/{session_id}/missing-history-images` returns the unique missing media IDs for legacy WishSeen user images in an authorized Session. It scans up to the initial Session sequence head. Only numeric tenants and `wishseen_w_<32 lowercase hex digits>` sessions are recognized. For matching `workspace_path=projects/w_<id>` Runs, existing feedback files under `user-uploads/feedback` replace matching signed image URLs in the final model request; missing files become a text placeholder. It never downloads signed URLs, follows symlinks, or rewrites canonical history or summary checkpoints.
 
+## Per-Agent Claw and workspace access
+
+Merge this fragment into an Agent create or update request or the Package entry at `manifest.agents.<id>`. Keep the existing name, instructions, model and other fields on update.
+
+```json
+{
+  "sandbox": {
+    "claw_mode": false,
+    "read_dirs": ["attachments", "deliveries"],
+    "write_dirs": ["deliveries"]
+  },
+  "memory": {"auto_write": true, "recall": true, "scope": "agent"},
+  "tools": ["file_read", "file_write", "search_memory"]
+}
+```
+
+- `claw_mode` defaults to `true` and follows the server initializer. With `false`, new Runs skip initialization and identity document injection. Existing files, chat history and stored memories remain intact. Supply the persona through `runtimeContext`.
+- The two directory lists independently restrict official tool reads and writes to subtrees relative to the tenant's Agent workspace. Absolute paths, empty paths and dot segments are invalid. An omitted list on creation or explicit `null` inherits host permissions. An empty list denies all access in that direction. Agent updates preserve omitted sandbox fields. Appending to existing files requires both permissions.
+- The selected `search_memory` plugin controls retrieval independently. Workspace search can return excerpts outside the file tool directories, including old identity files. Disabling Claw leaves search and explicit file operations available. Setting either directory list disables shell processes.
+- Host management APIs and third-party tools have separate authorization. Grant only trusted tools to visitors. Upload incoming files under `attachments/` and write results under `deliveries/` under the workspace root. Setting `workspace_path` does not rebase the directory lists.
+
 ## Select an execution profile per Run
 
 Use owner credentials for `GET /api/agents/{agent_id}` to read `data.run_profiles` and `data.run_profile_versions`. Replace `akey_EXAMPLE` with the Agent-bound `key_id` from `GET /api/keys`. An empty allowlist grants no access. Keep the secret in the external Authorization header.
@@ -114,6 +135,18 @@ Read `data.effectiveProfile` for the admitted `name`, `version`, `mode` and `bac
 | 409 | agent_profile_version_conflict | Reload profile versions before editing |
 | 422 | agent_profile_incompatible | Unsupported entrypoint or mode combination |
 | 422 | agent_profile_invalid | Invalid override or nested profile selector |
+
+## Interrupt the current Run with a new message
+
+On `POST /api/agents/{agent_id}/runs`, set the optional top-level boolean `interruptExisting` (or `interrupt_existing`, never both). It defaults to false. In Python, call `await agent.start_run(command, context, interrupt_existing=True)`. The caller does not need to look up the active Run ID.
+
+```json
+{"threadId":"existing-thread","runId":"question-2","interruptExisting":true,"messages":[{"id":"msg-2","role":"user","content":"17 加 26，只回复数字。"}]}
+```
+
+After request and idempotency checks, Sage cancels the active serial Run and accepts the replacement in one Session commit. An idle Session starts normally. Use a fresh `runId` for each new message. Reconnecting with the original request and `runId` leaves newer Runs alone. Interruption cannot undo external operations already dispatched.
+
+If a Fibre report is interrupted, the completed worker result remains pending. When the Session becomes available, the main Agent reports it under the original grants without rerunning the worker. Keep the same `messages/stream` subscription, correlate using `origin_run_id` and deduplicate by `event_id`. Explicitly cancelling the report or stopping the worker does not trigger this redelivery.
 
 ## Subscribe to Session messages across Runs
 

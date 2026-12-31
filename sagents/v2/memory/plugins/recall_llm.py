@@ -14,11 +14,8 @@ from sagents.v2.contracts.common import new_id
 from sagents.v2.contracts.errors import ErrorCategory, RuntimeErrorInfo, SageV2Error
 from sagents.v2.contracts.items import TextBlock
 from sagents.v2.model.contracts import ModelMessage, ModelRequest
-from sagents.v2.model.provider import ModelProvider
-from sagents.v2.model.provider import (
-    DEFAULT_AUXILIARY_MODEL_TIMEOUT_SECONDS,
-    auxiliary_model_timeout_error,
-)
+from sagents.v2.memory.query import MEMORY_QUERY_TIMEOUT_SECONDS
+from sagents.v2.model.provider import ModelProvider, auxiliary_model_timeout_error
 
 
 def memory_recall_query_request(source: str, *, run_id: str, language: str) -> ModelRequest:
@@ -34,6 +31,8 @@ def memory_recall_query_request(source: str, *, run_id: str, language: str) -> M
         ),
         tools=(),
         tool_choice="none",
+        reasoning_mode="minimum",
+        max_output_tokens=512,
         metadata={
             "purpose": "memory_recall_query",
             "response_language": language,
@@ -61,13 +60,13 @@ class LLMMemoryRecallQueryGenerator:
         model: ModelProvider,
         *,
         language: str = "en",
-        timeout_seconds: float = DEFAULT_AUXILIARY_MODEL_TIMEOUT_SECONDS,
+        timeout_seconds: float = MEMORY_QUERY_TIMEOUT_SECONDS,
     ) -> None:
         if timeout_seconds <= 0:
             raise ValueError("timeout_seconds must be greater than zero")
         self.model = model
         self.language = language
-        self.timeout_seconds = float(timeout_seconds)
+        self.timeout_seconds = min(float(timeout_seconds), MEMORY_QUERY_TIMEOUT_SECONDS)
 
     @scoped_recovery
     async def generate(
@@ -80,7 +79,7 @@ class LLMMemoryRecallQueryGenerator:
         request = memory_recall_query_request(source, run_id=run_id, language=language)
         response = None
         stream = stream_auxiliary_model(
-            self.model, request, timeout_seconds=self.timeout_seconds,
+            self.model, request, timeout_seconds=self.timeout_seconds, transient_retries=0,
             timeout_error=auxiliary_model_timeout_error(
                 code="memory.recall_query.model_timeout", operation="LLM Memory recall query generation",
                 timeout_seconds=self.timeout_seconds, plugin_id=self.plugin_id,

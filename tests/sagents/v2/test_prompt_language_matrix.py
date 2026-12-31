@@ -262,7 +262,8 @@ async def test_background_fibre_uses_role_specific_prompts(language, expected):
 
     delivery_cmd = cmd.model_copy(update={"background_delivery_of": "worker-run"})
     assert not await worker.segments(delivery_cmd)
-    assert not await roster.segments(delivery_cmd)
+    resumed = (await roster.segments(delivery_cmd))[0].content
+    assert rule not in resumed and _TEXT[expected]["fibre_resume"] in resumed
     assert all(rule not in segment.content for segment in worker_segments)
 
 

@@ -353,6 +353,8 @@ class CompositionResolver:
                 # Other SDK modes may include private destinations or a proxy.
                 mode = "public_only" if parent_mode == "unrestricted" else "none"
                 execution_policy = {"network": {"mode": mode, "deny_private_networks": True}}
+            if agent.sandbox.restricted:
+                execution_policy = {**(execution_policy or {}), "process": {"enabled": False}}
         # These are ceilings, not a fresh allocation per child. Runtime checks
         # also account for siblings and the ancestor's original creation time.
         return config.model_copy(update={

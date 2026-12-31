@@ -33,13 +33,14 @@ class MemoryTestModel(CompletingJudgeModel):
 
 
 @pytest.mark.timeout(30)
-@pytest.mark.parametrize("system_plugin,agent_plugin,workspace_search", [
-    (None, None, True),
-    ("sage.tool.official", None, False),
-    ("sage.tool.official", "sage.tool.workspace-memory", True),
-    (None, "sage.tool.official", False),
+@pytest.mark.parametrize("system_plugin,agent_plugin,workspace_search,claw_mode", [
+    (None, None, True, True),
+    (None, None, True, False),
+    ("sage.tool.official", None, False, True),
+    ("sage.tool.official", "sage.tool.workspace-memory", True, True),
+    (None, "sage.tool.official", False, True),
 ])
-def test_external_accounts_have_separate_durable_memory(tmp_path, system_plugin, agent_plugin, workspace_search):
+def test_external_accounts_have_separate_durable_memory(tmp_path, system_plugin, agent_plugin, workspace_search, claw_mode):
     if system_plugin:
         ServerPluginConfig(tmp_path).save({"tool.provider": {"plugin": system_plugin}}, revision({}))
     import asyncio
@@ -51,7 +52,7 @@ def test_external_accounts_have_separate_durable_memory(tmp_path, system_plugin,
         agent_id = client.headers["SAGE-AGENT-ID"]
         configured = client.put(f"/api/agents/{agent_id}",
             headers={"Authorization": f"Bearer {token}"},
-            json={"name": "Shared Memory Test Agent", "tools": ["search_memory"],
+            json={"name": "Shared Memory Test Agent", "sandbox": {"claw_mode": claw_mode}, "tools": ["search_memory"],
                   "plugins": {"tool.provider": {"plugin": agent_plugin}} if agent_plugin else {}})
         assert configured.status_code == 200, configured.text
         missing_user = client.post(f"/api/agents/{agent_id}/runs", json={

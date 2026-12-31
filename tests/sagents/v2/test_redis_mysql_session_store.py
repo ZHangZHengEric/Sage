@@ -1332,3 +1332,33 @@ async def test_memory_index_reuses_only_persisted_contiguous_terminal_events(tmp
             assert value.committed_memory_events(rid) is None
     finally:
         await value.close()
+
+
+@pytest.mark.asyncio
+async def test_interrupt_commits_both_runs_in_one_revision_across_reopen():
+    redis = fakeredis.aioredis.FakeRedis(decode_responses=True)
+    archive = Archive()
+    first = store(redis, archive)
+    second = store(redis, archive)
+    try:
+        original = await first.create_run(command(), CONTEXT)
+        active = await transition(first, original, RunState.RUNNING, "running")
+        sid = original.handle.session_id
+        incoming = command("incoming").model_copy(update={"session_id": sid, "interrupt_existing": True})
+        replacement = await second.create_run(incoming, CONTEXT)
+        assert (await first.get_run(active.run.run_id)).state == RunState.CANCELLED
+        assert (await first.get_session(sid)).revision == active.session.revision + 1
+        assert (await first.get_session(sid)).active_serial_run_id == replacement.handle.run_id
+        with pytest.raises(SageV2Error):
+            await first.commit_run(run_id=active.run.run_id, expected_revision=active.run.revision,
+                                   expected_states={RunState.RUNNING}, new_state=RunState.COMPLETED,
+                                   drafts=(), context=CONTEXT, idempotency_key="late")
+        await transition(second, replacement, RunState.COMPLETED, "done")
+        await second.archive_pending()
+        assert {row["state"] for row in archive.states[sid]["runs"]} == {"cancelled", "completed"}
+        tail = (await first.read_events(active.run.run_id))[-1]
+        assert tail.type == "run.cancelled"
+        assert tail.session_sequence + 1 == replacement.events[0].session_sequence
+    finally:
+        await second.close()
+        await first.close()

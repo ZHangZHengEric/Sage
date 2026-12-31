@@ -169,6 +169,9 @@ def _agent_payload(body: AgentBody) -> dict:
         key for key in ("tool_approval", "fast_model_id", "tools", "external_tools", "direct_tools", "agent_mode", "background_delegation",
                         "available_sub_agent_ids", "skill_bindings", "run_profiles") if key not in body.model_fields_set
     })
+    if body.sandbox is not None:
+        # Preserve omitted restrictions in older editors. Explicit null clears a list.
+        payload["sandbox"] = {key: getattr(body.sandbox, key) for key in body.sandbox.model_fields_set}
     if body.skill_bindings is not None:
         payload["skill_bindings"] = body.skill_bindings.model_dump(exclude_unset=True)
         payload["skill_bindings"].setdefault("names", [])

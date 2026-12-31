@@ -176,11 +176,12 @@ class SAgent:
             else:
                 await self._dispatcher.submit(self, handle, context)
 
-    async def start_run(self, command: StartRun, context: RequestContext) -> RunHandle:
+    async def start_run(self, command: StartRun, context: RequestContext, *, interrupt_existing: bool = False) -> RunHandle:
         """Accept a Run and start its driver without creating an observer."""
 
         self._ensure_open()
         command = self._with_memory_scope(command, context)
+        command = command.with_interrupt(interrupt_existing)
         handle = await self.runtime.start_run(command, context)
         if handle.state not in TERMINAL_RUN_STATES and handle.state != RunState.SUSPENDED:
             if self._dispatcher is None:

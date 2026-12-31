@@ -36,6 +36,8 @@ logs = Table(
     "diagnostic_logs", metadata,
     Column("id", BigInteger().with_variant(Integer(), "sqlite"), primary_key=True),
     *scope(), Column("payload", payload, nullable=False),
+    # NULL for legacy writes, zero for logs without tool payload retention.
+    Column("tool_expires_at", Double, nullable=True, index=True),
     Index("ix_diagnostic_logs_scope", "session_id", "run_id", "id"),
 )
 dropped = Table(

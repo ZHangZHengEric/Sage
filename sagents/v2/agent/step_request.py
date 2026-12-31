@@ -28,7 +28,9 @@ from sagents.v2.model.provider import ModelProvider
 from sagents.v2.tool.contracts import ToolDefinition
 from sagents.v2.tool.localization import localize_tool_definition
 from sagents.v2.tool.provider import ToolCatalog
-from sagents.v2.tool.selection import ToolSearchPolicy, ToolSelectionPolicy, ToolSelectionRequest
+from sagents.v2.tool.selection import (
+    ToolSearchPolicy, ToolSelectionPolicy, ToolSelectionRequest, ToolSelectionResult,
+)
 from sagents.v2.contracts.common import new_id
 
 
@@ -88,31 +90,47 @@ class DefaultAgentStepRequestBuilder:
         pending_continuation_reason: str | None,
         language: str | None,
         run_snapshot: RunSnapshot | None = None,
+        text_only: bool = False,
     ) -> PreparedAgentStep:
-        catalog_tools = await self.tool_catalog.list_tools(run_id=run_id)
-        catalog_tools = tools_for_invocation_mode(
-            catalog_tools, command.invocation_mode
-        )
         model_binding = command.config.model_bindings.get("primary", "primary")
         capabilities = await media_capabilities(self.model, model_binding)
-        catalog_tools = filter_media_tools(catalog_tools, capabilities)
-        search_policy = isinstance(self.tool_selection_policy, ToolSearchPolicy)
-        window = getattr(self.context_assembler, "windowed_ledger", None)
-        selection = self.tool_selection_policy.select(
-            ToolSelectionRequest(
-                run_id=run_id,
-                tools=catalog_tools,
-                direct_tools=self.direct_tools,
-                messages=(
-                    await window(command, messages, run_id=run_id)
-                    if window and not search_policy else messages
-                ),
+        search_policy = not text_only and isinstance(self.tool_selection_policy, ToolSearchPolicy)
+        if text_only:
+            catalog_tools = ()
+            # A terminal Goal reply has no executable tools or hidden tool index.
+            # Keep request-budget and tool-selection diagnostics consistent.
+            selection = ToolSelectionResult(
+                tools=(), strategy="text_only", catalog_count=0,
+                selected_count=0, schema_characters=0,
             )
-        )
+        else:
+            catalog_tools = await self.tool_catalog.list_tools(run_id=run_id)
+            catalog_tools = tools_for_invocation_mode(
+                catalog_tools, command.invocation_mode
+            )
+            catalog_tools = filter_media_tools(catalog_tools, capabilities)
+            window = getattr(self.context_assembler, "windowed_ledger", None)
+            selection = self.tool_selection_policy.select(
+                ToolSelectionRequest(
+                    run_id=run_id,
+                    tools=catalog_tools,
+                    direct_tools=self.direct_tools,
+                    messages=(
+                        await window(command, messages, run_id=run_id)
+                        if window and not search_policy else messages
+                    ),
+                )
+            )
         response_language = str(
             command.config.metadata.get("response_language") or language or "en"
         )
         request_tools = _model_tool_definitions(selection.tools, response_language)
+        # The index advertises policy-authorized deferred tools by name even
+        # when their schemas are omitted. Preserve that distinction on replay.
+        indexed_names = {name for name, _ in selection.hidden_tool_index}
+        indexed_deferred = tuple(
+            t.name for t in catalog_tools if t.defer_loading and t.name in indexed_names
+        )
         hidden_index_messages = (
             (self._tool_index_message(selection.hidden_tool_index, language),)
             if selection.hidden_tool_index
@@ -181,6 +199,7 @@ class DefaultAgentStepRequestBuilder:
                     "selected_count": selection.selected_count,
                     "schema_characters": selection.schema_characters,
                     "hidden_index_count": len(selection.hidden_tool_index),
+                    **({"indexed_deferred": indexed_deferred} if indexed_deferred else {}),
                     "index_characters": selection.index_characters,
                     "expanded_tools": selection.expanded_tools,
                 },
@@ -254,9 +273,9 @@ def tools_for_invocation_mode(
 
     visible_mode_tools = {
         "plan": {"goal_submit"},
-        "goal": {"goal_submit", "goal_complete"},
+        "goal": {"goal_submit", "goal_update"},
     }.get(invocation_mode, set()) if invocation_mode is not None else set()
-    mode_tools = {"goal_submit", "goal_complete"}
+    mode_tools = {"goal_submit", "goal_update"}
     return tuple(
         tool
         for tool in tools

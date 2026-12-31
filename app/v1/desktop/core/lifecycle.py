@@ -215,6 +215,55 @@ def _start_host_watchdog():
     )
 
 
+_windows_memory_api = None
+
+
+def _get_windows_memory_api():
+    global _windows_memory_api
+    if _windows_memory_api is not None:
+        return _windows_memory_api
+
+    import ctypes
+    from ctypes import wintypes
+
+    class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
+        _fields_ = [
+            ("cb", wintypes.DWORD),
+            ("PageFaultCount", wintypes.DWORD),
+            ("PeakWorkingSetSize", ctypes.c_size_t),
+            ("WorkingSetSize", ctypes.c_size_t),
+            ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
+            ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
+            ("PagefileUsage", ctypes.c_size_t),
+            ("PeakPagefileUsage", ctypes.c_size_t),
+        ]
+
+    # Use private WinDLL instances with explicit signatures so 64-bit HANDLE
+    # values are not truncated to 32-bit c_int without mutating ctypes.windll.
+    kernel32 = ctypes.WinDLL("kernel32")
+    get_current_process = kernel32.GetCurrentProcess
+    get_current_process.argtypes = []
+    get_current_process.restype = wintypes.HANDLE
+
+    psapi = ctypes.WinDLL("psapi")
+    get_process_memory_info = psapi.GetProcessMemoryInfo
+    get_process_memory_info.argtypes = [
+        wintypes.HANDLE,
+        ctypes.POINTER(_PROCESS_MEMORY_COUNTERS),
+        wintypes.DWORD,
+    ]
+    get_process_memory_info.restype = wintypes.BOOL
+
+    _windows_memory_api = (
+        _PROCESS_MEMORY_COUNTERS,
+        get_current_process,
+        get_process_memory_info,
+    )
+    return _windows_memory_api
+
+
 def _get_process_rss_mb() -> float | None:
     """跨平台获取当前进程 RSS（MB）。
 
@@ -225,26 +274,14 @@ def _get_process_rss_mb() -> float | None:
     if os.name == "nt":
         try:
             import ctypes
-            from ctypes import wintypes
 
-            class _PROCESS_MEMORY_COUNTERS(ctypes.Structure):
-                _fields_ = [
-                    ("cb", wintypes.DWORD),
-                    ("PageFaultCount", wintypes.DWORD),
-                    ("PeakWorkingSetSize", ctypes.c_size_t),
-                    ("WorkingSetSize", ctypes.c_size_t),
-                    ("QuotaPeakPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaPeakNonPagedPoolUsage", ctypes.c_size_t),
-                    ("QuotaNonPagedPoolUsage", ctypes.c_size_t),
-                    ("PagefileUsage", ctypes.c_size_t),
-                    ("PeakPagefileUsage", ctypes.c_size_t),
-                ]
-
-            counters = _PROCESS_MEMORY_COUNTERS()
-            counters.cb = ctypes.sizeof(_PROCESS_MEMORY_COUNTERS)
-            handle = ctypes.windll.kernel32.GetCurrentProcess()
-            if not ctypes.windll.psapi.GetProcessMemoryInfo(
+            counters_cls, get_current_process, get_process_memory_info = (
+                _get_windows_memory_api()
+            )
+            counters = counters_cls()
+            counters.cb = ctypes.sizeof(counters_cls)
+            handle = get_current_process()
+            if not get_process_memory_info(
                 handle, ctypes.byref(counters), counters.cb
             ):
                 return None

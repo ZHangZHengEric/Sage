@@ -12,7 +12,7 @@ from sqlalchemy.exc import SQLAlchemyError
 from ag_ui.core import RunAgentInput
 from fastapi import APIRouter, Depends, Header, HTTPException, Query, Request, Response
 from fastapi.responses import JSONResponse, StreamingResponse
-from pydantic import BaseModel, ConfigDict, Field, model_validator
+from pydantic import AliasChoices, BaseModel, ConfigDict, Field, model_validator
 
 from app.v2.server.catalog.run_profiles import ProfileName, profile_error
 from app.v2.server.conversations import external_runs as access, session_messages
@@ -595,6 +595,10 @@ class TenantDataDeletion(BaseModel):
 
 
 class ExternalRunBody(AgentRunBody):
+    interrupt_existing: bool = Field(
+        default=False, strict=True, exclude=True,
+        validation_alias=AliasChoices("interruptExisting", "interrupt_existing"),
+    )
     agentProfile: ProfileName | None = None
     runtimeContext: dict = Field(default_factory=dict)
 
@@ -603,6 +607,8 @@ class ExternalRunBody(AgentRunBody):
     def reject_execution_overrides(cls, data):
         if not isinstance(data, dict):
             return data
+        if "interruptExisting" in data and "interrupt_existing" in data:
+            raise ValueError("Specify interruptExisting only once")
         reserved = {"agentprofile", "runprofiles", "agentmode", "backgrounddelegation", "agentpackage",
                     "modelbindings", "enabledtools", "enabledskills", "executionpolicy", "runconfig"}
         for source in (data, data.get("runtimeContext"), data.get("forwardedProps")):
@@ -1036,6 +1042,7 @@ async def start_run(body: ExternalRunBody, request: Request, caller: CallerDep,
                                  agent_id=caller.agent_id, api_key=caller.api_key,
                                  workspace_directory=workspace_path,
                                  runtime_context=body.runtimeContext, agent_profile=body.agentProfile,
+                                 interrupt_existing=body.interrupt_existing,
                                  wishseen_feedback_root=(
                                      _wishseen_feedback_root(host, caller, body.threadId)
                                      if workspace_path == "projects/" + body.threadId.removeprefix("wishseen_")

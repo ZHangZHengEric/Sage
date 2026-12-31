@@ -2092,3 +2092,34 @@ async def test_polling_cold_descendants_does_not_rehydrate_ledgers(tmp_path):
                 assert all(head.session_id not in reopened._sessions for head in children)
     finally:
         await reopened.close()
+
+
+@pytest.mark.asyncio
+async def test_interrupt_rolls_back_both_runs_on_failed_persistence_and_reopens(tmp_path, monkeypatch):
+    store = FilesystemSessionStore(tmp_path)
+    original = await store.create_run(command("original"), CONTEXT)
+    sid = original.handle.session_id
+    incoming = command("next").model_copy(update={"session_id": sid, "interrupt_existing": True})
+
+    async def reject_write(session_id):
+        assert session_id == sid
+        raise OSError("storage failure")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(store, "_commit_storage_locked", reject_write)
+        with pytest.raises(OSError, match="storage failure"):
+            await store.create_run(incoming, CONTEXT)
+    assert (await store.get_session(sid)).active_serial_run_id == original.handle.run_id
+    assert (await store.get_run(original.handle.run_id)).state == RunState.QUEUED
+    assert await store.read_events(original.handle.run_id) == original.events
+    assert await store.find_start_run(sid, "next", CONTEXT) is None
+    accepted = await store.create_run(incoming, CONTEXT)
+    await store.close()
+
+    reopened = FilesystemSessionStore(tmp_path)
+    try:
+        assert (await reopened.get_session(sid)).active_serial_run_id == accepted.handle.run_id
+        assert (await reopened.read_events(original.handle.run_id))[-1].data.reason == "interrupted_by_user_message"
+        assert (await reopened.create_run(incoming, CONTEXT)).duplicate
+    finally:
+        await reopened.close()

@@ -75,7 +75,9 @@ def build_package(record, *, sandbox=None, previous=None, skill_visibility=None)
     if definition.get("default_visible_skills_limit") == DEFAULT_VISIBLE_SKILLS_LIMIT:
         definition.pop("default_visible_skills_limit")
     if sandbox is not None:
-        definition["sandbox"] = sandbox
+        from sagents.v2.package.manifest.agents import AgentSandboxConfig
+        merged = {**definition.get("sandbox", {}), **sandbox} if isinstance(sandbox, dict) else sandbox
+        definition["sandbox"] = AgentSandboxConfig.model_validate(merged).model_dump(mode="json")
     definition["models"]["primary"] = record.model_id or "default"
     manifest["metadata"].update(name=record.name, version="content")
     digest = hashlib.sha256(json.dumps(data, sort_keys=True).encode()).hexdigest()[:24]

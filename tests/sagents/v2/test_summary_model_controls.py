@@ -3,6 +3,7 @@ from __future__ import annotations
 from typing import cast
 
 from sagents.v2.model.provider import ModelProvider
+from sagents.v2.memory.plugins.recall_llm import memory_recall_query_request
 
 import json
 from types import SimpleNamespace
@@ -93,7 +94,8 @@ def request(**changes):
 
 
 @pytest.mark.parametrize("protocol", ["chat", "responses", "anthropic", "gemini"])
-def test_summary_overrides_high_reasoning_without_changing_primary_requests(protocol):
+@pytest.mark.parametrize("purpose", ["summary", "memory_recall_query"])
+def test_auxiliary_overrides_high_reasoning_without_changing_primary_requests(protocol, purpose):
     configs = {
         "chat": (OpenAICompatibleConfig, OpenAIChatCompletionsModelProvider),
         "responses": (OpenAIResponsesConfig, OpenAIResponsesModelProvider),
@@ -111,20 +113,25 @@ def test_summary_overrides_high_reasoning_without_changing_primary_requests(prot
         client=object(),
     )
     primary = provider.diagnostic_request(request())
-    summary = provider.diagnostic_request(request(reasoning_mode="minimum"))
+    auxiliary = (
+        memory_recall_query_request("Find my notes", run_id="run_1", language="en")
+        if purpose == "memory_recall_query" else request(reasoning_mode="minimum")
+    )
+    projected = provider.diagnostic_request(auxiliary)
+    assert provider.diagnostic_request(request()) == primary
     if protocol == "chat":
         assert primary["messages"][0]["role"] == "system"
-        assert summary["extra_body"]["reasoning_effort"] == "none"
+        assert projected["extra_body"]["reasoning_effort"] == "none"
         assert primary["extra_body"]["reasoning_effort"] == "high"
     elif protocol == "responses":
-        assert summary["reasoning"]["effort"] == "none"
+        assert projected["reasoning"]["effort"] == "none"
         assert primary["reasoning"]["effort"] == "high"
         assert primary["input"][0]["role"] == "developer"
     elif protocol == "anthropic":
-        assert summary["thinking"] == {"type": "disabled"}
+        assert projected["thinking"] == {"type": "disabled"}
         assert primary["output_config"]["effort"] == "high"
     else:
-        assert summary["generationConfig"]["thinkingConfig"] == {
+        assert projected["generationConfig"]["thinkingConfig"] == {
             "includeThoughts": False,
             "thinkingLevel": "minimal",
         }

@@ -72,6 +72,8 @@ async def test_desktop_delegates_capability_detection_to_the_selected_plugin(
             assert self.route.capability_profile is not None
             assert request.metadata["capability_probe"] is True
             assert request.metadata["purpose"] == "memory_recall_query"
+            assert request.reasoning_mode == "minimum"
+            assert request.max_output_tokens == 512
             assert request.response_format is None
             assert request.response_schema is None
             assert request.model_binding == "fast"

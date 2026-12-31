@@ -5,7 +5,7 @@ from __future__ import annotations
 from typing import Any, Literal
 
 from sagents.v2.agent.policy.approval_config import ToolApprovalConfig
-from pydantic import Field, model_serializer, model_validator
+from pydantic import Field, field_validator, model_serializer, model_validator
 
 from sagents.v2.contracts.common import (
     Identifier,
@@ -58,6 +58,36 @@ class AgentEntrypoint(StrictModel):
 class AgentSandboxConfig(StrictModel):
     # A request to the host, never an authorization to exceed host policy.
     network: Literal["none", "public_only", "unrestricted"] = "none"
+    claw_mode: bool = Field(default=True, strict=True)
+    read_dirs: tuple[str, ...] | None = Field(default=None, max_length=128)
+    write_dirs: tuple[str, ...] | None = Field(default=None, max_length=128)
+
+    @field_validator("read_dirs", "write_dirs")
+    @classmethod
+    def check_directories(cls, dirs):
+        if dirs is None:
+            return None
+        for path in dirs:
+            if (len(path) > 1024 or path != path.strip() or "\\" in path or ":" in path
+                    or any(ord(c) < 32 for c in path)
+                    or any(part in {"", ".", ".."} for part in path.split("/"))):
+                raise ValueError("Use workspace-relative directory names without dot segments")
+        return tuple(dict.fromkeys(dirs))
+
+    @property
+    def restricted(self) -> bool:
+        return self.read_dirs is not None or self.write_dirs is not None
+
+    @model_serializer(mode="wrap")
+    def serialize_sandbox(self, handler):
+        # Preserve archived package hashes when no Agent override is present.
+        data = handler(self)
+        if self.claw_mode:
+            data.pop("claw_mode", None)
+        for key in ("read_dirs", "write_dirs"):
+            if getattr(self, key) is None:
+                data.pop(key, None)
+        return data
 
 
 DEFAULT_VISIBLE_SKILLS_LIMIT = 20

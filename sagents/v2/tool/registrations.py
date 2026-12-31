@@ -53,6 +53,7 @@ def tool_runtime_registration():
         runtime.artifact_store = bind_artifact_store(
             dependencies.require("artifact.store"), environment.run_id
         )
+        runtime.workspace_policies = environment.workspace_policies
         runtime.memory_service = environment.memory_service
         runtime.session_memory_service = environment.session_memory_service
         runtime.goal_state_service = environment.goal_state_service

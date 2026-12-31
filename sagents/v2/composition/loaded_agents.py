@@ -131,14 +131,14 @@ class ApplicationEntrypoint:
         return await implementation.run_stream(command, context)
 
     @revision_operation
-    async def start_run(self, command, context, *, agent: LoadedAgent):
+    async def start_run(self, command, context, *, agent: LoadedAgent, interrupt_existing: bool = False):
         implementation = self._catalog.implementation(agent)
         if (
             command.agent_id != agent.id
             or command.resolved_spec_hash != agent.composition_hash
         ):
             raise ValueError("command Agent identity must match the loaded revision")
-        return await implementation.start_run(command, context)
+        return await implementation.start_run(command, context, interrupt_existing=interrupt_existing)
 
     @revision_operation
     async def schedule_accepted_run(

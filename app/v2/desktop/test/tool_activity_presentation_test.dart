@@ -60,6 +60,7 @@ void main() {
       },
       'todo_read': {'session_id': 'hidden'},
       'goal_submit': {'content': '# 实施目标\n\n完成所有测试'},
+      'goal_update': {'status': 'completed', 'summary': '全部验收标准已经通过'},
       'goal_complete': {'summary': '全部验收标准已经通过'},
       'turn_status': {'status': 'task_done', 'note': '结果已交付'},
       'tool_expand_tools': {
@@ -114,6 +115,19 @@ void main() {
       toolArgumentPreview('todo_write', cases['todo_write']!, 'zh'),
       contains('完成测试'),
     );
+  });
+
+  test('goal updates distinguish a blocker from completed work', () {
+    expect(toolPresentationCategory('goal_update'), 'planning');
+    final preview = toolArgumentPreview('goal_update', {
+      'status': 'blocked',
+      'summary': null,
+      'reason': '等待授权',
+    }, 'zh');
+    expect(preview, contains('目标受阻'));
+    expect(preview, contains('等待授权'));
+    expect(preview, isNot(contains('完成目标')));
+    expect(toolArgumentPreview('goal_update', {}, 'zh'), isNot(contains('完成目标')));
   });
 
   test('all built-in browser tools hide payloads and show user intent', () {

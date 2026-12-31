@@ -21,7 +21,7 @@ async def test_cold_search_never_waits_for_index_and_restart_drains_pending(tmp_
     runtime = (await plugin_for(tmp_path)).runtime
     blocked = asyncio.Event()
 
-    async def stalled(*args):
+    async def stalled(*args, **kwargs):
         blocked.set()
         await asyncio.Event().wait()
 
@@ -33,7 +33,7 @@ async def test_cold_search_never_waits_for_index_and_restart_drains_pending(tmp_
         record = SimpleNamespace(content="old", session_id="session_1", role="user", record_id="item", memory_id="old", kind="fact", source={}, metadata={}, position=1)
         return [SimpleNamespace(record=record, score=1, reason="bm25")]
 
-    monkeypatch.setattr(runtime, "read_bytes", stalled)
+    monkeypatch.setattr(runtime.sandbox.filesystem, "read_bytes", stalled)
     runtime.session_memory_service = SimpleNamespace(recall=recall)
     runtime.memory_service = SimpleNamespace(scope_for_run=scope, recall=recall)
     plugin = WorkspaceMemoryToolPlugin(runtime)
@@ -161,16 +161,16 @@ async def test_overlapping_runs_share_disk_and_late_reader_cannot_replace_update
     doc = tmp_path / "decision.md"
     doc.write_text("oldword")
     runtime = (await plugin_for(tmp_path)).runtime
-    original = runtime.read_bytes
+    original = runtime.sandbox.filesystem.read_bytes
     entered, release = asyncio.Event(), asyncio.Event()
 
-    async def delayed(path, invocation):
-        raw = await original(path, invocation)
+    async def delayed(path, **kwargs):
+        raw = await original(path, **kwargs)
         entered.set()
         await release.wait()
         return raw
 
-    monkeypatch.setattr(runtime, "read_bytes", delayed)
+    monkeypatch.setattr(runtime.sandbox.filesystem, "read_bytes", delayed)
     slow = WorkspaceMemoryToolPlugin(runtime)
     other = None
     try:
