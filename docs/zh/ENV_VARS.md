@@ -40,6 +40,7 @@ ref: v2-ENV_VARS
 | `SAGE_SERVER_COOKIE_SECURE` | `true`；仅本地 HTTP 开发显式设为 `false` |
 | `SAGE_SERVER_ADMIN_USERNAME` | `admin` (初始管理员) |
 | `SAGE_SERVER_ADMIN_PASSWORD` | 无默认值；首次创建管理员必须配置 |
+| `SAGE_SERVER_SANDBOX_NETWORK_MODE` | `unrestricted`；`none` 禁止网络访问，`public_only` 仅允许公共目标，`unrestricted` 允许所有目标。 |
 | `SAGE_SERVER_EXECUTION_SHELL_MODE` | `sandboxed`；可选 `ask` / `sandboxed` / `deny` |
 | `SAGE_SERVER_LINUX_EXECUTION_UID` | 默认未设置；Linux 沙箱执行用户 ID。须与 GID 一起设置，两者均须为 `1` 至 `4294967294` 的整数（非 root）。 |
 | `SAGE_SERVER_LINUX_EXECUTION_GID` | 默认未设置；Linux 沙箱执行组 ID。须与 UID 一起设置，两者均须为 `1` 至 `4294967294` 的整数（非 root）。 |
